@@ -1,0 +1,17 @@
+//deflate:raw deflate(zip method 8)+crc32 — the codec zip-based office formats(xlsx/ods/docx)store entries with.
+
+func main(){
+//a worksheet part as a zip method-8 entry stores it:raw deflate,no zlib wrapper
+sheet:=bytes("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>hello zip</t></is></c></row></sheetData></worksheet>")
+entry:=from_hex("4cce410ac2301005d0ab841ca0d3ba7021d301c11b788250a30926993033d0e2e9a55d88bbcf83fff9b8b2bc35c5686eaba5e9ec9359bf00e892620d3a708f6dabe5c95283e9c0f202ed12c3e328d502a7713c430db979c2c36ec102a1f0ea64f693275cf6709dbcb3d9e756728b77134f9895d028c552d87d72473042d8111642105e09e16f117e57e91b0000ffff")
+out:=deflate_decompress(entry,len(sheet))
+println("entry bytes:",len(out),"round-trip:",bytes_str(out)==bytes_str(sheet))
+
+//the crc32 field a zip directory records for the entry
+println("crc32:",crc32(sheet))
+
+//deflate_compress writes the same raw format,bounded decompress reads it back
+c:=deflate_compress(sheet,6)
+println("re-deflate round-trip:",bytes_str(deflate_decompress(c,len(sheet)))==bytes_str(sheet))
+println("crc32 123456789:",crc32(bytes("123456789")))
+}
