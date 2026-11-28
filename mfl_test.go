@@ -827,19 +827,104 @@ func TestGlobalPromoteBytesField(t *testing.T) {
 	}
 }
 
-// A global whose type needs JSON promotion but has no serializer (a slice of
-// channels) is rejected at compile time — the same boundary channels enforce.
-func TestGlobalPromoteRejectsUnserializable(t *testing.T) {
-	prog, err := ParseProgram([]string{
-		normalize(`var chs = make([]chan int, 0)`),
-		normalize(`func main() { c := make(chan int)  chs = append(chs, c)  println(len(chs)) }`),
-	})
-	if err != nil {
-		t.Fatalf("parse: %v", err)
+// #783: a slice (or struct holding one) assigned to a package global from
+// inside an arena { } block is deep-copied into the main arena by a typed
+// copier — not JSON round-tripped. The copy must carry strings and nested
+// slice backings too, or the global dangles once the block's arena is freed.
+func TestGlobalPromoteArenaSlice(t *testing.T) {
+	out := buildRunProg(t,
+		`type Item struct { tag string  n int  vals []int }`,
+		`var gxs = []int{}`,
+		`var gitems = []Item{}`,
+		`var gnested = [][]string{}`,
+		`var gm = make(map[string]int)`,
+		`var gmi = make(map[int]string)`,
+		`var gmv = make(map[string][]int)`,
+		`var gbs = []bytes{}`,
+		`func main() {
+			arena {
+				xs := []int{}
+				i := 0
+				while i < 500 { xs = append(xs, i)  i = i + 1 }
+				gxs = xs
+				items := []Item{}
+				j := 0
+				while j < 20 {
+					items = append(items, Item{tag: "t" + str(j), n: j, vals: []int{j, j * 2}})
+					j = j + 1
+				}
+				gitems = items
+				gnested = [][]string{[]string{"a" + "1"}, []string{"b" + "2", "c" + "3"}}
+				m := make(map[string]int)
+				m["a"] = 1
+				m["b"] = 2
+				gm = m
+				mi := make(map[int]string)
+				mi[7] = "s" + "e"
+				gmi = mi
+				mv := make(map[string][]int)
+				mv["k"] = []int{4, 5}
+				gmv = mv
+				gbs = []bytes{bytes("x" + "y"), bytes("z")}
+			}
+			junk := ""
+			k := 0
+			while k < 400 {
+				junk = junk + "reclaim-padding-" + str(k)
+				k = k + 1
+			}
+			if len(junk) < 0 { println(junk) }
+			println(len(gxs), gxs[499])
+			println(len(gitems), gitems[19].tag, gitems[19].vals[1], gitems[19].n)
+			println(gnested[1][0] + gnested[1][1])
+			println(str(gm["a"] + gm["b"]))
+			println(gmi[7])
+			println(str(gmv["k"][0] + gmv["k"][1]))
+			println(bytes_str(gbs[0]) + bytes_str(gbs[1]))
+		}`)
+	want := "500 499\n20 t19 38 19\nb2c3\n3\nse\n9\nxyz\n"
+	if out != want {
+		t.Fatalf("global arena slice promote: got %q, want %q", out, want)
 	}
-	_, err = RunCaptured(prog)
-	if err == nil || !strings.Contains(err.Error(), "cannot serialize") {
-		t.Fatalf("expected serialize error, got %v", err)
+}
+
+// A global whose type needs promotion but has no copier (a channel anywhere
+// inside it, or a func field) is rejected at compile time — the same boundary
+// copy() enforces.
+func TestGlobalPromoteRejectsUnserializable(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		decls []string
+		want  string
+	}{
+		{"slice-of-chan", []string{
+			`var chs = make([]chan int, 0)`,
+			`func main() { c := make(chan int)  chs = append(chs, c)  println(len(chs)) }`,
+		}, "rendezvous"},
+		{"map-of-chan", []string{
+			`var gm = make(map[string]chan int)`,
+			`func main() { m := make(map[string]chan int)  gm = m  println(len(gm)) }`,
+		}, "rendezvous"},
+		{"func-field", []string{
+			`type W struct { f func  xs []int }`,
+			`var gw = W{xs: []int{}}`,
+			`func main() { gw = W{xs: []int{1}}  println(len(gw.xs)) }`,
+		}, "function value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nd := make([]string, len(tc.decls))
+			for i, d := range tc.decls {
+				nd[i] = normalize(d)
+			}
+			prog, err := ParseProgram(nd)
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			_, err = RunCaptured(prog)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected %q error, got %v", tc.want, err)
+			}
+		})
 	}
 }
 

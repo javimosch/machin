@@ -152,6 +152,8 @@ func cg_program() {
     g_tramp = []string{}
     g_jsonfns = []string{}
     g_jsonprotos = []string{}
+    g_pcopyfns = []string{}
+    g_pcopyprotos = []string{}
     saved := g_out
     g_out = []string{}
     for _, rid := range g_reps { cg_function(rid) }
@@ -216,6 +218,14 @@ func cg_program() {
     //     spliced before globals — the reference's sortFns position.
     if len(g_sortfns) > 0 {
         for _, s := range g_sortfns { cemit(s) }
+        cemit("\n")
+    }
+    // 3d. #783: arena-promoting deep copiers for global stores (generated on
+    //     demand during body emission), spliced before globals — the
+    //     reference's copyProtos/copyFns position.
+    if len(g_pcopyfns) > 0 {
+        for _, s := range g_pcopyprotos { cemit(s) }
+        for _, s := range g_pcopyfns { cemit(s) }
         cemit("\n")
     }
     // 3. package globals: zero-initialized C statics

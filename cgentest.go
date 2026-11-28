@@ -45,6 +45,7 @@ func cmdCGenTest(args []string) error {
 	g := &cgen{c: c, target: targetNative, bodyOnly: true,
 		jsonMemo: map[string]string{}, parseMemo: map[string]string{},
 		sortMemo: map[string]string{}, copyMemo: map[string]string{},
+		pcopyMemo:    map[string]string{},
 		chanJSONMemo: map[string][2]string{}}
 	src, err := g.program(prog)
 	if err != nil {
