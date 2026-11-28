@@ -6273,10 +6273,11 @@ const zlibRuntime = `#include <zlib.h>
    raw zlib stream bytes, or empty bytes if deflate fails. */
 static mfl_bytes mfl_zlib_compress(mfl_bytes in, int64_t level) {
     mfl_bytes out; out.len = 0; out.data = (uint8_t*)mfl_alloc(1);
+    if (in.len > 0xFFFFFFFFLL) return out;   /* avail_in is uInt */
     if (level < -1) level = -1;
     if (level > 9) level = 9;
     uLong bound = compressBound((uLong)in.len);
-    if (bound > (uLong)INT64_MAX) return out;
+    if (bound > 0xFFFFFFFFu) return out;      /* avail_out is uInt */
     uint8_t* buf = (uint8_t*)mfl_alloc(bound ? bound : 1);
     z_stream z;
     memset(&z, 0, sizeof(z));
@@ -6304,6 +6305,7 @@ static mfl_bytes mfl_zlib_compress(mfl_bytes in, int64_t level) {
    Empty bytes on any error (invalid data, wrong format, allocation failure). */
 static mfl_bytes mfl_zlib_inflate(mfl_bytes in, int wbits, int64_t max_out) {
     mfl_bytes out; out.len = 0; out.data = (uint8_t*)mfl_alloc(1);
+    if (in.len > 0xFFFFFFFFLL) return out;   /* avail_in is uInt */
     if (in.len == 0 || max_out == 0) return out;
     if (max_out < 0) max_out = INT64_MAX;
     size_t lim = (size_t)max_out + 1;
@@ -6366,10 +6368,11 @@ static mfl_bytes mfl_zlib_deflate_decompress(mfl_bytes in, int64_t max_out) {
    wrapper) at the given level — the bytes a zip method-8 entry stores. */
 static mfl_bytes mfl_zlib_deflate_compress(mfl_bytes in, int64_t level) {
     mfl_bytes out; out.len = 0; out.data = (uint8_t*)mfl_alloc(1);
+    if (in.len > 0xFFFFFFFFLL) return out;   /* avail_in is uInt */
     if (level < -1) level = -1;
     if (level > 9) level = 9;
     uLong bound = compressBound((uLong)in.len);
-    if (bound > (uLong)INT64_MAX) return out;
+    if (bound > 0xFFFFFFFFu) return out;      /* avail_out is uInt */
     uint8_t* buf = (uint8_t*)mfl_alloc(bound ? bound : 1);
     z_stream z;
     memset(&z, 0, sizeof(z));

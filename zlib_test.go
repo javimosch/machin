@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -237,6 +240,85 @@ func TestDeflateInvalidInput(t *testing.T) {
 	}`
 	if got := runNative(t, src); got != "0\n0\n" {
 		t.Fatalf("invalid input: got %q", got)
+	}
+}
+
+// TestZlibHugeInput verifies the >4 GiB guards (#779): avail_in/avail_out are
+// uInt, so a bytes value longer than UINT_MAX must yield empty bytes rather
+// than silently compressing or decompressing a wrapped prefix. Exercised at
+// the C level with a fabricated mfl_bytes whose len is 4 GiB + a real stream's
+// length but whose data is only that stream — the guard must fire before
+// anything reads past it.
+func TestZlibHugeInput(t *testing.T) {
+	var zb bytes.Buffer
+	zw, err := zlib.NewWriterLevel(&zb, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zw.Write([]byte("zlib payload")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var fb bytes.Buffer
+	fw, err := flate.NewWriter(&fb, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write([]byte("deflate payload")); err != nil {
+		t.Fatal(err)
+	}
+	if err := fw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cArray := func(b []byte) string {
+		var sb strings.Builder
+		for i, v := range b {
+			if i%12 == 0 {
+				sb.WriteString("\n    ")
+			}
+			fmt.Fprintf(&sb, "0x%02x,", v)
+		}
+		return sb.String()
+	}
+	dir := t.TempDir()
+	cPath := filepath.Join(dir, "huge.c")
+	bin := filepath.Join(dir, "huge")
+	src := `#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+typedef struct { uint8_t* data; int64_t len; } mfl_bytes;
+static void* mfl_alloc(size_t sz) { return malloc(sz ? sz : 1); }
+` + zlibRuntime + `
+static const uint8_t zs[] = {` + cArray(zb.Bytes()) + `
+};
+static const uint8_t ds[] = {` + cArray(fb.Bytes()) + `
+};
+int main(void) {
+    mfl_bytes zbig; zbig.data = (uint8_t*)zs; zbig.len = 0x100000000LL + (int64_t)sizeof(zs);
+    mfl_bytes dbig; dbig.data = (uint8_t*)ds; dbig.len = 0x100000000LL + (int64_t)sizeof(ds);
+    printf("%ld\n%ld\n%ld\n%ld\n",
+        (long)mfl_zlib_compress(zbig, 6).len,
+        (long)mfl_zlib_deflate_compress(zbig, 6).len,
+        (long)mfl_zlib_decompress(zbig).len,
+        (long)mfl_zlib_deflate_decompress(dbig, 1 << 20).len);
+    return 0;
+}
+`
+	if err := os.WriteFile(cPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(ccPath(), "-O2", "-o", bin, cPath, "-lz").CombinedOutput(); err != nil {
+		t.Skipf("no C toolchain/zlib for the fixture: %v %s", err, out)
+	}
+	out, err := exec.Command(bin).Output()
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if got := string(out); got != "0\n0\n0\n0\n" {
+		t.Fatalf("huge inputs must return empty bytes, got %q", got)
 	}
 }
 
