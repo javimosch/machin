@@ -6543,8 +6543,10 @@ static char* mfl_read_key(void) {
 #endif
 `
 
-// zlibRuntime provides zlib compression/decompression over the bytes type.
-// Emitted (and linked, -lz) only when a program calls zlib_compress/zlib_decompress.
+// zlibRuntime provides zlib compression/decompression over the bytes type,
+// plus the raw deflate (zip method 8) and crc32 builtins zip-based formats
+// (.xlsx/.ods/.docx) need. Emitted (and linked, -lz) only when a program calls
+// one of the zlib_*/deflate_*/crc32 builtins.
 const zlibRuntime = `#include <zlib.h>
 
 /* Shared deflate pump behind zlib_compress (wbits 15) and deflate_compress
@@ -6667,11 +6669,18 @@ static mfl_bytes mfl_zlib_decompress(mfl_bytes in) {
 }
 
 /* deflate-decompress a RAW deflate stream (no zlib header/Adler trailer — the
-   zip method-8 payload inside .xlsx/.ods/.docx entries), bounded to max_out
-   bytes of output. Returns empty bytes on error, on a non-positive bound, or
-   if the stream expands past the bound; pass the uncompressed size from the
-   zip directory as max_out. */
-static mfl_bytes mfl_zlib_deflate_decompress(mfl_bytes in, int64_t max_out) {
+   zip method-8 payload inside .xlsx/.ods/.docx entries), unbounded. For
+   trusted input only — bound the output with the 2-arg form
+   (mfl_zlib_deflate_decompress_max) for untrusted archives. */
+static mfl_bytes mfl_zlib_deflate_decompress(mfl_bytes in) {
+    return mfl_zlib_inflate(in, -15, -1);
+}
+
+/* bounded deflate-decompress: empty bytes on error, on a non-positive bound,
+   or if the stream expands past max_out bytes — pass the uncompressed size
+   from the zip directory as max_out (the zip-bomb guard for untrusted
+   archive input). */
+static mfl_bytes mfl_zlib_deflate_decompress_max(mfl_bytes in, int64_t max_out) {
     mfl_bytes out; out.len = 0; out.data = (uint8_t*)mfl_alloc(1);
     if (max_out <= 0) return out;
     return mfl_zlib_inflate(in, -15, max_out);
@@ -12080,7 +12089,10 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 		return fmt.Sprintf("mfl_zlib_deflate_compress(%s, %s)", args[0], args[1]), nil
 	case "deflate_decompress":
 		g.usesZlib = true
-		return fmt.Sprintf("mfl_zlib_deflate_decompress(%s, %s)", args[0], args[1]), nil
+		if len(args) == 2 {
+			return fmt.Sprintf("mfl_zlib_deflate_decompress_max(%s, %s)", args[0], args[1]), nil
+		}
+		return fmt.Sprintf("mfl_zlib_deflate_decompress(%s)", args[0]), nil
 	case "crc32":
 		g.usesZlib = true
 		return fmt.Sprintf("mfl_zlib_crc32(%s)", args[0]), nil

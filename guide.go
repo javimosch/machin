@@ -392,8 +392,8 @@ func machinGuide() guideCatalog {
 			{"zlib_compress", "(bytes, int) -> bytes", "zlib-compress raw bytes at the given level (0-9, -1 for default 6); links libz only when used", "bytes"},
 			{"zlib_decompress", "(bytes) -> bytes", "zlib-decompress a raw zlib stream back to raw bytes; empty bytes on error", "bytes"},
 			{"deflate_compress", "(bytes, int) -> bytes", "raw-deflate compress (zip method 8 — no zlib header/Adler trailer) at level 0-9 (-1 default); the payload a zip entry stores", "bytes"},
-			{"deflate_decompress", "(bytes, int) -> bytes", "raw-deflate decompress (zip/xlsx/ods/docx entries) with a hard output bound in bytes — pass the uncompressed size from the zip directory; empty bytes on error or if the stream expands past the bound (archive input is untrusted)", "bytes"},
-			{"crc32", "(bytes) -> int", "CRC-32 (IEEE — the zip/gzip entry checksum) of bytes as an int 0..4294967295", "bytes"},
+			{"deflate_decompress", "(bytes[, int]) -> bytes", "raw-deflate decompress (zip/xlsx/ods/docx entries); the optional 2nd arg bounds the output in bytes — pass the uncompressed size from the zip directory for untrusted archives, omit it only for trusted input; empty bytes on error or if a given bound is exceeded", "bytes"},
+			{"crc32", "(bytes) -> int", "CRC-32 (IEEE — the zip/gzip entry checksum) of bytes as an int 0..4294967295 — verify an archive entry or fill its zip directory field", "bytes"},
 			// crypto over bytes (OpenSSL libcrypto, linked only when used)
 			{"rand_bytes", "(int) -> bytes", "n cryptographically-random bytes (CSPRNG)", "crypto"},
 			{"sha256_bytes", "(bytes) -> bytes", "SHA-256 of binary -> 32-byte digest (binary-safe, unlike sha256)", "crypto"},

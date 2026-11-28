@@ -360,7 +360,7 @@ startup (before `main`; at `_initialize` for a wasm reactor).
 | `zlib_compress` | `(bytes, int) -> bytes` | zlib-compress raw bytes at the given level (`0`-`9`, `-1` for default `6`); links `-lz` only when used |
 | `zlib_decompress` | `(bytes) -> bytes` | zlib-decompress a raw zlib stream back to raw bytes; empty `bytes` on an invalid stream |
 | `deflate_compress` | `(bytes, int) -> bytes` | raw-deflate compress (zip method 8 — no zlib header/Adler trailer) at the given level; the payload a zip entry stores |
-| `deflate_decompress` | `(bytes, int) -> bytes` | raw-deflate decompress (zip/xlsx/ods/docx entries) bounded to the given max output size in bytes — pass the uncompressed size from the zip directory; empty `bytes` on an invalid stream or if the output would exceed the bound |
+| `deflate_decompress` | `(bytes[, int]) -> bytes` | raw-deflate decompress (zip/xlsx/ods/docx entries); the optional second arg bounds the output size in bytes — pass the uncompressed size from the zip directory for untrusted archives; empty `bytes` on an invalid stream or if a given bound is exceeded (unbounded without it — trusted input only) |
 | `crc32` | `(bytes) -> int` | CRC-32 (IEEE — the zip/gzip entry checksum) of `bytes` as an `int` in `0`–`4294967295` |
 | `rand_bytes` | `(int) -> bytes` | `n` cryptographically-random bytes (CSPRNG) |
 | `sha256_bytes` | `(bytes) -> bytes` | SHA-256 of binary → 32-byte digest (binary-safe) |
