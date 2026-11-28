@@ -135,6 +135,29 @@ func test_find_by_id() {
     assert_eq_int(xml_find_id("nosuch"), -1, "absent ID returns -1")
 }
 
+// A document big enough that the old char-at-a-time scanner was already
+// measurable; guards the byte-scanner rewrite (#780) on realistic shapes —
+// many siblings, attributes, entities, and a comment — not just tiny docs.
+func test_parse_many_elements() {
+    doc := "<r>"
+    i := 0
+    while i < 300 {
+        doc = doc + "<a x=\"1\" y=\"two\">t&amp;u</a>"
+        i = i + 1
+    }
+    doc = doc + "<!-- tail --><b>z</b></r>"
+    r := xml_parse(doc)
+    assert_eq_str(g_xn[r].name, "r", "root of a large doc")
+    assert_eq_int(len(g_xn[r].kids), 301, "300 elements plus <b>; the comment makes no node")
+    a := g_xn[r].kids[0]
+    assert_eq_str(g_xn[a].name, "a", "first child element")
+    assert_eq_str(xml_attr(a, "x"), "1", "attribute on a repeated element")
+    assert_eq_str(xml_text(a), "t&u", "entity decoded inside repeated text")
+    b := xml_find_local(r, "b")
+    assert(b > 0, "element after the comment parses")
+    assert_eq_str(xml_text(b), "z", "and keeps its text")
+}
+
 // ---- name / prefix splitting ----------------------------------------------
 
 func test_prefix_and_local_on_unprefixed_names() {
@@ -253,6 +276,7 @@ func main() {
     test_find_local_ignores_prefix()
     test_find_local_missing_returns_negative()
     test_find_by_id()
+    test_parse_many_elements()
     test_prefix_and_local_on_unprefixed_names()
     test_text_escaping()
     test_attribute_escaping()
