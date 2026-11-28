@@ -43,6 +43,37 @@ func test_undecoded_forms_are_left_alone() {
     assert_eq_str(xml_decode("a&b"), "a&b", "bare ampersand with no semicolon")
 }
 
+// '&' with no ';' anywhere after it short-circuits the rest of the scan — the
+// remaining text is literal (#780 rewrite). And the documented quirk: an
+// unrecognized "&...;" span is swallowed whole, so a ";" later in the text
+// belongs to the FIRST '&', not to a later one.
+func test_decode_unterminated_ampersand() {
+    assert_eq_str(xml_decode("a & b"), "a & b", "lone ampersand stays literal")
+    assert_eq_str(xml_decode("x & q; &amp; z"), "x & q; & z", "unknown entity verbatim, later real entity still decodes")
+    assert_eq_str(xml_decode("x &lt y &amp; z"), "x &lt y &amp; z", "the ';' belongs to the first '&' — &amp; is swallowed")
+    assert_eq_str(xml_decode("&;"), "&;", "empty entity is left verbatim")
+    assert_eq_str(xml_decode("&"), "&", "trailing ampersand")
+}
+
+// A document big enough that the old per-char string building was measurable —
+// this pins that the byte-scanning parser still builds the same node store.
+func test_parse_many_siblings() {
+    doc := "<r>"
+    i := 0
+    while i < 500 {
+        doc = doc + "<c a=\"" + str(i) + "\">t" + str(i) + "</c>"
+        i = i + 1
+    }
+    doc = doc + "</r>"
+    r := xml_parse(doc)
+    assert_eq_str(g_xn[r].name, "r", "root of the wide document")
+    assert_eq_int(len(g_xn[r].kids), 500, "every sibling parsed")
+    last := g_xn[r].kids[499]
+    assert_eq_str(g_xn[last].name, "c", "last sibling name")
+    assert_eq_str(xml_attr(last, "a"), "499", "last sibling attribute")
+    assert_eq_str(xml_text(last), "t499", "last sibling text")
+}
+
 func test_strip_ws_removes_all_whitespace() {
     // Removes all four whitespace characters, spaces included. That is what a
     // base64 blob wrapped across lines in a certificate element needs.
@@ -264,6 +295,8 @@ func main() {
     test_is_space()
     test_entity_decoding()
     test_undecoded_forms_are_left_alone()
+    test_decode_unterminated_ampersand()
+    test_parse_many_siblings()
     test_strip_ws_removes_all_whitespace()
     test_parse_single_element()
     test_parse_nesting_and_text()
