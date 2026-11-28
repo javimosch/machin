@@ -546,6 +546,9 @@ first := users[0]                                // value copy
 | `read_bytes_exact(fd, n)`   | exactly `n` bytes; empty on EOF/error/timeout |
 | `zlib_compress(b, level)`   | zlib-compress raw `bytes` (`level` 0–9, −1 for default 6) → `bytes`; links `-lz` only when used |
 | `zlib_decompress(b)`        | zlib-decompress a raw zlib stream → `bytes`; empty on an invalid stream |
+| `deflate_compress(b, level)` | raw-deflate compress (zip method 8 — no zlib header/Adler) → `bytes`; the payload a zip entry stores |
+| `deflate_decompress(b, max)` | raw-deflate decompress (zip/xlsx/ods/docx entries) → `bytes`, hard-bounded to `max` output bytes — pass the uncompressed size from the zip directory; empty on error or if the stream expands past the bound |
+| `crc32(b)`                  | CRC-32 (IEEE — the zip/gzip entry checksum) of `bytes` → `int` in 0–4294967295 |
 | `bytes_index(b, needle, from)` | find `needle` in `b` at/after index `from`, NUL-safe (`-1` if absent); for binary protocols / multipart boundaries |
 | `alloc(n)` / `free(p)`      | allocate/free `n` zeroed raw bytes on the heap → pointer (an `int`); for building C buffers/structs to pass over FFI |
 | `poke_f32(p, off, v)` / `poke_f64(p, off, v)` / `peek_f32(p, off)` / `peek_f64(p, off)` | write/read a 4-byte / 8-byte float at byte offset `off` from pointer `p` |

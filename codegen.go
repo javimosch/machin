@@ -6295,41 +6295,111 @@ static mfl_bytes mfl_zlib_compress(mfl_bytes in, int64_t level) {
     return out;
 }
 
-/* zlib-decompress a raw zlib stream. Returns the uncompressed bytes, or empty
-   bytes on any error (invalid data, wrong format, allocation failure). */
-static mfl_bytes mfl_zlib_decompress(mfl_bytes in) {
+/* Shared inflate core for zlib_decompress (wbits 15) and deflate_decompress
+   (wbits -15: raw deflate, the zip method-8 payload). The output buffer grows
+   on demand; max_out < 0 means unbounded, otherwise output longer than max_out
+   fails. The internal ceiling is max_out+1 so a stream ending exactly at the
+   bound still reports Z_STREAM_END rather than looking truncated. One byte of
+   headroom also keeps "exactly max_out" distinguishable from "over max_out".
+   Empty bytes on any error (invalid data, wrong format, allocation failure). */
+static mfl_bytes mfl_zlib_inflate(mfl_bytes in, int wbits, int64_t max_out) {
     mfl_bytes out; out.len = 0; out.data = (uint8_t*)mfl_alloc(1);
-    if (in.len == 0) return out;
+    if (in.len == 0 || max_out == 0) return out;
+    if (max_out < 0) max_out = INT64_MAX;
+    size_t lim = (size_t)max_out + 1;
     size_t cap = (size_t)in.len * 4;
     if (cap < 256) cap = 256;
+    if (cap > lim) cap = lim;
     uint8_t* buf = (uint8_t*)malloc(cap);
     if (!buf) return out;
     z_stream z;
     memset(&z, 0, sizeof(z));
     z.next_in = in.data;
     z.avail_in = (uInt)in.len;
-    z.next_out = buf;
-    z.avail_out = (uInt)cap;
-    if (inflateInit2(&z, 15) != Z_OK) { free(buf); return out; }
+    if (inflateInit2(&z, wbits) != Z_OK) { free(buf); return out; }
+    size_t have = 0;
     for (;;) {
+        if (have == cap) {
+            if (cap >= lim) { free(buf); inflateEnd(&z); return out; }
+            size_t need = cap * 2;
+            if (need < cap || need > lim) need = lim;
+            uint8_t* nb = (uint8_t*)realloc(buf, need);
+            if (!nb) { free(buf); inflateEnd(&z); return out; }
+            buf = nb; cap = need;
+        }
+        z.next_out = buf + have;
+        size_t room = cap - have;
+        z.avail_out = room > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uInt)room;
+        uInt before = z.avail_out;
         int rc = inflate(&z, Z_NO_FLUSH);
+        have += before - z.avail_out;
         if (rc == Z_STREAM_END) break;
         if (rc != Z_OK) { free(buf); inflateEnd(&z); return out; }
-        size_t have = (size_t)z.total_out;
-        size_t need = cap * 2;
-        uint8_t* nb = (uint8_t*)realloc(buf, need);
-        if (!nb) { free(buf); inflateEnd(&z); return out; }
-        buf = nb; cap = need;
-        z.next_out = buf + have;
-        z.avail_out = (uInt)(cap - have);
     }
-    size_t have = (size_t)z.total_out;
+    if (have > (size_t)max_out) { free(buf); inflateEnd(&z); return out; }
     out.len = (int64_t)have;
     out.data = (uint8_t*)mfl_alloc(out.len ? out.len : 1);
     if (out.len) memcpy(out.data, buf, (size_t)out.len);
     free(buf);
     inflateEnd(&z);
     return out;
+}
+
+/* zlib-decompress a raw zlib stream. Returns the uncompressed bytes, or empty
+   bytes on any error (invalid data, wrong format, allocation failure). */
+static mfl_bytes mfl_zlib_decompress(mfl_bytes in) {
+    return mfl_zlib_inflate(in, 15, -1);
+}
+
+/* deflate-decompress a RAW deflate stream (no zlib header/Adler trailer — the
+   zip method-8 payload inside .xlsx/.ods/.docx entries), bounded to max_out
+   bytes of output. Returns empty bytes on error, on a non-positive bound, or
+   if the stream expands past the bound; pass the uncompressed size from the
+   zip directory as max_out. */
+static mfl_bytes mfl_zlib_deflate_decompress(mfl_bytes in, int64_t max_out) {
+    mfl_bytes out; out.len = 0; out.data = (uint8_t*)mfl_alloc(1);
+    if (max_out <= 0) return out;
+    return mfl_zlib_inflate(in, -15, max_out);
+}
+
+/* deflate-compress data as a RAW deflate stream (windowBits -15, no zlib
+   wrapper) at the given level — the bytes a zip method-8 entry stores. */
+static mfl_bytes mfl_zlib_deflate_compress(mfl_bytes in, int64_t level) {
+    mfl_bytes out; out.len = 0; out.data = (uint8_t*)mfl_alloc(1);
+    if (level < -1) level = -1;
+    if (level > 9) level = 9;
+    uLong bound = compressBound((uLong)in.len);
+    if (bound > (uLong)INT64_MAX) return out;
+    uint8_t* buf = (uint8_t*)mfl_alloc(bound ? bound : 1);
+    z_stream z;
+    memset(&z, 0, sizeof(z));
+    z.next_in = in.data;
+    z.avail_in = (uInt)in.len;
+    z.next_out = buf;
+    z.avail_out = (uInt)bound;
+    if (deflateInit2(&z, (int)level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) return out;
+    int rc = deflate(&z, Z_FINISH);
+    if (rc == Z_STREAM_END) {
+        out.len = (int64_t)z.total_out;
+        out.data = (uint8_t*)mfl_alloc(out.len ? out.len : 1);
+        if (out.len) memcpy(out.data, buf, (size_t)out.len);
+    }
+    deflateEnd(&z);
+    return out;
+}
+
+/* CRC-32 (the IEEE polynomial zip/gzip use for entry checksums) of a bytes
+   value, returned as an int in 0..4294967295. */
+static int64_t mfl_zlib_crc32(mfl_bytes in) {
+    uLong crc = crc32(0L, Z_NULL, 0);
+    size_t off = 0, n = (size_t)in.len;
+    while (off < n) {
+        size_t left = n - off;
+        uInt chunk = left > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uInt)left;
+        crc = crc32(crc, in.data + off, chunk);
+        off += chunk;
+    }
+    return (int64_t)(uint32_t)crc;
 }
 `
 
@@ -11522,6 +11592,15 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 	case "zlib_decompress":
 		g.usesZlib = true
 		return fmt.Sprintf("mfl_zlib_decompress(%s)", args[0]), nil
+	case "deflate_compress":
+		g.usesZlib = true
+		return fmt.Sprintf("mfl_zlib_deflate_compress(%s, %s)", args[0], args[1]), nil
+	case "deflate_decompress":
+		g.usesZlib = true
+		return fmt.Sprintf("mfl_zlib_deflate_decompress(%s, %s)", args[0], args[1]), nil
+	case "crc32":
+		g.usesZlib = true
+		return fmt.Sprintf("mfl_zlib_crc32(%s)", args[0]), nil
 	case "rand_bytes":
 		g.usesCrypto = true
 		return fmt.Sprintf("mfl_crypto_rand(%s)", args[0]), nil
