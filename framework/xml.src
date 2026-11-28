@@ -27,13 +27,24 @@ type XNode struct {
 }
 
 var g_xn = []XNode{}
-var g_src = ""
+var g_doc = bytes("")   // document under parse, held as bytes
 var g_pos = 0
 var g_skip = -1   // c14n: index of a subtree to omit (enveloped-signature transform)
 
+// The scanner reads g_doc (bytes) with byte_at/bytes_sub, which carry an
+// explicit length, and slices each token once. Scanning a string with
+// charat/substr/len instead is quadratic: len() re-runs strlen on every call,
+// and charat/substr go through the runtime's one-entry strlen cache, which the
+// per-token strings (names, attribute values, text) keep evicting — either way
+// the document gets re-measured once per token or per character (#780).
+//
+// Byte values the scanner compares against (byte_at yields 0-255, -1 past EOF):
+//   60 '<'  62 '>'  47 '/'  61 '='  33 '!'  63 '?'  45 '-'  38 '&'  59 ';'
+//   34 '"'  39 '\''  32 ' '  9 '\t'  10 '\n'  13 '\r'
+
 func xml_reset(src) (r) {
     g_xn = []XNode{}
-    g_src = src
+    g_doc = bytes(src)
     g_pos = 0
     g_skip = -1
     r = 0
@@ -51,8 +62,9 @@ func xml_is_space(c) (b) {
 
 func xml_skip_ws() (r) {
     r = 0
-    while g_pos < len(g_src) {
-        if xml_is_space(charat(g_src, g_pos)) {
+    while g_pos < len(g_doc) {
+        b := byte_at(g_doc, g_pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
             g_pos = g_pos + 1
         } else {
             return
@@ -62,28 +74,27 @@ func xml_skip_ws() (r) {
 
 // read a name/nmtoken: up to whitespace or one of / > = <
 func xml_read_name() (nm) {
-    nm = ""
-    while g_pos < len(g_src) {
-        c := charat(g_src, g_pos)
-        if xml_is_space(c) || c == "/" || c == ">" || c == "=" || c == "<" {
-            return
+    start := g_pos
+    while g_pos < len(g_doc) {
+        b := byte_at(g_doc, g_pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 47 || b == 62 || b == 61 || b == 60 {
+            break
         }
-        nm = nm + c
         g_pos = g_pos + 1
     }
+    nm = bytes_str(bytes_sub(g_doc, start, g_pos))
 }
 
-// read verbatim until (not including) the stop char
+// read verbatim until (not including) the stop BYTE; returns it as a string
 func xml_read_until(stop) (s) {
-    s = ""
-    while g_pos < len(g_src) {
-        c := charat(g_src, g_pos)
-        if c == stop {
-            return
+    start := g_pos
+    while g_pos < len(g_doc) {
+        if byte_at(g_doc, g_pos) == stop {
+            break
         }
-        s = s + c
         g_pos = g_pos + 1
     }
+    s = bytes_str(bytes_sub(g_doc, start, g_pos))
 }
 
 // find ch in s at or after `from` (-1 if none)
@@ -102,48 +113,71 @@ func xml_index_from(s, ch, from) (idx) {
 
 // decode the five named XML entities; unknown/numeric refs are left verbatim
 // (so a doc relying on them fails closed later rather than mis-canonicalizing).
+// The common case — no '&' at all — returns the input unchanged. With entities
+// present the output is assembled from slices joined once, so decoding stays
+// linear even on entity-dense input.
 func xml_decode(s) (out) {
-    out = ""
+    if index(s, "&") < 0 {
+        out = s
+        return
+    }
+    parts := []string{}
+    seg := 0   // start of the pending verbatim run
     i := 0
     n := len(s)
     while i < n {
-        c := charat(s, i)
-        if c == "&" {
-            semi := xml_index_from(s, ";", i)
+        if charat(s, i) == "&" {
+            semi := -1
+            j := i + 1
+            while j < n {
+                if charat(s, j) == ";" {
+                    semi = j
+                    break
+                }
+                j = j + 1
+            }
             if semi > i {
+                if i > seg {
+                    parts = append(parts, substr(s, seg, i))
+                }
                 ent := substr(s, i + 1, semi)
                 if ent == "lt" {
-                    out = out + "<"
+                    parts = append(parts, "<")
                 } else if ent == "gt" {
-                    out = out + ">"
+                    parts = append(parts, ">")
                 } else if ent == "amp" {
-                    out = out + "&"
+                    parts = append(parts, "&")
                 } else if ent == "quot" {
-                    out = out + "\""
+                    parts = append(parts, "\"")
                 } else if ent == "apos" {
-                    out = out + "'"
+                    parts = append(parts, "'")
                 } else {
-                    out = out + substr(s, i, semi + 1)
+                    parts = append(parts, substr(s, i, semi + 1))
                 }
                 i = semi + 1
+                seg = i
             } else {
-                out = out + c
                 i = i + 1
             }
         } else {
-            out = out + c
             i = i + 1
         }
     }
+    if n > seg {
+        parts = append(parts, substr(s, seg, n))
+    }
+    out = join(parts, "")
 }
 
 // skip <!-- ... --> ; <![CDATA[..]]> and <!DOCTYPE..> and other <! to '>'
 func xml_skip_bang() (r) {
     r = 0
-    if substr(g_src, g_pos, g_pos + 4) == "<!--" {
+    // "<!--" = 60 33 45 45
+    if byte_at(g_doc, g_pos) == 60 && byte_at(g_doc, g_pos + 1) == 33 && byte_at(g_doc, g_pos + 2) == 45 && byte_at(g_doc, g_pos + 3) == 45 {
         g_pos = g_pos + 4
-        while g_pos < len(g_src) {
-            if substr(g_src, g_pos, g_pos + 3) == "-->" {
+        // "-->" = 45 45 62
+        while g_pos < len(g_doc) {
+            if byte_at(g_doc, g_pos) == 45 && byte_at(g_doc, g_pos + 1) == 45 && byte_at(g_doc, g_pos + 2) == 62 {
                 g_pos = g_pos + 3
                 return
             }
@@ -152,15 +186,15 @@ func xml_skip_bang() (r) {
         return
     }
     // other <! ... > (DOCTYPE etc.) — skip to the next '>'
-    xml_read_until(">")
+    xml_read_until(62)
     g_pos = g_pos + 1
 }
 
-// skip <? ... ?>
+// skip <? ... ?>  ("?>" = 63 62)
 func xml_skip_pi() (r) {
     r = 0
-    while g_pos < len(g_src) {
-        if substr(g_src, g_pos, g_pos + 2) == "?>" {
+    while g_pos < len(g_doc) {
+        if byte_at(g_doc, g_pos) == 63 && byte_at(g_doc, g_pos + 1) == 62 {
             g_pos = g_pos + 2
             return
         }
@@ -173,14 +207,14 @@ func xml_parse_element(parent) (idx) {
     g_pos = g_pos + 1 // '<'
     name := xml_read_name()
     idx = xml_add(1, name, "", parent)
-    while g_pos < len(g_src) {
+    while g_pos < len(g_doc) {
         xml_skip_ws()
-        c := charat(g_src, g_pos)
-        if c == "/" {
+        b := byte_at(g_doc, g_pos)
+        if b == 47 {   // '/'
             g_pos = g_pos + 2 // '/' '>'
             return
         }
-        if c == ">" {
+        if b == 62 {   // '>'
             g_pos = g_pos + 1
             xml_parse_children(idx)
             return
@@ -189,9 +223,9 @@ func xml_parse_element(parent) (idx) {
         xml_skip_ws()
         g_pos = g_pos + 1 // '='
         xml_skip_ws()
-        q := charat(g_src, g_pos)
+        qb := byte_at(g_doc, g_pos)
         g_pos = g_pos + 1 // opening quote
-        av := xml_decode(xml_read_until(q))
+        av := xml_decode(xml_read_until(qb))
         g_pos = g_pos + 1 // closing quote
         if an == "xmlns" {
             g_xn[idx].ns_pfx = append(g_xn[idx].ns_pfx, "")
@@ -209,26 +243,26 @@ func xml_parse_element(parent) (idx) {
 // parse children until the matching end tag
 func xml_parse_children(elem) (r) {
     r = 0
-    while g_pos < len(g_src) {
-        c := charat(g_src, g_pos)
-        if c == "<" {
-            c2 := charat(g_src, g_pos + 1)
-            if c2 == "/" {
+    while g_pos < len(g_doc) {
+        b := byte_at(g_doc, g_pos)
+        if b == 60 {   // '<'
+            b2 := byte_at(g_doc, g_pos + 1)
+            if b2 == 47 {   // '/'
                 g_pos = g_pos + 2
                 xml_read_name()
                 xml_skip_ws()
                 g_pos = g_pos + 1 // '>'
                 return
-            } else if c2 == "!" {
+            } else if b2 == 33 {   // '!'
                 xml_skip_bang()
-            } else if c2 == "?" {
+            } else if b2 == 63 {   // '?'
                 xml_skip_pi()
             } else {
                 ch := xml_parse_element(elem)
                 g_xn[elem].kids = append(g_xn[elem].kids, ch)
             }
         } else {
-            t := xml_decode(xml_read_until("<"))
+            t := xml_decode(xml_read_until(60))
             ti := xml_add(2, "", t, elem)
             g_xn[elem].kids = append(g_xn[elem].kids, ti)
         }
@@ -239,13 +273,13 @@ func xml_parse_children(elem) (r) {
 func xml_parse(src) (root) {
     xml_reset(src)
     root = -1
-    while g_pos < len(g_src) {
-        c := charat(g_src, g_pos)
-        if c == "<" {
-            c2 := charat(g_src, g_pos + 1)
-            if c2 == "?" {
+    while g_pos < len(g_doc) {
+        b := byte_at(g_doc, g_pos)
+        if b == 60 {   // '<'
+            b2 := byte_at(g_doc, g_pos + 1)
+            if b2 == 63 {   // '?'
                 xml_skip_pi()
-            } else if c2 == "!" {
+            } else if b2 == 33 {   // '!'
                 xml_skip_bang()
             } else {
                 root = xml_parse_element(-1)
