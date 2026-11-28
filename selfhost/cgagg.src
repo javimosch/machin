@@ -80,18 +80,19 @@ func chan_str_offsets(tn, base) (offs) {
 // cg_promote: port of codegen.go's promoteGlobal — wraps a value stored into
 // package-global storage so arena-backed payload is copied into the MAIN arena
 // (#648). Scalars/channels pass through; string-bearing values go through
-// mfl_promote_strs; slice/map (JSON-mode) types round-trip with the arena
-// switched to mfl_main_arena for the parse.
+// mfl_promote_strs; slice/map types go through a typed deep copy
+// (promote_copier, #783) with the arena switched to mfl_main_arena — the
+// reference's replacement for the JSON round-trip.
 func cg_promote(tn, e) (out) {
     out = e
     if tn == "" { return out }
     if chan_needs_json(tn) == 1 {
-        ser := json_serializer(tn)
-        des := json_parser(tn)
+        cp := promote_copier(tn)
+        if cp == "" { g_cg_unsup = 1  return out }
         id := g_tmpid
         g_tmpid = g_tmpid + 1
         ids := str(id)
-        out = "({ " + ctype_name(tn) + " _pg" + ids + " = " + e + "; if (mfl_arena_cur != NULL && mfl_arena_cur != &mfl_main_arena) { char* _pj" + ids + " = " + ser + "(_pg" + ids + "); const char* _pp" + ids + " = _pj" + ids + "; mfl_arena* _pa" + ids + " = mfl_arena_cur; mfl_arena_cur = &mfl_main_arena; _pg" + ids + " = " + des + "(&_pp" + ids + "); mfl_arena_cur = _pa" + ids + "; } _pg" + ids + "; })"
+        out = "({ " + ctype_name(tn) + " _pg" + ids + " = " + e + "; if (mfl_arena_cur != NULL && mfl_arena_cur != &mfl_main_arena) { mfl_arena* _pa" + ids + " = mfl_arena_cur; mfl_arena_cur = &mfl_main_arena; _pg" + ids + " = " + cp + "(_pg" + ids + "); mfl_arena_cur = _pa" + ids + "; } _pg" + ids + "; })"
         return out
     }
     offs := chan_str_offsets(tn, "")
@@ -285,6 +286,107 @@ func chan_json_fns(t) (ser, des) {
     jsonfn_emit("static char* " + ser + "(const void* _e) { return " + sfn + "(*(const " + ct + "*)_e); }\n")
     jsonfn_emit("static void " + des + "(const char* _j, void* _o) { const char* _p = _j; *(" + ct + "*)_o = " + dfn + "(&_p); }\n")
     chanjsonmemo_set(t, ser, des)
+}
+
+// ---- #783: per-type arena-promoting deep copiers ----
+// Port of codegen.go's promoteCopier: a memoized, recursive, type-string-keyed
+// C-function-TEXT generator, the same shape as json_serializer/json_parser.
+// cg_promote calls it with mfl_arena_cur switched to mfl_main_arena, so every
+// mfl_alloc inside lands in the main arena — the typed replacement for the
+// JSON round-trip, which cost ~9x the data size in transient allocations.
+// Unlike copy()'s deepCopier, strings and bytes ARE copied (a global must not
+// keep pointers into a reclaimed arena); scalars return "" — the value is its
+// own copy. Channels/function values mark the compile unsupported, the same
+// boundary the Go side rejects at compile time.
+var g_pcopyid = 0
+var g_pcopyfns = []string{}    // accumulated generated copier text -- spliced
+                               // before globals in cg_program, the reference's
+                               // copyProtos/copyFns position
+var g_pcopyprotos = []string{} // their prototypes, spliced before the bodies
+var g_pcopymemo_k = []string{}
+var g_pcopymemo_v = []string{}
+func pcopyfn_emit(s) { g_pcopyfns = append(g_pcopyfns, s) }
+func pcopyproto_emit(s) { g_pcopyprotos = append(g_pcopyprotos, s) }
+func pcopymemo_get(t) (name, found) {
+    i := 0
+    for i < len(g_pcopymemo_k) { if g_pcopymemo_k[i] == t { name = g_pcopymemo_v[i]  found = 1  return name, found }  i = i + 1 }
+}
+func pcopymemo_set(t, name) { g_pcopymemo_k = append(g_pcopymemo_k, t)  g_pcopymemo_v = append(g_pcopymemo_v, name) }
+
+// promote_copier ensures a C function exists that returns a value of MFL type
+// `t` with every arena-backed payload re-allocated in the CURRENT arena,
+// returning its name ("" for scalars — nothing to rebuild). Recurses into
+// element/field/value types, emitting children before parents; the name is
+// memoized BEFORE recursing so a self-referential type terminates.
+func promote_copier(t) (name) {
+    memo, found := pcopymemo_get(t)
+    if found == 1 { name = memo  return name }
+    if t == "int" || t == "float" || t == "bool" || t == "" { name = ""  return name }
+    if t == "string" {
+        name = "mfl_pcopy_v" + str(g_pcopyid)
+        g_pcopyid = g_pcopyid + 1
+        pcopymemo_set(t, name)
+        pcopyproto_emit("static char* " + name + "(char* v);\n")
+        pcopyfn_emit("static char* " + name + "(char* v) {\n    return v ? mfl_dup(v) : NULL;\n}\n")
+        return name
+    }
+    if t == "bytes" {
+        name = "mfl_pcopy_v" + str(g_pcopyid)
+        g_pcopyid = g_pcopyid + 1
+        pcopymemo_set(t, name)
+        pcopyproto_emit("static mfl_bytes " + name + "(mfl_bytes v);\n")
+        pcopyfn_emit("static mfl_bytes " + name + "(mfl_bytes v) {\n    mfl_bytes r = v;\n    r.data = (uint8_t*)mfl_alloc(v.len ? (size_t)v.len : 1);\n    if (v.len) memcpy(r.data, v.data, (size_t)v.len);\n    return r;\n}\n")
+        return name
+    }
+    if has_prefix(t, "chan ") { g_cg_unsup = 1  name = ""  return name }
+    if has_prefix(t, "func") { g_cg_unsup = 1  name = ""  return name }
+    name = "mfl_pcopy_v" + str(g_pcopyid)
+    g_pcopyid = g_pcopyid + 1
+    pcopymemo_set(t, name)   // reserve before recursion
+    ct := ctype_name(t)
+    // a prototype, because types recurse: a struct with a []Self field makes
+    // the slice copier reference the struct copier reserved-but-not-yet-emitted
+    pcopyproto_emit("static " + ct + " " + name + "(" + ct + " v);\n")
+    body := ""
+    if has_prefix(t, "[]") {
+        elem := substr(t, 2, len(t))
+        ep := promote_copier(elem)
+        ect := ctype_name(elem)
+        inner := ""
+        if ep != "" { inner = "\n        ((" + ect + "*)r.data)[i] = " + ep + "(((" + ect + "*)r.data)[i]);" }
+        // a fresh buffer of exactly len elements -- carried-over capacity would
+        // hand the copy a slice append() could grow into shared memory
+        body = "mfl_slice r = v;\n    if (v.len > 0) {\n        r.data = mfl_alloc((size_t)(v.len * (int64_t)sizeof(" + ect + ")));\n        memcpy(r.data, v.data, (size_t)(v.len * (int64_t)sizeof(" + ect + ")));\n        r.cap = v.len;\n    } else {\n        r.data = NULL; r.cap = 0;\n    }\n    for (int64_t i = 0; i < r.len; i++) {(void)i;" + inner + "}\n    return r;"
+    }
+    if body == "" && has_prefix(t, "map[") {
+        kt, vt := split_map_type(t)
+        vp := promote_copier(vt)
+        kct := ctype_name(kt)
+        vct := ctype_name(vt)
+        keyisstr := 0
+        getcall := "mfl_map_get(v, _k, NULL, &_val);"
+        setcall := "mfl_map_set(m, _k, NULL, &_val);"
+        if kt == "string" { keyisstr = 1  getcall = "mfl_map_get(v, 0, _k, &_val);"  setcall = "mfl_map_set(m, 0, _k, &_val);" }
+        deep := ""
+        if vp != "" { deep = "_val = " + vp + "(_val);" }
+        body = "mfl_map* m = mfl_make_map(" + str(keyisstr) + ", sizeof(" + vct + "));\n    mfl_slice _ks = mfl_map_keys(v);\n    for (int64_t i = 0; i < _ks.len; i++) {\n        " + kct + " _k = ((" + kct + "*)_ks.data)[i];\n        " + vct + " _val; " + getcall + "\n        " + deep + "\n        " + setcall + "\n    }\n    return m;"
+    }
+    if body == "" {
+        di := struct_def_idx(t)
+        if di < 0 { g_cg_unsup = 1  name = ""  return name }
+        d := g_structdefs[di]
+        b := ct + " r = v;\n"
+        j := 0
+        for j < len(d.fnames) {
+            fp := promote_copier(d.ftypes[j])
+            if fp != "" { b = b + "    r.f_" + d.fnames[j] + " = " + fp + "(v.f_" + d.fnames[j] + ");\n" }
+            j = j + 1
+        }
+        b = b + "    return r;"
+        body = b
+    }
+    pcopyfn_emit("static " + ct + " " + name + "(" + ct + " v) {\n    " + body + "\n}\n")
+    return name
 }
 
 // element/map accessors from a node's slot

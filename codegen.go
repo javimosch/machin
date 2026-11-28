@@ -36,7 +36,7 @@ func CompileToCTarget(p *Program, safe bool, target string) (string, []string, e
 			return "", nil, err
 		}
 	}
-	g := &cgen{c: c, safe: safe, target: target, probeVars: debugProbeVars, cover: coverFuncs, covIdx: map[string]int{}, covStmt: map[Stmt]int{}, jsonMemo: map[string]string{}, parseMemo: map[string]string{}, sortMemo: map[string]string{}, copyMemo: map[string]string{}, chanJSONMemo: map[string][2]string{}}
+	g := &cgen{c: c, safe: safe, target: target, probeVars: debugProbeVars, cover: coverFuncs, covIdx: map[string]int{}, covStmt: map[Stmt]int{}, jsonMemo: map[string]string{}, parseMemo: map[string]string{}, sortMemo: map[string]string{}, copyMemo: map[string]string{}, pcopyMemo: map[string]string{}, chanJSONMemo: map[string][2]string{}}
 	src, err := g.program(p)
 	if err != nil {
 		return "", nil, err
@@ -182,6 +182,8 @@ type cgen struct {
 	copyProtos   strings.Builder   // ...and their prototypes, for recursive types
 	copyMemo     map[string]string // type string -> deep-copy function name
 	copyID       int
+	pcopyMemo    map[string]string // type string -> arena-promoting copier name (#783)
+	pcopyID      int
 	jsonMemo     map[string]string    // type string -> serializer function name
 	parseMemo    map[string]string    // type string -> parser function name
 	chanJSONMemo map[string][2]string // type string -> {serWrapper, desWrapper}
@@ -255,7 +257,7 @@ func (g *cgen) library() bool { return g.target == targetAndroidLib }
 // wasm covers both wasm targets: headerless externs are imports in either.
 func (g *cgen) wasm() bool         { return g.target == targetWasm || g.freestanding() }
 func (g *cgen) freestanding() bool { return g.target == targetWasmFreestanding }
-func (g *cgen) windows() bool { return g.target == targetWindows }
+func (g *cgen) windows() bool      { return g.target == targetWindows }
 
 const cRuntime = `#define _GNU_SOURCE
 #ifdef _WIN32
@@ -11002,31 +11004,32 @@ func (g *cgen) chanNeedsJSON(typeStr string) bool {
 // a use-after-free. Scalars and channels carry no arena payload by value and
 // pass through unchanged, as does anything assigned on the main arena (the
 // emitted check is one comparison). String-bearing values use the same
-// offset table as channel freeze/thaw; slice/map values go through the JSON
-// round-trip with the arena switched to mfl_main_arena for the parse, which
-// also lands map entries in malloc (m->ar == 0) so later goroutine writes
-// stay stable.
+// offset table as channel freeze/thaw; slice/map values go through a typed
+// deep copy (promoteCopier, #783) with the arena switched to mfl_main_arena —
+// replacing the JSON round-trip, which cost ~9x the data size in transient
+// allocations. Maps still land in malloc (m->ar == 0 under the main arena) so
+// later goroutine writes stay stable.
 func (g *cgen) promoteGlobal(typeStr, e string) (string, error) {
 	if typeStr == "" {
 		return e, nil
 	}
 	if g.chanNeedsJSON(typeStr) {
-		ser, err := g.jsonSerializer(typeStr)
+		cp, err := g.promoteCopier(typeStr)
 		if err != nil {
 			return "", err
 		}
-		des, err := g.jsonParser(typeStr)
-		if err != nil {
-			return "", err
+		if cp == "" {
+			// unreachable: chanNeedsJSON types always get a copier — but a
+			// silent pass-through here would leave the global dangling
+			return "", fmt.Errorf("copy: cannot promote a value of type %q", typeStr)
 		}
 		id := g.tmpID
 		g.tmpID++
 		ids := fmt.Sprint(id)
-		return fmt.Sprintf("({ %s _pg%s = %s; if (mfl_arena_cur != NULL && mfl_arena_cur != &mfl_main_arena) { char* _pj%s = %s(_pg%s); const char* _pp%s = _pj%s; mfl_arena* _pa%s = mfl_arena_cur; mfl_arena_cur = &mfl_main_arena; _pg%s = %s(&_pp%s); mfl_arena_cur = _pa%s; } _pg%s; })",
+		return fmt.Sprintf("({ %s _pg%s = %s; if (mfl_arena_cur != NULL && mfl_arena_cur != &mfl_main_arena) { mfl_arena* _pa%s = mfl_arena_cur; mfl_arena_cur = &mfl_main_arena; _pg%s = %s(_pg%s); mfl_arena_cur = _pa%s; } _pg%s; })",
 			cTypeName(typeStr), ids, e,
-			ids, ser, ids,
-			ids, ids, ids,
-			ids, des, ids,
+			ids,
+			ids, cp, ids,
 			ids, ids), nil
 	}
 	offs := g.chanStrOffsets(typeStr, "")
@@ -11232,6 +11235,134 @@ func (g *cgen) deepCopier(typeStr string) (string, error) {
 		b.WriteString(fmt.Sprintf("%s r = v;\n", ct))
 		for _, f := range td.Fields {
 			fp, err := g.deepCopier(f.Type)
+			if err != nil {
+				return "", err
+			}
+			if fp == "" {
+				continue
+			}
+			fmt.Fprintf(&b, "    r.f_%s = %s(v.f_%s);\n", f.Name, fp, f.Name)
+		}
+		b.WriteString("    return r;")
+		body = b.String()
+	}
+
+	fmt.Fprintf(&g.copyFns, "static %s %s(%s v) {\n    %s\n}\n", ct, name, ct, body)
+	return name, nil
+}
+
+// promoteCopier ensures a C function exists that returns a value of the given
+// MFL type with every arena-backed payload re-allocated in the CURRENT arena,
+// and returns that function's name. promoteGlobal switches mfl_arena_cur to
+// mfl_main_arena around the call, so "current" is the main arena — the typed
+// replacement for the JSON serialize/parse round-trip (#783), which cost ~9x
+// the data size in transient allocations (a 50 MB []int added ~444 MB).
+//
+// Same shape as deepCopier — slices, maps and structs are rebuilt; scalars
+// pass through — with one deliberate difference: strings and bytes ARE copied
+// (mfl_dup / a memcpy into the arena), because a global must not keep pointers
+// into an arena that will be reclaimed. Channels and function values are
+// refused with the same messages copy() uses.
+func (g *cgen) promoteCopier(typeStr string) (string, error) {
+	if name, ok := g.pcopyMemo[typeStr]; ok {
+		return name, nil
+	}
+	switch typeStr {
+	case "int", "float", "bool", "":
+		// nothing arena-backed to rebuild
+		return "", nil
+	case "string":
+		name := fmt.Sprintf("mfl_pcopy_v%d", g.pcopyID)
+		g.pcopyID++
+		g.pcopyMemo[typeStr] = name
+		fmt.Fprintf(&g.copyProtos, "static char* %s(char* v);\n", name)
+		fmt.Fprintf(&g.copyFns, "static char* %s(char* v) {\n    return v ? mfl_dup(v) : NULL;\n}\n", name)
+		return name, nil
+	case "bytes":
+		name := fmt.Sprintf("mfl_pcopy_v%d", g.pcopyID)
+		g.pcopyID++
+		g.pcopyMemo[typeStr] = name
+		fmt.Fprintf(&g.copyProtos, "static mfl_bytes %s(mfl_bytes v);\n", name)
+		fmt.Fprintf(&g.copyFns, "static mfl_bytes %s(mfl_bytes v) {\n    mfl_bytes r = v;\n    r.data = (uint8_t*)mfl_alloc(v.len ? (size_t)v.len : 1);\n    if (v.len) memcpy(r.data, v.data, (size_t)v.len);\n    return r;\n}\n", name)
+		return name, nil
+	}
+	if strings.HasPrefix(typeStr, "chan ") {
+		return "", fmt.Errorf("copy: a channel is a rendezvous, not a value — copying one would give you a second handle to the same queue, which is what you already have")
+	}
+	if strings.HasPrefix(typeStr, "func") {
+		return "", fmt.Errorf("copy: a function value captures its environment by reference; copying it would not copy what it captured")
+	}
+	name := fmt.Sprintf("mfl_pcopy_v%d", g.pcopyID)
+	g.pcopyID++
+	g.pcopyMemo[typeStr] = name // reserve before recursion
+	ct := cTypeName(typeStr)
+	// A PROTOTYPE, BECAUSE TYPES RECURSE — same hazard copyProtos solves for
+	// deepCopier (#639): a struct with a []Self field references the copier
+	// reserved-but-not-yet-emitted.
+	fmt.Fprintf(&g.copyProtos, "static %s %s(%s v);\n", ct, name, ct)
+	var body string
+
+	switch {
+	case strings.HasPrefix(typeStr, "[]"):
+		elem := typeStr[2:]
+		ep, err := g.promoteCopier(elem)
+		if err != nil {
+			return "", err
+		}
+		ect := cTypeName(elem)
+		inner := ""
+		if ep != "" {
+			inner = fmt.Sprintf("\n        ((%s*)r.data)[i] = %s(((%s*)r.data)[i]);", ect, ep, ect)
+		}
+		// A fresh buffer of exactly len elements, allocated in the current
+		// (main) arena — same reasoning as deepCopier: carried-over capacity
+		// would hand the copy a slice append() could grow into shared memory.
+		body = fmt.Sprintf(`mfl_slice r = v;
+    if (v.len > 0) {
+        r.data = mfl_alloc((size_t)(v.len * (int64_t)sizeof(%s)));
+        memcpy(r.data, v.data, (size_t)(v.len * (int64_t)sizeof(%s)));
+        r.cap = v.len;
+    } else {
+        r.data = NULL; r.cap = 0;
+    }
+    for (int64_t i = 0; i < r.len; i++) {(void)i;%s}
+    return r;`, ect, ect, inner)
+	case strings.HasPrefix(typeStr, "map["):
+		kt, vt, err := splitMapType(typeStr)
+		if err != nil {
+			return "", err
+		}
+		vp, err := g.promoteCopier(vt)
+		if err != nil {
+			return "", err
+		}
+		kct, vct := cTypeName(kt), cTypeName(vt)
+		keyIsStr, getCall, setCall := 0, "mfl_map_get(v, _k, NULL, &_val);", "mfl_map_set(m, _k, NULL, &_val);"
+		if kt == "string" {
+			keyIsStr, getCall, setCall = 1, "mfl_map_get(v, 0, _k, &_val);", "mfl_map_set(m, 0, _k, &_val);"
+		}
+		deep := ""
+		if vp != "" {
+			deep = fmt.Sprintf("_val = %s(_val);", vp)
+		}
+		body = fmt.Sprintf(`mfl_map* m = mfl_make_map(%d, sizeof(%s));
+    mfl_slice _ks = mfl_map_keys(v);
+    for (int64_t i = 0; i < _ks.len; i++) {
+        %s _k = ((%s*)_ks.data)[i];
+        %s _val; %s
+        %s
+        %s
+    }
+    return m;`, keyIsStr, vct, kct, kct, vct, getCall, deep, setCall)
+	default:
+		td, ok := g.c.StructTypes()[typeStr]
+		if !ok {
+			return "", fmt.Errorf("copy: cannot copy a value of type %q", typeStr)
+		}
+		var b strings.Builder
+		b.WriteString(fmt.Sprintf("%s r = v;\n", ct))
+		for _, f := range td.Fields {
+			fp, err := g.promoteCopier(f.Type)
 			if err != nil {
 				return "", err
 			}

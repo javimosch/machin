@@ -536,6 +536,35 @@ func main() {
 EOF
 run "$T/h26.src"
 
+# h27 — #783: globals holding slices/maps/structs-with-slices promote through
+# typed mfl_pcopy_vN deep copiers (not the JSON round-trip): nested struct
+# fields, map values, and [][]T all emit copier functions identically.
+cat > "$T/h27.src" <<'EOF'
+type Item struct { tag string  vals []int }
+var gscores = make(map[string]int)
+var gitems = []Item{}
+var gnested = [][]int{}
+func writer(done) {
+    m := make(map[string]int)
+    m["a"] = 1
+    m["b"] = 2
+    gscores = m
+    items := []Item{}
+    items = append(items, Item{tag: "t" + "1", vals: []int{7, 8}})
+    gitems = items
+    gnested = [][]int{[]int{1, 2}, []int{3}}
+    done <- 1
+}
+func main() {
+    done := make(chan int)
+    go writer(done)
+    <-done
+    sleep(30)
+    println(str(gscores["a"]) + " " + str(len(gitems)) + " " + gitems[0].tag + " " + str(gitems[0].vals[1]) + " " + str(gnested[1][0]))
+}
+EOF
+run "$T/h27.src"
+
 # SELF-APPLICATION: the MFL codegen emits byte-identical C for the compiler's OWN
 # source (checker + full codegen) — the fixpoint-adjacent milestone.
 $N "$MACHIN" encode selfhost/lex.src selfhost/parse.src selfhost/check.src \
