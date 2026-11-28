@@ -89,6 +89,12 @@ func at(v) (b) {
     t := T[tp]
     b = (t.kind == 5 || t.kind == 6) && t.val == v
 }
+// atn: is the token n positions ahead punctuation/operator with this value?
+// (a string literal can share the text — only punct/op kinds count)
+func atn(n, v) (b) {
+    t := T[tp + n]
+    b = (t.kind == 5 || t.kind == 6) && t.val == v
+}
 func eat(v) { if at(v) { adv() } }   // valid corpus -> lenient is exact
 
 // ---- integer literals (base 0: decimal / 0x / 0b / 0o) ----
@@ -140,7 +146,7 @@ func parse_expr() (idx) { idx = parse_binary(1) }
 // case's channel. Port of parser.go parseExprForStmt (issue #208).
 func parse_expr_for_stmt() (idx) {
     left := parse_unary()
-    if pk().val == "<-" { idx = left  return idx }
+    if at("<-") { idx = left  return idx }
     idx = parse_binary_from(left, 1)
 }
 
@@ -194,17 +200,16 @@ func parse_unary() (idx) {
 func parse_postfix() (idx) {
     x := parse_primary()
     while true {
-        v := pk().val
-        if v == "." {
+        if at(".") {
             adv()
             nm := adv().val
             x = emit(Node{kind: K_FIELD, a: x, s: nm})
         } else {
-            if v == "(" {
+            if at("(") {
                 kids, _ := parse_call_args()
                 x = emit(Node{kind: K_CALLV, a: x, kids: kids})
             } else {
-                if v == "[" {
+                if at("[") {
                     adv()
                     ix := parse_expr()
                     eat("]")
@@ -232,8 +237,8 @@ func parse_primary() (idx) {
     }
     if t.kind == 1 {
         adv()
-        if pk().val == "(" { idx = parse_call(t.val)  return idx }
-        if pk().val == "{" { if is_known_struct(t.val) { idx = parse_struct_lit(t.val)  return idx } }
+        if at("(") { idx = parse_call(t.val)  return idx }
+        if at("{") { if is_known_struct(t.val) { idx = parse_struct_lit(t.val)  return idx } }
         idx = emit(Node{kind: K_ID, s: t.val})
         return idx
     }
@@ -287,7 +292,7 @@ func parse_struct_lit(tn) (idx) {
     while at("}") == false {
         if pk().kind == 0 { break }
         if pk().kind == 1 {
-            if T[tp + 1].val == ":" {
+            if atn(1, ":") {
                 nm := adv().val
                 adv()
                 val := parse_expr()
@@ -488,14 +493,14 @@ func parse_func_lit() (idx) {
 func parse_block() (stmts) {
     eat("{")
     stmts = []int{}
-    while pk().val != "}" {
+    while at("}") == false {
         if pk().kind == 0 { break }
         if g_err == 1 { break }
         before := tp
         s := parse_stmt()
         stmts = append(stmts, s)
         if tp == before { g_err = 1  break }   // no progress => malformed; bail (never hang)
-        while pk().val == ";" { adv() }
+        while at(";") { adv() }
     }
     eat("}")
 }
@@ -516,7 +521,7 @@ func parse_stmt() (idx) {
     if t.kind == 7 {
         if t.val == "return" {
             adv()
-            if pk().val == "}" || pk().val == ";" { idx = emit(Node{kind: K_RETURN})  return idx }
+            if at("}") || at(";") { idx = emit(Node{kind: K_RETURN})  return idx }
             vals := parse_expr_list()
             idx = emit(Node{kind: K_RETURN, kids: vals})
             return idx
@@ -539,8 +544,8 @@ func parse_stmt() (idx) {
         }
     }
     if t.kind == 1 {
-        if T[tp + 1].val == "," { idx = parse_multi_assign()  return idx }
-        if T[tp + 1].val == ":=" {
+        if atn(1, ",") { idx = parse_multi_assign()  return idx }
+        if atn(1, ":=") {
             name := adv().val
             adv()
             val := parse_expr()
@@ -549,13 +554,13 @@ func parse_stmt() (idx) {
         }
     }
     x := parse_expr_for_stmt()
-    if pk().val == "<-" {
+    if at("<-") {
         adv()
         val := parse_expr()
         idx = emit(Node{kind: K_SEND, a: x, b: val})
         return idx
     }
-    if pk().val == "=" {
+    if at("=") {
         adv()
         val := parse_expr()
         xk := nodes[x].kind
@@ -574,9 +579,9 @@ func parse_if() (idx) {
     cond := parse_expr()
     then := parse_block()
     els := []int{}
-    if pk().val == "else" {
+    if pk().kind == 7 && pk().val == "else" {
         adv()
-        if pk().val == "if" {
+        if pk().kind == 7 && pk().val == "if" {
             s := parse_if()
             els = append(els, s)
         } else {
@@ -595,14 +600,14 @@ func parse_while() (idx) {
 
 func parse_for() (idx) {
     adv()   // for
-    if pk().val == "{" {
+    if at("{") {
         body := parse_block()
         c := emit(Node{kind: K_BOOL, ival: 1})
         idx = emit(Node{kind: K_WHILE, a: c, kids: body})
         return idx
     }
     if pk().kind == 1 {
-        if T[tp + 1].val == ":=" || T[tp + 1].val == "," { idx = parse_range()  return idx }
+        if atn(1, ":=") || atn(1, ",") { idx = parse_range()  return idx }
     }
     cond := parse_expr()
     body := parse_block()
@@ -612,7 +617,7 @@ func parse_for() (idx) {
 func parse_range() (idx) {
     key := adv().val
     val := ""
-    if pk().val == "," { adv()  val = adv().val }
+    if at(",") { adv()  val = adv().val }
     eat(":=")
     adv()   // range keyword
     x := parse_expr()
@@ -624,7 +629,7 @@ func parse_multi_assign() (idx) {
     names := []string{}
     while true {
         names = append(names, adv().val)
-        if pk().val != "," { break }
+        if at(",") == false { break }
         adv()
     }
     op := pk().val
@@ -636,15 +641,15 @@ func parse_multi_assign() (idx) {
 func parse_select_body() (stmts) {
     stmts = []int{}
     while true {
-        v := pk().val
-        if v == "case" || v == "default" || v == "}" { break }
+        if at("}") { break }
         if pk().kind == 0 { break }
+        if pk().kind == 1 && (pk().val == "case" || pk().val == "default") { break }
         if g_err == 1 { break }
         before := tp
         s := parse_stmt()
         stmts = append(stmts, s)
         if tp == before { g_err = 1  break }
-        while pk().val == ";" { adv() }
+        while at(";") { adv() }
     }
 }
 
@@ -654,11 +659,11 @@ func parse_select() (idx) {
     cases := []int{}
     deflt := []int{}
     hasdef := 0
-    while pk().val != "}" {
+    while at("}") == false {
         if pk().kind == 0 { break }
         if g_err == 1 { break }
         sbefore := tp
-        if pk().val == "default" {
+        if pk().kind == 1 && pk().val == "default" {
             adv()
             eat(":")
             deflt = parse_select_body()
@@ -671,14 +676,14 @@ func parse_select() (idx) {
         cb := -1
         cname := ""
         cok := ""
-        if pk().val == "<-" {
+        if at("<-") {
             adv()
             ca = parse_expr()
             cname = "_"
         } else {
-            if pk().kind == 1 && (T[tp + 1].val == ":=" || T[tp + 1].val == ",") {
+            if pk().kind == 1 && (atn(1, ":=") || atn(1, ",")) {
                 cname = adv().val
-                if pk().val == "," { adv()  cok = adv().val }
+                if at(",") { adv()  cok = adv().val }
                 eat(":=")
                 eat("<-")
                 ca = parse_expr()
@@ -702,7 +707,7 @@ func parse_select() (idx) {
 // ---- declarations ----
 func parse_func_decl() (idx) {
     exported := 0
-    if pk().val == "export" { adv()  exported = 1 }
+    if pk().kind == 7 && pk().val == "export" { adv()  exported = 1 }
     adv()   // func keyword
     name := adv().val
     eat("(")
@@ -729,7 +734,7 @@ func parse_func_decl() (idx) {
     // falsify pass reads them; codegen ignores kids2 for K_FUNC.
     reqs := []int{}
     enss := []int{}
-    while pk().val == "requires" || pk().val == "ensures" {
+    while pk().kind == 1 && (pk().val == "requires" || pk().val == "ensures") {
         kw := adv().val
         pred := parse_expr()
         if kw == "requires" { reqs = append(reqs, pred) } else { enss = append(enss, pred) }
