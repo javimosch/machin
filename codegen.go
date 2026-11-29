@@ -4366,7 +4366,9 @@ static int mfl_js_null(const char** p) {
 }
 static int64_t mfl_js_int(const char** p) { if (mfl_js_null(p)) return 0; char* e; long long v = strtoll(*p, &e, 10); *p = e; return v; }
 static double mfl_js_float(const char** p) { if (mfl_js_null(p)) return 0; char* e; double v = strtod(*p, &e); *p = e; return v; }
-static int mfl_js_bool(const char** p) { if (mfl_js_null(p)) return 0; if (**p=='t') { *p += 4; return 1; } if (**p=='f') { *p += 5; return 0; } return 0; }
+/* a cut-off literal must not carry the cursor past the terminator (#790) */
+static void mfl_js_advance(const char** p, int n) { while (n-- > 0 && **p) (*p)++; }
+static int mfl_js_bool(const char** p) { if (mfl_js_null(p)) return 0; if (**p=='t') { mfl_js_advance(p, 4); return 1; } if (**p=='f') { mfl_js_advance(p, 5); return 0; } return 0; }
 /* mfl_hex4: the 4 hex digits at p as an int, or -1 if any of them aren't hex
    (a malformed \u escape -- the caller falls back to treating it literally). */
 static int mfl_hex4(const char* p) {
@@ -4406,6 +4408,7 @@ static char* mfl_js_str(const char** p) {
         char c = **p;
         if (c == '\\') {
             (*p)++; char e = **p;
+            if (!e) break; /* input cut off after the backslash (#790) */
             if (e == 'u') {
                 int cp = mfl_hex4(*p + 1);
                 if (cp < 0) { out[j++] = 'u'; (*p)++; }
@@ -10894,6 +10897,40 @@ func (g *cgen) stringZeroInits(typeStr string) []string {
 	return inits
 }
 
+// mapZeroFills returns C statements giving every still-NULL map reachable
+// through struct fields of lv an empty map. A parsed struct whose input lacks a
+// map field would otherwise hold NULL, and len()/json() segfault on it (#791).
+// It runs after parsing: seeding before would leak a map on the main arena each
+// time the input does supply the field.
+func (g *cgen) mapZeroFills(typeStr, lv string) (string, error) {
+	td, ok := g.c.StructTypes()[typeStr]
+	if !ok {
+		return "", nil
+	}
+	var b strings.Builder
+	for _, f := range td.Fields {
+		path := lv + ".f_" + f.Name
+		if strings.HasPrefix(f.Type, "map[") {
+			kt, vt, err := splitMapType(f.Type)
+			if err != nil {
+				return "", err
+			}
+			keyIsStr := 0
+			if kt == "string" {
+				keyIsStr = 1
+			}
+			fmt.Fprintf(&b, "if (!%s) %s = mfl_make_map(%d, sizeof(%s)); ", path, path, keyIsStr, cTypeName(vt))
+		} else {
+			sub, err := g.mapZeroFills(f.Type, path)
+			if err != nil {
+				return "", err
+			}
+			b.WriteString(sub)
+		}
+	}
+	return b.String(), nil
+}
+
 // structLit emits a C compound literal: (mfl_Point){ .f_x = (1), .f_y = (2) }
 // for keyed literals, or positional (mfl_Point){ (1), (2) }. Omitted keyed fields
 // are zero-filled, with string fields explicitly "" (not NULL) per stringZeroInits.
@@ -11568,8 +11605,16 @@ func (g *cgen) jsonParser(typeStr string) (string, error) {
 		} else {
 			fmt.Fprintf(&b, "%s out = {0};\n", ct)
 		}
-		b.WriteString(`    if (mfl_js_null(p)) return out;
-    mfl_js_ws(p);
+		fills, err := g.mapZeroFills(typeStr, "out")
+		if err != nil {
+			return "", err
+		}
+		early := "return out;"
+		if fills != "" {
+			early = "{ " + fills + "return out; }"
+		}
+		b.WriteString("    if (mfl_js_null(p)) " + early + "\n")
+		b.WriteString(`    mfl_js_ws(p);
     if (**p == '{') {
         (*p)++; mfl_js_ws(p);
         if (**p != '}') {
@@ -11594,7 +11639,11 @@ func (g *cgen) jsonParser(typeStr string) (string, error) {
         }
         mfl_js_ws(p); if (**p == '}') (*p)++;
     }
-    return out;`)
+`)
+		if fills != "" {
+			b.WriteString("    " + fills + "\n")
+		}
+		b.WriteString(`    return out;`)
 		body = b.String()
 	}
 
