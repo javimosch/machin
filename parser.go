@@ -542,14 +542,14 @@ func (p *Parser) parseBlock() ([]Stmt, error) {
 		return nil, err
 	}
 	var stmts []Stmt
-	for p.peek().Val != "}" && p.peek().Kind != TEOF {
+	for !p.atPunct("}") && p.peek().Kind != TEOF {
 		ss, err := p.parseStmt()
 		if err != nil {
 			return nil, err
 		}
 		stmts = append(stmts, ss...)
 		// optional semicolons
-		for p.peek().Val == ";" {
+		for p.atPunct(";") {
 			p.next()
 		}
 	}
@@ -569,7 +569,7 @@ func (p *Parser) parseStmt() ([]Stmt, error) {
 		switch t.Val {
 		case "return":
 			p.next()
-			if p.peek().Val == "}" || p.peek().Val == ";" {
+			if p.atPunct("}") || p.atPunct(";") {
 				return []Stmt{&ReturnStmt{}}, nil
 			}
 			vals, err := p.parseExprList()
@@ -642,7 +642,7 @@ func (p *Parser) parseStmt() ([]Stmt, error) {
 		}
 	}
 	// declaration: ident := expr
-	if t.Kind == TIdent && p.toks[p.pos+1].Val == ":=" {
+	if t.Kind == TIdent && isPunctTok(p.toks[p.pos+1], ":=") {
 		name := p.next().Val
 		p.next() // :=
 		val, err := p.parseExpr()
@@ -660,10 +660,10 @@ func (p *Parser) parseStmt() ([]Stmt, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.peek().Val == "," {
+	if p.atPunct(",") {
 		return p.parseMultiAssign(x)
 	}
-	if p.peek().Val == "<-" { // channel send: ch <- v
+	if p.atPunct("<-") { // channel send: ch <- v
 		p.next()
 		val, err := p.parseExpr()
 		if err != nil {
@@ -671,7 +671,7 @@ func (p *Parser) parseStmt() ([]Stmt, error) {
 		}
 		return []Stmt{&SendStmt{Ch: x, Val: val}}, nil
 	}
-	if p.peek().Val == "=" {
+	if p.atPunct("=") {
 		p.next()
 		val, err := p.parseExpr()
 		if err != nil {
@@ -702,9 +702,9 @@ func (p *Parser) parseIf() (Stmt, error) {
 		return nil, err
 	}
 	var els []Stmt
-	if p.peek().Val == "else" {
+	if p.peek().Kind == TKeyword && p.peek().Val == "else" {
 		p.next()
-		if p.peek().Val == "if" {
+		if p.peek().Kind == TKeyword && p.peek().Val == "if" {
 			s, err := p.parseIf()
 			if err != nil {
 				return nil, err
@@ -742,9 +742,10 @@ func (p *Parser) parseSelect() (Stmt, error) {
 		return nil, err
 	}
 	sel := &SelectStmt{}
-	for p.peek().Val != "}" && p.peek().Kind != TEOF {
-		kw := p.peek().Val
-		if kw == "default" {
+	for !p.atPunct("}") && p.peek().Kind != TEOF {
+		t := p.peek()
+		kw := t.Val
+		if t.Kind == TIdent && kw == "default" {
 			p.next()
 			if _, err := p.expect(TPunct, ":"); err != nil {
 				return nil, err
@@ -757,12 +758,12 @@ func (p *Parser) parseSelect() (Stmt, error) {
 			sel.HasDefault = true
 			continue
 		}
-		if kw != "case" {
+		if t.Kind != TIdent || kw != "case" {
 			return nil, fmt.Errorf("select: expected 'case' or 'default', got %q", kw)
 		}
 		p.next() // case
 		var sc SelectCase
-		if p.peek().Val == "<-" {
+		if p.atPunct("<-") {
 			// case <-ch:  (receive, discard)
 			p.next()
 			ch, err := p.parseExpr()
@@ -771,11 +772,11 @@ func (p *Parser) parseSelect() (Stmt, error) {
 			}
 			sc.RecvCh = ch
 			sc.Name = "_"
-		} else if p.peek().Kind == TIdent && (p.toks[p.pos+1].Val == ":=" || p.toks[p.pos+1].Val == ",") {
+		} else if p.peek().Kind == TIdent && (isPunctTok(p.toks[p.pos+1], ":=") || isPunctTok(p.toks[p.pos+1], ",")) {
 			// case v := <-ch:   or   case v, ok := <-ch:
 			name := p.next().Val
 			okName := ""
-			if p.peek().Val == "," {
+			if p.atPunct(",") {
 				p.next() // ,
 				ok2, e := p.expect(TIdent, "")
 				if e != nil {
@@ -835,8 +836,9 @@ func (p *Parser) parseSelect() (Stmt, error) {
 func (p *Parser) parseSelectBody() ([]Stmt, error) {
 	var stmts []Stmt
 	for {
-		v := p.peek().Val
-		if v == "case" || v == "default" || v == "}" || p.peek().Kind == TEOF {
+		t := p.peek()
+		if t.Kind == TEOF || p.atPunct("}") ||
+			(t.Kind == TIdent && (t.Val == "case" || t.Val == "default")) {
 			break
 		}
 		ss, err := p.parseStmt()
@@ -844,7 +846,7 @@ func (p *Parser) parseSelectBody() ([]Stmt, error) {
 			return nil, err
 		}
 		stmts = append(stmts, ss...)
-		for p.peek().Val == ";" {
+		for p.atPunct(";") {
 			p.next()
 		}
 	}
@@ -874,7 +876,7 @@ func (p *Parser) parseExprList() ([]Expr, error) {
 // already accepts. `:=` still requires plain identifiers, since it declares.
 func (p *Parser) parseMultiAssign(first Expr) ([]Stmt, error) {
 	targets := []Expr{first}
-	for p.peek().Val == "," {
+	for p.atPunct(",") {
 		p.next()
 		e, err := p.parseExprForStmt()
 		if err != nil {
@@ -950,7 +952,7 @@ func (p *Parser) parseRange() (Stmt, error) {
 		return nil, err
 	}
 	val := ""
-	if p.peek().Val == "," {
+	if p.atPunct(",") {
 		p.next()
 		vt, err := p.expect(TIdent, "")
 		if err != nil {
@@ -981,7 +983,7 @@ func (p *Parser) parseRange() (Stmt, error) {
 //	for cond { ... }   loop while cond
 func (p *Parser) parseFor() (Stmt, error) {
 	p.next() // for
-	if p.peek().Val == "{" {
+	if p.atPunct("{") {
 		body, err := p.parseBlock()
 		if err != nil {
 			return nil, err
@@ -989,7 +991,7 @@ func (p *Parser) parseFor() (Stmt, error) {
 		return &WhileStmt{Cond: &BoolLit{Val: true}, Body: body}, nil
 	}
 	// range header: `for IDENT [, IDENT] := range EXPR`
-	if p.peek().Kind == TIdent && (p.toks[p.pos+1].Val == ":=" || p.toks[p.pos+1].Val == ",") {
+	if p.peek().Kind == TIdent && (isPunctTok(p.toks[p.pos+1], ":=") || isPunctTok(p.toks[p.pos+1], ",")) {
 		return p.parseRange()
 	}
 	cond, err := p.parseExpr()
@@ -1033,7 +1035,7 @@ func (p *Parser) parseExprForStmt() (Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.peek().Val == "<-" {
+	if p.atPunct("<-") {
 		// don't split: this may be a channel send (ch <- v) — leave `<-`
 		// for parseSimpleStmt's send-statement check to claim.
 		return left, nil
@@ -1119,7 +1121,7 @@ func (p *Parser) parsePostfix() (Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	for p.peek().Val == "[" || p.peek().Val == "." || p.peek().Val == "(" {
+	for p.atPunct("[") || p.atPunct(".") || p.atPunct("(") {
 		switch p.peek().Val {
 		case ".":
 			p.next()
@@ -1228,10 +1230,10 @@ func (p *Parser) parsePrimary() (Expr, error) {
 		return nil, fmt.Errorf("unexpected keyword %q", t.Val)
 	case TIdent:
 		p.next()
-		if p.peek().Val == "(" {
+		if p.atPunct("(") {
 			return p.parseCall(t.Val)
 		}
-		if p.peek().Val == "{" && p.structs[t.Val] {
+		if p.atPunct("{") && p.structs[t.Val] {
 			return p.parseStructLit(t.Val)
 		}
 		return &Ident{Name: t.Val}, nil
@@ -1334,7 +1336,7 @@ func (p *Parser) parseStructLit(typeName string) (Expr, error) {
 	lit := &StructLit{Type: typeName}
 	for !p.atPunct("}") && p.peek().Kind != TEOF {
 		// keyed?  ident ':' expr
-		if p.peek().Kind == TIdent && p.toks[p.pos+1].Val == ":" {
+		if p.peek().Kind == TIdent && isPunctTok(p.toks[p.pos+1], ":") {
 			name := p.next().Val
 			p.next() // ':'
 			val, err := p.parseExpr()
@@ -1409,11 +1411,16 @@ func (p *Parser) parseCall(callee string) (Expr, error) {
 
 // parseCallArgs parses a parenthesized argument list, reporting whether the
 // final argument is spread (`expr...`).
+// isPunctTok reports whether token t is the given punctuation/operator —
+// distinct from a string literal that merely has the same value (e.g. ";").
+func isPunctTok(t Token, val string) bool {
+	return (t.Kind == TPunct || t.Kind == TOp) && t.Val == val
+}
+
 // atPunct reports whether the next token is the given punctuation/operator —
 // distinct from a string literal that merely has the same value (e.g. ")").
 func (p *Parser) atPunct(val string) bool {
-	t := p.peek()
-	return (t.Kind == TPunct || t.Kind == TOp) && t.Val == val
+	return isPunctTok(p.peek(), val)
 }
 
 func (p *Parser) parseCallArgs() ([]Expr, bool, error) {
