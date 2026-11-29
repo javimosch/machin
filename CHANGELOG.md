@@ -1,5 +1,75 @@
 # Changelog
 
+## v0.148.0
+
+**JSON safety and fidelity fixes, a faster `parse()`, raw-deflate builtins, and
+fixes for static builds, XML and arena globals. Upgrade if your program calls
+`parse()` on input it did not produce.**
+
+Check before upgrading:
+
+- `deflate_compress`, `deflate_decompress` and `crc32` are now builtin names. A
+  function of your own with one of these names, such as a `crc32`, no longer
+  compiles; rename it.
+- `json()` now writes floats so they read back as the same value (#774). Before,
+  it kept 6 significant digits and silently changed them: `1234567.89` became
+  `1.23457e+06`. Output is longer where it needs to be (`0.1 + 0.2` is
+  `0.30000000000000004`). `str()` is unchanged.
+- Because of that, **serializing full-precision floats is much slower** than in
+  v0.147.0 (see Performance).
+
+Added:
+
+- `deflate_compress`, `deflate_decompress` (with a required output bound) and
+  `crc32`, enough to read and write zip entries such as `.xlsx` (#775).
+
+Fixed:
+
+- `parse()` read past the end of some malformed input: a string cut off after a
+  backslash, or a cut-off `true` or `false` (#790). With an older version,
+  reject untrusted input with `json_valid()` first; it returns `false` for the
+  cases reproduced.
+- A struct map field absent from the input was left NULL, and `json()` or
+  `len()` on it crashed (#791). It is now an empty map. A struct **literal** that
+  omits a map field is not covered by this fix and can still crash.
+- A glibc `--static` binary no longer loads the host's NSS libraries to resolve
+  names, which crashed it on a different glibc (#764). It reads `/etc/hosts` and
+  queries the `resolv.conf` nameservers itself: no mDNS or LLMNR, and no
+  `nsswitch.conf` ordering.
+- `return ";"` and other string literals whose text is punctuation or a keyword
+  are no longer parsed as that token (#786).
+- zlib and deflate builtins no longer truncate input over 4 GiB (#779).
+- In `--safe` builds, `chan_free` catches a stale double free, a later use and a
+  free under `select`; such builds keep about 150 bytes per freed channel (#740).
+
+Performance:
+
+- Storing a slice or map in a global from inside an arena or goroutine is now a
+  typed copy instead of a JSON round trip (#783; the PR measured peak added
+  memory falling from 570 MB to 164 MB on its repro).
+- `framework/xml.src`: `xml_parse` is no longer quadratic (#780; the PR measured
+  800 KB going from 7.5 s to 28 ms). The stop argument of its internal
+  `xml_read_until` is now a byte value.
+- `parse()` no longer allocates struct keys or skipped strings (#793), and
+  `json()` writes short decimals directly (#795).
+
+JSON, whole-program time against v0.147.0. About 4 MB of records, or 100,000
+small messages; i5-12400T, gcc 13.3 `-O2`, two runs. These programs do little
+besides JSON, so expect less in an application. Negative is faster.
+
+| workload | parse only | parse + `json()` |
+|---|--:|--:|
+| 234 B message | -21% | -14% |
+| record array | -35% | -14 to -16% |
+| same, 2 fields kept | -57 to -58% | -53% |
+| many escapes | -21 to -22% | -14% |
+| GPS-like floats | -24 to -25% | -46% |
+| full-precision floats | -20% | **+165 to +166% (slower)** |
+
+v0.147.0's output for the two float documents did not hold the input values: 67%
+of the GPS-like numbers and all of the full-precision ones read back different.
+Its speed on full-precision floats came with that loss.
+
 ## v0.147.0
 
 **Unsigned and raw-memory builtins, defined shifts, and terminal, lexer and
