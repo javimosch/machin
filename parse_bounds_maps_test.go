@@ -8,9 +8,6 @@ import (
 // #790: parse() must stay inside its input when it is cut off. Run under
 // AddressSanitizer: without it the over-read is usually silent.
 func TestParseTruncatedInputStaysInBoundsUnderASan(t *testing.T) {
-	if testing.Short() {
-		t.Skip("ASan builds are slow")
-	}
 	t.Setenv("CC", asanCC(t))
 	t.Setenv("ASAN_OPTIONS", "detect_leaks=0")
 	inputs := []string{
