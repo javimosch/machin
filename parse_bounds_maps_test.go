@@ -13,7 +13,7 @@ func TestParseTruncatedInputStaysInBoundsUnderASan(t *testing.T) {
 	inputs := []string{
 		`{"name":"abc\`, `{"zzz":"abc\`, `{"ok":t`, `{"ok":f`, `{"ok":tr`, `{"ok":fals`,
 		`{"name\`, `{"name":"\`, `{"name":"a\u`, `{"name":"a\u12`, `{"name":"\ud83d\`,
-		`{"m":{"a\`, `{"m":{"a":"b\`, `{"tags":["a\`, `{"flags":[t`,
+		`{"m":{"a\`, `{"m":{"a":"b\`, `{"x":{"a\`, `{"x":["b\`, `{"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\`, `{"tags":["a\`, `{"flags":[t`,
 	}
 	var calls strings.Builder
 	for _, in := range inputs {

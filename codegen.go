@@ -4435,12 +4435,33 @@ static char* mfl_js_str(const char** p) {
     if (**p == '"') (*p)++;
     out[j] = 0; return out;
 }
+/* move past a string exactly as mfl_js_str would, without building it */
+static void mfl_js_skipstr(const char** p) {
+    if (mfl_js_null(p)) return;
+    if (**p != '"') return;
+    const char* s = *p + 1;
+    while (*s && *s != '"') s += (*s == '\\' && s[1]) ? 2 : 1;
+    if (*s == '"') s++;
+    *p = s;
+}
+/* a struct field's key, only ever compared: a short one with no escape lands in
+   the caller's buffer, anything else goes through the decoder (#793) */
+static const char* mfl_js_key(const char** p, char* buf, size_t cap) {
+    if (mfl_js_null(p)) return "";
+    if (**p != '"') return "";
+    const char* s = *p + 1; size_t n = 0;
+    while (n < cap - 1 && s[n] && s[n] != '"' && s[n] != '\\') n++;
+    if (s[n] && s[n] != '"') return mfl_js_str(p);
+    memcpy(buf, s, n); buf[n] = 0;
+    *p = s + n + (s[n] == '"');
+    return buf;
+}
 static void mfl_js_skip(const char** p) { /* skip one JSON value, including extra object fields */
     mfl_js_ws(p);
     char c = **p;
-    if (c == '"') { mfl_js_str(p); return; }
+    if (c == '"') { mfl_js_skipstr(p); return; }
     if (c == '{') { (*p)++; mfl_js_ws(p); if (**p=='}') { (*p)++; return; }
-        while (1) { mfl_js_str(p); mfl_js_ws(p); if (**p==':') (*p)++; mfl_js_skip(p); mfl_js_ws(p); if (**p==',') { (*p)++; continue; } break; }
+        while (1) { mfl_js_skipstr(p); mfl_js_ws(p); if (**p==':') (*p)++; mfl_js_skip(p); mfl_js_ws(p); if (**p==',') { (*p)++; continue; } break; }
         if (**p=='}') (*p)++; return; }
     if (c == '[') { (*p)++; mfl_js_ws(p); if (**p==']') { (*p)++; return; }
         while (1) { mfl_js_skip(p); mfl_js_ws(p); if (**p==',') { (*p)++; continue; } break; }
@@ -11619,7 +11640,7 @@ func (g *cgen) jsonParser(typeStr string) (string, error) {
         (*p)++; mfl_js_ws(p);
         if (**p != '}') {
             while (1) {
-                char* _k = mfl_js_str(p); mfl_js_ws(p); if (**p == ':') (*p)++;
+                char _kb[64]; const char* _k = mfl_js_key(p, _kb, sizeof _kb); mfl_js_ws(p); if (**p == ':') (*p)++;
 `)
 		for i, f := range td.Fields {
 			fp, err := g.jsonParser(f.Type)

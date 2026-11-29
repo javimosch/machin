@@ -258,7 +258,7 @@ func json_parser(t) (name) {
         fills := map_zero_fills(t, "out")
         early := "return out;"
         if fills != "" { early = "{ " + fills + "return out; }" }
-        b = b + "    if (mfl_js_null(p)) " + early + "\n    mfl_js_ws(p);\n    if (**p == '{') {\n        (*p)++; mfl_js_ws(p);\n        if (**p != '}') {\n            while (1) {\n                char* _k = mfl_js_str(p); mfl_js_ws(p); if (**p == ':') (*p)++;\n"
+        b = b + "    if (mfl_js_null(p)) " + early + "\n    mfl_js_ws(p);\n    if (**p == '{') {\n        (*p)++; mfl_js_ws(p);\n        if (**p != '}') {\n            while (1) {\n                char _kb[64]; const char* _k = mfl_js_key(p, _kb, sizeof _kb); mfl_js_ws(p); if (**p == ':') (*p)++;\n"
         j := 0
         for j < len(d.fnames) {
             fp := json_parser(d.ftypes[j])
