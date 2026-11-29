@@ -255,7 +255,10 @@ func json_parser(t) (name) {
         b := ct + " out = {0};\n"
         szi := string_zero_inits(t)
         if len(szi) > 0 { b = ct + " out = {" + join(szi, ", ") + "};\n" }
-        b = b + "    if (mfl_js_null(p)) return out;\n    mfl_js_ws(p);\n    if (**p == '{') {\n        (*p)++; mfl_js_ws(p);\n        if (**p != '}') {\n            while (1) {\n                char* _k = mfl_js_str(p); mfl_js_ws(p); if (**p == ':') (*p)++;\n"
+        fills := map_zero_fills(t, "out")
+        early := "return out;"
+        if fills != "" { early = "{ " + fills + "return out; }" }
+        b = b + "    if (mfl_js_null(p)) " + early + "\n    mfl_js_ws(p);\n    if (**p == '{') {\n        (*p)++; mfl_js_ws(p);\n        if (**p != '}') {\n            while (1) {\n                char* _k = mfl_js_str(p); mfl_js_ws(p); if (**p == ':') (*p)++;\n"
         j := 0
         for j < len(d.fnames) {
             fp := json_parser(d.ftypes[j])
@@ -264,7 +267,9 @@ func json_parser(t) (name) {
             b = b + "                " + kw + " (strcmp(_k, \"" + d.fnames[j] + "\") == 0) out.f_" + d.fnames[j] + " = " + fp + "(p);\n"
             j = j + 1
         }
-        b = b + "                else mfl_js_skip(p);\n                if (mfl_js_more(p)) continue;\n                break;\n            }\n        }\n        mfl_js_ws(p); if (**p == '}') (*p)++;\n    }\n    return out;"
+        b = b + "                else mfl_js_skip(p);\n                if (mfl_js_more(p)) continue;\n                break;\n            }\n        }\n        mfl_js_ws(p); if (**p == '}') (*p)++;\n    }\n"
+        if fills != "" { b = b + "    " + fills + "\n" }
+        b = b + "    return out;"
         body = b
     }
     jsonfn_emit("static " + ct + " " + name + "(const char** p) {\n    " + body + "\n}\n")
@@ -409,6 +414,29 @@ func map_key_is_str(iid, idx) (b) {
     r := node_slot_of(iid, idx)
     b = 0
     if r >= 0 { if g_kind[r] == 10 && g_mkey[r] >= 0 { if kind_of(g_mkey[r]) == 5 { b = 1 } } }
+}
+
+// map_zero_fills: C statements giving every still-NULL map reachable through
+// struct fields of lv an empty map, run after parsing (#791).
+func map_zero_fills(tn, lv) (out) {
+    out = ""
+    di := struct_def_idx(tn)
+    if di < 0 { return out }
+    d := g_structdefs[di]
+    j := 0
+    for j < len(d.fnames) {
+        ft := d.ftypes[j]
+        path := lv + ".f_" + d.fnames[j]
+        if has_prefix(ft, "map[") {
+            kt, vt := split_map_type(ft)
+            keyisstr := 0
+            if kt == "string" { keyisstr = 1 }
+            out = out + "if (!" + path + ") " + path + " = mfl_make_map(" + str(keyisstr) + ", sizeof(" + ctype_name(vt) + ")); "
+        } else {
+            out = out + map_zero_fills(ft, path)
+        }
+        j = j + 1
+    }
 }
 
 // string_zero_inits: designated inits setting every reachable string field to "".
