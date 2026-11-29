@@ -1705,10 +1705,41 @@ static void mfl_sb_puts(mfl_sb* sb, const char* s) {
 static char* mfl_sb_done(mfl_sb* sb) { char* r = mfl_alloc(sb->len + 1); memcpy(r, sb->buf, sb->len + 1); free(sb->buf); return r; }
 static char* mfl_str_i(int64_t v) { char* b = mfl_alloc(24); snprintf(b, 24, "%lld", (long long)v); return b; }
 static char* mfl_str_d(double v)  { char* b = mfl_alloc(32); snprintf(b, 32, "%g", v); return b; }
+/* The usual float in data is a short decimal. If v is exactly r / 10^k with
+   k <= 9 and |r| < 1e15, that decimal has at most 15 significant digits, so "%.15g" prints
+   it (a decimal of <= DBL_DIG digits survives the trip through a double): write
+   it directly. 1e-4 <= |v| < 1e15 is where %g uses no exponent. Anything else
+   (including 0, -0, inf and nan) returns 0 and takes the general path. */
+static int mfl_json_short(char* b, double v) {
+    if (!(v >= 1e-4 || v <= -1e-4)) return 0;
+    double p = 1.0;
+    uint64_t ip = 1;
+    for (int k = 0; k <= 9; k++, p *= 10.0, ip *= 10) { /* past 9 places is rare: not worth more tries */
+        double s = v * p;
+        if (!(s > -1e15 && s < 1e15)) return 0;
+        int64_t r = (int64_t)(s < 0 ? s - 0.5 : s + 0.5);
+        if (r <= -1000000000000000LL || r >= 1000000000000000LL || (double)r / p != v) continue;
+        uint64_t a = r < 0 ? (uint64_t)-r : (uint64_t)r, whole = a / ip, frac = a % ip;
+        char rev[24]; int n = 0, j = 0, digits = k;
+        if (r < 0) b[j++] = '-';
+        do { rev[n++] = (char)('0' + whole % 10); whole /= 10; } while (whole);
+        while (n) b[j++] = rev[--n];
+        while (digits > 0 && frac % 10 == 0) { frac /= 10; digits--; }
+        if (digits) {
+            b[j++] = '.';
+            for (int i = digits - 1; i >= 0; i--) { b[j + i] = (char)('0' + frac % 10); frac /= 10; }
+            j += digits;
+        }
+        b[j] = 0;
+        return 1;
+    }
+    return 0;
+}
 /* a float in JSON is data and must read back exactly (#774): the fewest
    significant digits, up to 17, that parse to the same double. str() keeps %g. */
 static char* mfl_json_d(double v) {
     char* b = mfl_alloc(32);
+    if (mfl_json_short(b, v)) return b;
     for (int p = 15; p <= 17; p++) { snprintf(b, 32, "%.*g", p, v); if (strtod(b, NULL) == v) break; }
     return b;
 }
