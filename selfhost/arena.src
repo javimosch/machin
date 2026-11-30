@@ -84,6 +84,46 @@ func arena_type_heap(tname, depth) (b) {
         }
     }
 }
+// arena_type_chan: port of arenaTypeHasChan — a type carries a channel pointer iff it is
+// (or nests, via struct fields / slice elems / map key+val) a chan. Channels are the one heap
+// kind a channel send or go-argument does NOT deep-copy (a bare mfl_chan*), so an
+// arena-allocated channel crossing either boundary dangles when the block is reclaimed (#740).
+func arena_type_chan(tname, depth) (b) {
+    b = 0
+    if depth > 8 { return b }
+    if has_prefix(tname, "chan ") { b = 1  return b }
+    if has_prefix(tname, "[]") { b = arena_type_chan(substr(tname, 2, len(tname)), depth + 1)  return b }
+    if has_prefix(tname, "map[") {
+        kt, vt := split_map_type(tname)
+        if arena_type_chan(kt, depth + 1) == 1 { b = 1  return b }
+        b = arena_type_chan(vt, depth + 1)
+        return b
+    }
+    di := struct_def_idx(tname)
+    if di >= 0 {
+        d := g_structdefs[di]
+        i := 0
+        for i < len(d.ftypes) {
+            if arena_type_chan(d.ftypes[i], depth + 1) == 1 { b = 1  return b }
+            i = i + 1
+        }
+    }
+}
+// arena_slot_chan: slot-based arenaTypeHasChan — does this slot's type carry a chan?
+func arena_slot_chan(slot, depth) (b) {
+    b = 0
+    if depth > 8 { return b }
+    r := find(slot)
+    k := g_kind[r]
+    if k == 9 { b = 1  return b }
+    if k == 7 { if g_elem[r] >= 0 { b = arena_slot_chan(g_elem[r], depth + 1) }  return b }
+    if k == 10 {
+        if g_mkey[r] >= 0 { if arena_slot_chan(g_mkey[r], depth + 1) == 1 { b = 1  return b } }
+        if g_mval[r] >= 0 { b = arena_slot_chan(g_mval[r], depth + 1) }
+        return b
+    }
+    if k == 8 { b = arena_type_chan(g_sname[r], 0) }
+}
 // arena_heap_slot: does this slot's kind carry a pointer into an arena?
 func arena_heap_slot(slot) (b) {
     b = 0
@@ -93,7 +133,8 @@ func arena_heap_slot(slot) (b) {
     if k == 7 { b = 1  return b }
     if k == 12 { b = 1  return b }
     if k == 10 { b = 1  return b }
-    if k == 8 { b = arena_type_heap(g_sname[r], 0)  return b }
+    if k == 9 { b = 1  return b }   // chan (#740)
+    if k == 8 { b = arena_type_heap(g_sname[r], 0)  if b == 0 { b = arena_type_chan(g_sname[r], 0) }  return b }
 }
 
 // ---- interprocedural return-provenance summary ----
@@ -169,6 +210,7 @@ func arena_prov(iid, idx) (fr, ps) {
     }
     if k == K_BIN { fr = 1  return fr, ps }
     if k == K_SLICE { fr = 1  return fr, ps }
+    if k == K_MAKECHAN { fr = 1  return fr, ps }   // arena-allocated inside a block (#740)
     if k == K_UNARY { fr, ps = arena_prov(iid, n.a)  return fr, ps }
     if k == K_INDEX { fr, ps = arena_prov(iid, n.a)  return fr, ps }
     if k == K_FIELD { fr, ps = arena_prov(iid, n.a)  return fr, ps }
@@ -225,9 +267,13 @@ func arena_join_assigns(iid, kids) {
             arena_join_assigns(iid, n.kids)
         } else { if k == K_RANGE {
             arena_join_assigns(iid, n.kids)
+        } else { if k == K_SELECT {
+            ci := 0
+            for ci < len(n.kids) { arena_join_assigns(iid, nodes[n.kids[ci]].kids)  ci = ci + 1 }
+            arena_join_assigns(iid, n.kids2)
         } else { if k == K_ARENA {
             arena_join_assigns(iid, n.kids)
-        }}}}}}
+        }}}}}}}
     }
 }
 
@@ -252,9 +298,13 @@ func arena_walk_returns(iid, kids) {
             arena_walk_returns(iid, n.kids)
         } else { if k == K_RANGE {
             arena_walk_returns(iid, n.kids)
+        } else { if k == K_SELECT {
+            ci := 0
+            for ci < len(n.kids) { arena_walk_returns(iid, nodes[n.kids[ci]].kids)  ci = ci + 1 }
+            arena_walk_returns(iid, n.kids2)
         } else { if k == K_ARENA {
             arena_walk_returns(iid, n.kids)
-        }}}}}
+        }}}}}}
     }
 }
 
@@ -390,6 +440,7 @@ func arena_carries(iid, idx) (r) {
     if k == K_ID { if arena_place_carries(n.s) == 1 { r = 1 }  return r }
     if k == K_BIN { r = 1  return r }
     if k == K_SLICE { r = 1  return r }
+    if k == K_MAKECHAN { r = 1  return r }   // arena-allocated inside a block (#740)
     if k == K_STRUCT {
         for _, v := range n.kids { if arena_carries(iid, v) == 1 { r = 1  return r } }
         return r
@@ -421,7 +472,24 @@ func arena_carries(iid, idx) (r) {
     }
 }
 
-// arena_inner_collect: names bound (:=, multi :=, range key/val) lexically inside a block.
+// arena_chan_carries: does expression idx evaluate to a value that can carry a channel
+// pointer out of the block — arena-tainted AND chan-containing? Channel sends and
+// go-arguments deep-copy strings/slices/maps but pass a chan through as a bare
+// mfl_chan*, so only a chan-carrying value actually escapes through them (#740).
+func arena_chan_carries(iid, idx) (r) {
+    r = 0
+    if arena_carries(iid, idx) == 0 { return r }
+    slot := node_slot_of(iid, idx)
+    if slot >= 0 { r = arena_slot_chan(slot, 0) }
+}
+// arena_chan_place: names the escaping value for the message when it is a plain place.
+func arena_chan_place(idx) (s) {
+    p, ok := arena_place_string(idx)
+    if ok == 1 { s = "`" + p + "`"  return s }
+    s = "a channel"
+}
+
+// arena_inner_collect: names bound (:=, multi :=, range key/val, select case names) lexically inside a block.
 func arena_inner_collect(kids) {
     for _, s := range kids {
         n := nodes[s]
@@ -436,13 +504,23 @@ func arena_inner_collect(kids) {
             if n.s != "" && n.s != "_" { if arena_sidx(g_inner, n.s) < 0 { g_inner = append(g_inner, n.s) } }
             if n.s2 != "" && n.s2 != "_" { if arena_sidx(g_inner, n.s2) < 0 { g_inner = append(g_inner, n.s2) } }
             arena_inner_collect(n.kids)
+        } else { if k == K_SELECT {
+            ci := 0
+            for ci < len(n.kids) {
+                sc := nodes[n.kids[ci]]
+                if sc.s != "" && sc.s != "_" { if arena_sidx(g_inner, sc.s) < 0 { g_inner = append(g_inner, sc.s) } }
+                if sc.s2 != "" && sc.s2 != "_" { if arena_sidx(g_inner, sc.s2) < 0 { g_inner = append(g_inner, sc.s2) } }
+                arena_inner_collect(sc.kids)
+                ci = ci + 1
+            }
+            arena_inner_collect(n.kids2)
         } else { if k == K_IF {
             arena_inner_collect(n.kids)  arena_inner_collect(n.kids2)
         } else { if k == K_WHILE {
             arena_inner_collect(n.kids)
         } else { if k == K_ARENA {
             arena_inner_collect(n.kids)
-        }}}}}}
+        }}}}}}}
     }
 }
 
@@ -495,6 +573,33 @@ func arena_scan(iid, decl, kids) {
                     if arena_carries(iid, n.b) == 1 { arena_flag(decl, "ARENA001", "`" + root + "` outlives this arena block but is stored a field allocated inside it — it dangles after the block's memory is reclaimed") }
                 }
             }
+        } else { if k == K_GO {
+            // go f(c): the goroutine gets the same mfl_chan* — go-args deep-copy
+            // strings/slices/maps but a chan is a bare pointer, so an arena channel
+            // handed to a goroutine dangles when the block ends (#740).
+            cn := nodes[n.a]
+            if cn.kind == K_CALL || cn.kind == K_CALLV {
+                ai := 0
+                for ai < len(cn.kids) {
+                    if arena_chan_carries(iid, cn.kids[ai]) == 1 {
+                        arena_flag(decl, "ARENA001", arena_chan_place(cn.kids[ai]) + " carries a channel allocated inside this arena block into `go` — the spawned goroutine can outlive the block and its copy is the same pointer, which dangles after the block's memory is reclaimed")
+                        ai = len(cn.kids)
+                    } else { ai = ai + 1 }
+                }
+            }
+        } else { if k == K_SEND {
+            // ch <- c: a chan element is memcpy'd, not deep-copied — the receiver
+            // holds the same arena header.
+            if arena_chan_carries(iid, n.b) == 1 { arena_flag(decl, "ARENA001", arena_chan_place(n.b) + " carries a channel allocated inside this arena block across a channel send — the receiver's copy is the same pointer, which dangles after the block's memory is reclaimed") }
+        } else { if k == K_SELECT {
+            ci := 0
+            for ci < len(n.kids) {
+                sc := nodes[n.kids[ci]]
+                if sc.ival == 1 { if arena_chan_carries(iid, sc.b) == 1 { arena_flag(decl, "ARENA001", arena_chan_place(sc.b) + " carries a channel allocated inside this arena block across a select send — the receiver's copy is the same pointer, which dangles after the block's memory is reclaimed") } }
+                arena_scan(iid, decl, sc.kids)
+                ci = ci + 1
+            }
+            arena_scan(iid, decl, n.kids2)
         } else { if k == K_IF {
             arena_scan(iid, decl, n.kids)  arena_scan(iid, decl, n.kids2)
         } else { if k == K_WHILE {
@@ -503,7 +608,7 @@ func arena_scan(iid, decl, kids) {
             arena_scan(iid, decl, n.kids)
         } else { if k == K_ARENA {
             arena_scan(iid, decl, n.kids)
-        }}}}}}}}}
+        }}}}}}}}}}}}
     }
 }
 
@@ -524,7 +629,11 @@ func arena_find_blocks(iid, decl, kids) {
             arena_find_blocks(iid, decl, n.kids)
         } else { if k == K_RANGE {
             arena_find_blocks(iid, decl, n.kids)
-        }}}}
+        } else { if k == K_SELECT {
+            ci := 0
+            for ci < len(n.kids) { arena_find_blocks(iid, decl, nodes[n.kids[ci]].kids)  ci = ci + 1 }
+            arena_find_blocks(iid, decl, n.kids2)
+        }}}}}
     }
 }
 
@@ -538,6 +647,11 @@ func arena_body_has_arena(kids) (b) {
         if k == K_IF { if arena_body_has_arena(n.kids) == 1 { b = 1  return b }  if arena_body_has_arena(n.kids2) == 1 { b = 1  return b } }
         if k == K_WHILE { if arena_body_has_arena(n.kids) == 1 { b = 1  return b } }
         if k == K_RANGE { if arena_body_has_arena(n.kids) == 1 { b = 1  return b } }
+        if k == K_SELECT {
+            ci := 0
+            for ci < len(n.kids) { if arena_body_has_arena(nodes[n.kids[ci]].kids) == 1 { b = 1  return b }  ci = ci + 1 }
+            if arena_body_has_arena(n.kids2) == 1 { b = 1  return b }
+        }
     }
 }
 

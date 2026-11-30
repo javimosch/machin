@@ -767,9 +767,12 @@ v, ok := <-ch   // ok == false once ch is closed and drained
 `for v := range ch { ... }` ranges over a channel, receiving values until it
 is closed and drained — a shorthand for looping on the comma-ok receive.
 
-Channels are malloc'd and are **not** reclaimed by `close` or by any arena —
-a program that keeps making channels grows without bound (~160 bytes each, #740).
-`chan_free(ch)` hands the memory back, including messages still queued in it.
+Channels are malloc'd and are **not** reclaimed by `close` — a program that
+keeps making channels outside an arena grows without bound (~160 bytes each, #740).
+A channel made inside an `arena { }` block is the exception: the block's exit
+reclaims it automatically (queued messages included), because the arena escape
+analysis proves it cannot leave the block. `chan_free(ch)` remains the
+explicit hand-back everywhere else, including messages still queued in it.
 The channel must not be used afterwards, and no other goroutine may hold a
 reference to it. Misuse is checked where a pointer-keyed runtime can see it
 (#740): a double `chan_free` panics; freeing while a goroutine is blocked in a
@@ -778,9 +781,10 @@ while the freed header is still quarantined — the last ~1024 `chan_free` calls
 keep it allocated but marked dead, so its address cannot be recycled — a stale
 second `chan_free` or any later send/recv/close/select on it panics too. Past
 that window the address can be reused and the checks are blind again, exactly
-like `free()` on a raw pointer; a `--safe` build keeps every freed header
-(about 150 bytes per call, queued messages still reclaimed) so the checks never
-expire. Freeing after you
+like `free()` on a raw pointer; a `--safe` build keeps every `chan_free`'d
+header (about 150 bytes per call, queued messages still reclaimed) so the
+checks never expire — channels reclaimed by an arena block exit still use the
+bounded ring in every build. Freeing after you
 have received a goroutine's final send is fine. It fits a channel created
 and consumed inside one iteration of a long-running loop:
 

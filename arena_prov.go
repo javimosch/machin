@@ -59,6 +59,8 @@ func computeRetProv(prog *Program, c *Checker) map[string]*provSummary {
 					return true, nil // heap-kind binary = string concat, allocated here
 				case *SliceLit:
 					return true, nil
+				case *MakeChan:
+					return true, nil // inside an arena block the channel header is arena-allocated (#740)
 				case *Unary:
 					return prov(t.X)
 				case *Index:
@@ -182,6 +184,11 @@ func provWalkAssignments(body []Stmt, fn func(name string, val Expr)) {
 			provWalkAssignments(st.Body, fn)
 		case *ArenaStmt:
 			provWalkAssignments(st.Body, fn)
+		case *SelectStmt:
+			for _, sc := range st.Cases {
+				provWalkAssignments(sc.Body, fn)
+			}
+			provWalkAssignments(st.Default, fn)
 		}
 	}
 }
@@ -203,6 +210,11 @@ func provWalkReturns(body []Stmt, fn func(vals []Expr)) {
 			provWalkReturns(st.Body, fn)
 		case *ArenaStmt:
 			provWalkReturns(st.Body, fn)
+		case *SelectStmt:
+			for _, sc := range st.Cases {
+				provWalkReturns(sc.Body, fn)
+			}
+			provWalkReturns(st.Default, fn)
 		}
 	}
 }
@@ -283,6 +295,11 @@ func computeGlobalWrites(prog *Program, c *Checker, retProv map[string]*provSumm
 						walk(st.Body)
 					case *ArenaStmt:
 						walk(st.Body)
+					case *SelectStmt:
+						for _, sc := range st.Cases {
+							walk(sc.Body)
+						}
+						walk(st.Default)
 					}
 				}
 			}
@@ -341,6 +358,8 @@ func (a *arenaFreshness) of(e Expr) bool {
 		return true // heap-kind binary = string concat, allocated here
 	case *SliceLit:
 		return true
+	case *MakeChan:
+		return true // inside an arena block the channel header is arena-allocated (#740)
 	case *Unary:
 		return a.of(t.X)
 	case *Index:

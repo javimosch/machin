@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -198,6 +199,111 @@ func TestChanFreeRejectsBadArguments(t *testing.T) {
 			}
 			if tc.want != "" && !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("error %q does not mention %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// #740 item 1: a channel made inside an `arena { }` block needs no chan_free —
+// the block's exit reclaims it. ARENA001 proves the channel cannot escape the
+// block (no outer/global store, no go/send/select hand-off, no return), so
+// teardown can unregister + quarantine it exactly like an explicit chan_free.
+func TestArenaChannelsReclaimed(t *testing.T) {
+	// Same relative measurement as TestChanFreeReclaimsChannels: queued payloads
+	// make each leaked iteration ~200 bytes, so 200k iterations is ~40 MB — well
+	// above the measurement floor on any runner.
+	body := func(scoped bool) string {
+		work := `c := make(chan string)  c <- "payload-" + str(i)`
+		if scoped {
+			work = `arena { ` + work + ` }`
+		}
+		return `func main() {
+	i := 0
+	while i < 200000 {
+		` + work + `
+		i = i + 1
+	}
+}`
+	}
+	floor := peakRSSkB(t, `func main() { }`)
+	leaked := peakRSSkB(t, body(false))
+	scoped := peakRSSkB(t, body(true))
+	leakedWork, scopedWork := leaked-floor, scoped-floor
+	t.Logf("peak RSS: floor %d kB, %d kB unscoped, %d kB arena-scoped (work: %d vs %d)",
+		floor, leaked, scoped, leakedWork, scopedWork)
+	if leakedWork < 20000 {
+		t.Skipf("workload only grew %d kB above the %d kB floor — nothing to measure here", leakedWork, floor)
+	}
+	if scopedWork*8 > leakedWork {
+		t.Errorf("arena exit did not reclaim channels: %d kB of growth scoped vs %d kB unscoped", scopedWork, leakedWork)
+	}
+}
+
+// Channels inside an arena block are fully usable — send, close, drain — and a
+// channel already chan_free'd inside the block is skipped by the reclaim.
+func TestArenaChannelUsableInsideBlock(t *testing.T) {
+	out, _ := buildRun(t, `func main() {
+	i := 0
+	while i < 50 {
+		arena {
+			c := make(chan int)
+			c <- i
+			close(c)
+			for v := range c { println(v) }
+			d := make(chan string)
+			d <- "x"
+			chan_free(d)
+		}
+		i = i + 1
+	}
+	println("done")
+}`)
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 51 || lines[50] != "done" {
+		t.Fatalf("unexpected output (%d lines): %q", len(lines), out)
+	}
+	for i := 0; i < 50; i++ {
+		if lines[i] != strconv.Itoa(i) {
+			t.Fatalf("line %d = %q, want %d", i, lines[i], i)
+		}
+	}
+}
+
+// ARENA001 is advisory — a program that keeps a reference to an arena channel
+// past the block still builds. The reclaim must then give it the same clean
+// panic chan_free gives a stale reference, not UB on reused memory.
+func TestArenaChannelStaleRefPanics(t *testing.T) {
+	for _, tc := range []struct{ name, src, want string }{
+		{"chan_free stale ref", `func main() {
+	stale := make(chan int)
+	arena {
+		c := make(chan int)
+		stale = c
+	}
+	chan_free(stale)
+}`, "not a live channel"},
+		{"recv stale ref", `func main() {
+	stale := make(chan int)
+	arena {
+		c := make(chan int)
+		stale = c
+	}
+	x := <-stale
+	println(x)
+}`, "freed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prog, err := wallsCompose(t, tc.src)
+			if err != nil {
+				t.Fatalf("compose: %v", err)
+			}
+			bin := filepath.Join(t.TempDir(), "p")
+			if err := BuildBinary(prog, bin, false); err != nil {
+				t.Fatalf("build: %v", err)
+			}
+			out, err := exec.Command("timeout", "10", bin).CombinedOutput()
+			if err == nil || !strings.Contains(string(out), tc.want) {
+				t.Errorf("%v: output %q does not report %q", err, out, tc.want)
 			}
 		})
 	}

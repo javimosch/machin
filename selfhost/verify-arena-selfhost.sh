@@ -41,6 +41,17 @@ printf 'func f(n) (r){arena{s:="x"+str(n) t:=s+"!" println(t)} r="done"}\nfunc m
 printf 'func f(ch){arena{ch<-"msg"+str(1)}}\nfunc main(){ch:=make(chan string) go f(ch) println(<-ch)}\n' > "$T/c4"; run "$T/c4" "channel send is safe (clean)"
 printf 'func f(a) (r){r=a+1}\nfunc main(){println(str(f(2)))}\n' > "$T/c5"; run "$T/c5" "no arena block (clean)"
 
+# ARENA001 channel hand-offs (#740): a channel made inside an arena block is
+# reclaimed when the block exits, so it must not reach another goroutine, a
+# channel send, or a select send — the spawned side can outlive the block.
+printf 'func g(c){println(<-c)}\nfunc f(){arena{c:=make(chan int) go g(c)}}\nfunc main(){f()}\n' > "$T/ch1"; run "$T/ch1" "arena chan to go (ARENA001)"
+printf 'func f(){arena{c:=make(chan int) d:=make(chan chan int) d<-c println(1)}}\nfunc main(){f()}\n' > "$T/ch2"; run "$T/ch2" "arena chan sent on chan (ARENA001)"
+printf 'func f(){arena{c:=make(chan int) d:=make(chan chan int) select{case d<-c: case <-d:} println(1)}}\nfunc main(){f()}\n' > "$T/ch3"; run "$T/ch3" "arena chan select-send (ARENA001)"
+printf 'type W struct{c chan int  n int}\nfunc g(w W){println(w.n)}\nfunc f(){arena{w:=W{make(chan int),7} go g(w)}}\nfunc main(){f()}\n' > "$T/ch4"; run "$T/ch4" "struct carrying chan to go (ARENA001)"
+printf 'func f(){arena{c:=make(chan int) close(c) v:=<-c println(v)}}\nfunc main(){f()}\n' > "$T/ch5"; run "$T/ch5" "chan closed+drained inside arena (clean)"
+printf 'func f(){arena{c:=make(chan int) d:=make(chan int) select{case v:=<-c: println(v) case d<-1: default:} println(1)}}\nfunc main(){f()}\n' > "$T/ch6"; run "$T/ch6" "select on arena chans inside block (clean)"
+printf 'type W2 struct{n int}\nfunc g(w W2){println(w.n)}\nfunc f(){arena{w:=W2{7} go g(w)}}\nfunc main(){f()}\n' > "$T/ch7"; run "$T/ch7" "plain struct to go (clean)"
+
 # finer place-path granularity: arena memory into an inner container's field/element taints that
 # place, so escaping the whole container is caught; extracting a DIFFERENT clean field is not.
 printf 'type Box struct{items []string}\nfunc f(seed) (r){arena{p:=Box{seed} p.items=append(p.items,"x"+str(1)) r=p}}\nfunc main(){b:=f([]string{}) println(str(len(b.items)))}\n' > "$T/sf1"; run "$T/sf1" "field-assign into inner struct then escape (ARENA001)"
