@@ -6003,6 +6003,7 @@ static mfl_sock_read_result mfl_sock_read(int64_t fd) {
 static int64_t mfl_sock_shutdown(int64_t fd, const char* how) {
     if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
     int h = -1;
+    how = mfl_s(how); /* a zero-value string can be NULL */
 #ifdef _WIN32
     if (strcmp(how, "read") == 0) h = SD_RECEIVE;
     else if (strcmp(how, "write") == 0) h = SD_SEND;
@@ -6093,6 +6094,7 @@ static mfl_dial_timeout_result mfl_dial_timeout(const char* host, int64_t port, 
         return R;
     }
     mfl_net_init();
+    host = mfl_s(host); /* NULL would resolve to loopback; "" is a dns error */
     int fd = -1;
     const char* err = "error";
     struct addrinfo hints, *res, *rp;
@@ -10262,6 +10264,12 @@ func (g *cgen) multiAssign(st *MultiAssign, depth int) error {
 				}
 				if strings.HasPrefix(cfn, "mfl_crypto_") {
 					g.usesCrypto = true
+				}
+				// a socket program may use nothing else: wasm/windows emit the
+				// net runtime only on demand
+				switch call.Callee {
+				case "sock_read", "dial_timeout", "udp_recvfrom":
+					g.usesNet = true
 				}
 				args := make([]string, len(call.Args))
 				for i, a := range call.Args {

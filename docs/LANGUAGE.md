@@ -510,7 +510,7 @@ first := users[0]                                // value copy
 | `accept(fd)`                | accept a connection, return its socket fd    |
 | `dial(host, port)`          | open an outbound TCP connection, return its socket fd |
 | `dial_timeout(host, port, ms)` | connect within `ms` milliseconds → `(fd, "")`, or `-1` with `"refused"`, `"timeout"`, `"unreachable"`, `"dns"` or `"error"`. Bounds the connect, not name resolution. Multi-assign only |
-| `sock_read(fd)`             | one read → `(data, "")`, or empty data with `"eof"`, `"timeout"`, `"reset"` or `"error"`. Multi-assign only. In a long-lived goroutine wrap each read in `arena { }` |
+| `sock_read(fd)`             | one read → `(data, "")`, or empty data with `"eof"`, `"timeout"`, `"reset"` or `"error"` (on Windows `"timeout"` can also mean a dropped connection). Multi-assign only. In a long-lived goroutine wrap each read in `arena { }` |
 | `sock_shutdown(fd, how)`    | shut down `"read"`, `"write"` or `"both"` → `0` ok, `-1` error. On Linux, shutting down reading wakes a blocked read; on Windows `"read"` did not |
 | `peer_addr(fd)`             | the remote address of a connected socket `fd` |
 | `socket_timeout(fd, ms)`    | set a read/write timeout (milliseconds) on socket `fd` |

@@ -285,6 +285,38 @@ func TestSockBuiltinsRecordReplay(t *testing.T) {
 	}
 }
 
+// The windows and wasm targets emit the net runtime only on demand, so each
+// multi-return socket builtin must ask for it on its own.
+func TestSockMultiReturnEmitsNetRuntime(t *testing.T) {
+	for src, want := range map[string]string{
+		`func main() { f, e := dial_timeout("h", 1, 1)  println(f, e) }`: "static mfl_dial_timeout_result mfl_dial_timeout(",
+		`func main() { d, e := sock_read(0)  println(len(d), e) }`:       "static mfl_sock_read_result mfl_sock_read(",
+	} {
+		fn, err := ParseFunc(normalize(src))
+		if err != nil {
+			t.Fatalf("parse %q: %v", src, err)
+		}
+		c, _, err := CompileToCTarget(&Program{Funcs: []*FuncDecl{fn}}, false, targetWindows)
+		if err != nil {
+			t.Fatalf("%q: %v", src, err)
+		}
+		if !strings.Contains(c, want) {
+			t.Fatalf("%q: the windows C lacks %q", src, want)
+		}
+	}
+}
+
+// A zero-value string is not a direction, nor a host.
+func TestSockZeroValueStrings(t *testing.T) {
+	main := `func main() {
+    s := make([]string, 1)
+    println(sock_shutdown(0, s[0]))
+    fd, e := dial_timeout(s[0], 80, 500)
+    println(str(fd) + " " + e)
+}`
+	wantLines(t, runNative(t, main), "-1", "-1 dns")
+}
+
 func TestSockMultiAssignOnly(t *testing.T) {
 	for src, want := range map[string]string{
 		`func main() { x := sock_read(0)  println(len(x)) }`:             "sock_read returns 2 values",
