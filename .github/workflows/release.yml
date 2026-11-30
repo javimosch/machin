@@ -12,10 +12,12 @@ on:
 
 permissions:
   contents: write # create releases and upload assets
+  actions: read # the guard reads ci and nightly run results
 
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       # fetch-depth 0: the guard below needs main's history to prove the tag is on it.
       - uses: actions/checkout@v4
@@ -28,7 +30,12 @@ jobs:
       # green and reproducible from main" a matter of the releaser's discipline
       # rather than something enforced.
       #
-      # Two checks, both hard failures:
+      # No tests run here: the ci run required below already ran the suite on this
+      # exact commit. What it leaves out (DAILY_ONLY in tools/ci-shard.sh) is
+      # covered by the third check, which looks at main's latest daily run, not
+      # necessarily at this commit.
+      #
+      # Two checks on the commit, both hard failures (the nightly one follows):
       #   1. the tagged commit is contained in origin/main — no releases from a
       #      branch, a fork point, or a commit that never merged;
       #   2. the CI run for that exact commit concluded success — no releases from
@@ -62,28 +69,36 @@ jobs:
             exit 1
           fi
 
+      # 3. main's latest completed nightly run is not red. A red one blocks; no
+      # run yet, or one older than 48h (schedule disabled?), only warns.
+      # Unblock by fixing, then: gh workflow run nightly.yml
+      - name: Verify the latest nightly run is not red
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # A query error fails the step: unknown is not the same as green.
+          # Cancelled runs carry no verdict.
+          LATEST=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/nightly.yml/runs?branch=main&status=completed&per_page=20" \
+            --jq '[.workflow_runs[] | select(.conclusion != "cancelled" and .conclusion != "skipped")] | first | if . then "\(.conclusion) \(.created_at) \(.head_sha) \(.html_url)" else "" end')
+          if [ -z "$LATEST" ]; then
+            echo "::warning::no completed nightly run on main yet — the daily-only tests have NOT been checked for this release"
+            exit 0
+          fi
+          read -r conclusion created sha url <<<"$LATEST"
+          echo "latest nightly: $conclusion, $created, ${sha:0:12} $url" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$conclusion" != success ]; then
+            echo "::error::the latest nightly run on main is '$conclusion' ($url) — refusing to release. Fix it, run 'gh workflow run nightly.yml', then re-run this job."
+            exit 1
+          fi
+          if [ $(( $(date +%s) - $(date -d "$created" +%s) )) -gt 172800 ]; then
+            echo "::warning::the latest nightly run is older than 48h ($created) — is the schedule still enabled?"
+          fi
+
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-
-      - name: Install system deps (crypto + sqlite builtins link against these)
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev libsqlite3-dev
-
-      # Install zig exactly as ci.yml does, ABOVE the Test step. Without it the
-      # wasm/windows target tests t.Skip — fewer statements exercised — and
-      # TestTypesCoverageFloor (package-statement coverage >= 87%) fails here
-      # while the same commit passes ci. Seen on v0.139.0: 86.90% vs floor 87.00%.
-      - name: Install zig (the C -> wasm compiler)
-        run: |
-          ZIG_VER=0.15.2
-          curl -fsSL "https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz" -o /tmp/zig.tar.xz
-          mkdir -p /tmp/zig && tar -xf /tmp/zig.tar.xz -C /tmp/zig --strip-components=1
-          echo "/tmp/zig" >> "$GITHUB_PATH"
-
-      - name: Test
-        # Same override as ci.yml: the suite runs ~10min on the ubuntu runner,
-        # at the 10m default limit — v0.142.1's release died here on it.
-        run: go test -timeout 20m ./...
+          cache: false
 
       - name: Build binaries
         env:

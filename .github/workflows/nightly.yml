@@ -1,0 +1,84 @@
+name: nightly
+
+# Everything too slow for the 5-minute PR path, once a day: the whole Go suite
+# unsharded in one machine (which also catches tests that only pass because
+# sharding separates them), then the DAILY_ONLY tests from tools/ci-shard.sh.
+#
+# A red run opens (or updates) one tracking issue; the next green run closes it.
+# release.yml refuses to publish while the latest completed run on main is red:
+#   gh workflow run nightly.yml     # re-run after fixing
+#
+# GitHub disables scheduled workflows after 60 days without repository activity.
+# Re-enable with: gh workflow enable nightly.yml
+
+on:
+  schedule:
+    - cron: "23 3 * * *" # off the hour: top-of-hour schedules are delayed or dropped
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-${{ github.ref }}
+
+permissions:
+  contents: read
+
+jobs:
+  full:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/test-env
+
+      - name: Test (full suite, unsharded)
+        env:
+          MFL_REQUIRE_LOCALES: "1"
+        run: go test -timeout 25m -skip "$(tools/ci-shard.sh daily)" ./...
+
+      # Run on their own, verbosely, so a self-skip cannot pass for coverage.
+      - name: Daily-only tests (coverage floor)
+        if: '!cancelled()'
+        env:
+          MFL_REQUIRE_LOCALES: "1"
+        run: |
+          set -o pipefail
+          regex=$(tools/ci-shard.sh daily)
+          go test -count=1 -v -timeout 15m -run "$regex" . | tee /tmp/daily.log
+          if grep -q -- '^--- SKIP' /tmp/daily.log; then
+            echo "::error::a daily-only test SKIPPED, so it runs nowhere"
+            exit 1
+          fi
+          grep -q -- '^--- PASS' /tmp/daily.log
+
+  # Scheduled runs only notify whoever last edited the cron line, so keep the
+  # failure where it is seen: one issue, no mentions.
+  report:
+    needs: full
+    # Runs from other branches say nothing about main.
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write
+    steps:
+      - name: Open, update or close the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RESULT: ${{ needs.full.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          TITLE="nightly CI is failing"
+          num=$(gh issue list --state open --author "app/github-actions" --limit 100 --json number,title \
+            --jq "[.[] | select(.title == \"$TITLE\")] | first | .number // empty")
+          line="\`${GITHUB_SHA:0:12}\`: ${RESULT} — ${RUN_URL}"
+          if [ "$RESULT" = success ]; then
+            [ -z "$num" ] || gh issue close "$num" --comment "Green again at $line"
+          elif [ -n "$num" ]; then
+            gh issue comment "$num" --body "Still failing at $line"
+          else
+            gh issue create --title "$TITLE" --body "The daily full run failed at $line
+
+          These tests do not run on PRs (see DAILY_ONLY in tools/ci-shard.sh), or fail only unsharded. Releases are blocked until a run on main is green: fix, then \`gh workflow run nightly.yml\`. This issue closes itself on the next green run."
+          fi
