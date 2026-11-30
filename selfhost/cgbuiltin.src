@@ -157,6 +157,7 @@ func builtin_cfn(name) (s) {
     if name == "accept" { s = "mfl_accept"  return s }
     if name == "peer_addr" { s = "mfl_peer_addr"  return s }
     if name == "sock_shutdown" { s = "mfl_sock_shutdown"  return s }
+    if name == "sock_reset" { s = "mfl_sock_reset"  return s }
     if name == "socket_timeout" { s = "mfl_socket_timeout"  return s }
     if name == "udp_socket" { s = "mfl_udp_socket"  return s }
     if name == "udp_sendto" { s = "mfl_udp_sendto"  return s }

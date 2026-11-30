@@ -1195,6 +1195,7 @@ func bspec(name) (s) {
     if name == "peer_addr" { s = "i>s"  return s }
     if name == "socket_timeout" { s = "ii>i"  return s }
     if name == "sock_shutdown" { s = "is>i"  return s }
+    if name == "sock_reset" { s = "i>i"  return s }
     if name == "udp_socket" { s = "i>i"  return s }
     if name == "udp_sendto" { s = "isiy>i"  return s }
     if name == "read" { s = "i>s"  return s }
