@@ -12,6 +12,18 @@ Check before upgrading:
   longer compiles; rename it.
 - Linux only. On other platforms it returns `-1` and does nothing.
 
+Added (#802):
+
+- `sock_reset(fd)` aborts a connected TCP socket, also while another goroutine is
+  blocked reading it. It refuses UDP, listening and unconnected sockets.
+
+Also in this release:
+
+- Promoting a value to a global now accepts channels and function values inside
+  it, and promoting a map no longer leaves per-entry garbage behind (#787).
+- CI: pull request, `main` and release checks run in under 5 minutes; the Go
+  coverage floor runs daily, and a failed daily run blocks releases (#801).
+
 ## v0.149.0
 
 **Three socket builtins, so a program that relays TCP can tell a complete
