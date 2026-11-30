@@ -230,6 +230,10 @@ func TestArenaChanEscapeVectors(t *testing.T) {
 			`func sink(w) { println("s") }`,
 			`func f() { arena { c := make(chan int)  w := Wrap{c}  go sink(w) } }`,
 			`func main() { f() }`}},
+		{"closure arg to go", []string{
+			`func w(g) { g() }`,
+			`func f() { arena { c := make(chan int)  g := func() { x := <-c  println(x) }  go w(g) } }`,
+			`func main() { f() }`}},
 	}
 	for _, tc := range cases {
 		fs := arenaEscapes(t, tc.decls...)
@@ -262,6 +266,10 @@ func TestArenaChanClean(t *testing.T) {
 			`func sink(c) { println("s") }`,
 			`func f(c) { arena { go sink(c) } }`,
 			`func main() { c := make(chan int)  f(c) }`}},
+		{"closure without chan capture to go", []string{
+			`func w(g) { g() }`,
+			`func f() { arena { s := "x" + str(1)  g := func() { println(s) }  go w(g) } }`,
+			`func main() { f() }`}},
 	}
 	for _, tc := range cases {
 		fs := arenaEscapes(t, tc.decls...)
