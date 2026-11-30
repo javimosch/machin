@@ -11350,14 +11350,17 @@ func (g *cgen) deepCopier(typeStr string) (string, error) {
 // Same shape as deepCopier — slices, maps and structs are rebuilt; scalars
 // pass through — with one deliberate difference: strings and bytes ARE copied
 // (mfl_dup / a memcpy into the arena), because a global must not keep pointers
-// into an arena that will be reclaimed. Channels and function values are
-// refused with the same messages copy() uses.
+// into an arena that will be reclaimed. Channels and func values pass through
+// too: promoting stores the SAME handle in longer-lived global storage — a
+// channel is a malloc'd mfl_chan (mfl_make_chan), a closure's environment is
+// heap-allocated — so there is no arena payload to rebuild and no second
+// handle for copy()'s refusal to guard against.
 func (g *cgen) promoteCopier(typeStr string) (string, error) {
 	if name, ok := g.pcopyMemo[typeStr]; ok {
 		return name, nil
 	}
 	switch typeStr {
-	case "int", "float", "bool", "":
+	case "int", "float", "bool", "func", "":
 		// nothing arena-backed to rebuild
 		return "", nil
 	case "string":
@@ -11376,7 +11379,7 @@ func (g *cgen) promoteCopier(typeStr string) (string, error) {
 		return name, nil
 	}
 	if strings.HasPrefix(typeStr, "chan ") {
-		return "", fmt.Errorf("copy: a channel is a rendezvous, not a value — copying one would give you a second handle to the same queue, which is what you already have")
+		return "", nil
 	}
 	if strings.HasPrefix(typeStr, "func") {
 		return "", fmt.Errorf("copy: a function value captures its environment by reference; copying it would not copy what it captured")
@@ -11417,7 +11420,7 @@ func (g *cgen) promoteCopier(typeStr string) (string, error) {
     for (int64_t i = 0; i < r.len; i++) {(void)i;%s}
     return r;`, ect, ect, inner)
 	case strings.HasPrefix(typeStr, "map["):
-		kt, vt, err := splitMapType(typeStr)
+		_, vt, err := splitMapType(typeStr)
 		if err != nil {
 			return "", err
 		}
@@ -11425,24 +11428,24 @@ func (g *cgen) promoteCopier(typeStr string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		kct, vct := cTypeName(kt), cTypeName(vt)
-		keyIsStr, getCall, setCall := 0, "mfl_map_get(v, _k, NULL, &_val);", "mfl_map_set(m, _k, NULL, &_val);"
-		if kt == "string" {
-			keyIsStr, getCall, setCall = 1, "mfl_map_get(v, 0, _k, &_val);", "mfl_map_set(m, 0, _k, &_val);"
-		}
+		vct := cTypeName(vt)
 		deep := ""
 		if vp != "" {
-			deep = fmt.Sprintf("_val = %s(_val);", vp)
+			deep = fmt.Sprintf("            _val = %s(_val);\n", vp)
 		}
-		body = fmt.Sprintf(`mfl_map* m = mfl_make_map(%d, sizeof(%s));
-    mfl_slice _ks = mfl_map_keys(v);
-    for (int64_t i = 0; i < _ks.len; i++) {
-        %s _k = ((%s*)_ks.data)[i];
-        %s _val; %s
-        %s
-        %s
+		// Walk the source buckets directly: mfl_map_keys would allocate its
+		// result slice in the (main) arena — never reclaimed — leaving
+		// O(entries) permanent garbage, the cost this copier exists to avoid.
+		// mfl_map_set memcpy's key and value, so pointers into the source
+		// arena are only read while it is still alive.
+		body = fmt.Sprintf(`mfl_map* m = mfl_make_map(v->sk, sizeof(%s));
+    for (int64_t _b = 0; _b < v->nb; _b++) {
+        for (mfl_ment* _e = v->buckets[_b]; _e; _e = _e->next) {
+            %s _val = *(%s*)_e->val;
+%s            mfl_map_set(m, _e->ik, _e->sk, &_val);
+        }
     }
-    return m;`, keyIsStr, vct, kct, kct, vct, getCall, deep, setCall)
+    return m;`, vct, vct, vct, deep)
 	default:
 		td, ok := g.c.StructTypes()[typeStr]
 		if !ok {
