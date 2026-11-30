@@ -385,7 +385,7 @@ jobs:
           timeout 60 ./win_sock.exe > /tmp/sock_out.txt
           tr -d '\r' < /tmp/sock_out.txt
           # the last line (does shutdown("read") wake a blocked read) is reported,
-          # not asserted: that is only promised on Linux
+          # not asserted: that is only promised on Linux (it did not wake here)
           got=$(tr -d '\r' < /tmp/sock_out.txt | sed '$d')
           expected=$(printf 'dial true []\nabc []\neof\ndial true []\nbad -1\nshut 0\ngot 4 eof []\ndial true []\ntimeout\n-1 refused\ndial true []\nshut 0')
           if [ "$got" != "$expected" ]; then
