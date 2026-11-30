@@ -6027,6 +6027,10 @@ static int64_t mfl_sock_shutdown(int64_t fd, const char* how) {
 static int64_t mfl_sock_reset(int64_t fd) {
     if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
     int64_t r = -1;
+    if (fd < 0 || fd > 0x7fffffff) { /* (int)fd would name another descriptor */
+        if (mfl_rr_mode == 1) mfl_rr_io_log_i64(r);
+        return r;
+    }
 #ifdef __linux__
     int kind = 0; socklen_t kl = sizeof(kind);
     struct sockaddr_storage peer; socklen_t pl = sizeof(peer);

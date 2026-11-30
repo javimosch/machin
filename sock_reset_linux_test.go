@@ -42,7 +42,7 @@ func resetPeer(t *testing.T) (int, <-chan string) {
 						// Half-closed by the client; the reset follows. Only the FIRST send
 						// tells: after a mere close() it succeeds and a later one fails, while
 						// after a reset it fails at once (Linux says EPIPE here).
-						time.Sleep(700 * time.Millisecond)
+						time.Sleep(2000 * time.Millisecond)
 						if _, werr := c.Write([]byte("x")); werr == nil {
 							ends <- "first send after half-close succeeded"
 						} else if errors.Is(werr, syscall.EPIPE) || errors.Is(werr, syscall.ECONNRESET) {
@@ -127,7 +127,7 @@ func TestSockResetAfterHalfClose(t *testing.T) {
     sleep(150)
     println(str(sock_reset(fd)))
     close(fd)
-    sleep(2500)
+    sleep(3500)
 }`, port)
 	wantLines(t, runNative(t, main), "0", "0")
 	wantEnd(t, ends, "reset after half-close")
@@ -136,13 +136,19 @@ func TestSockResetAfterHalfClose(t *testing.T) {
 // Only a connected TCP socket is reset: on a UDP or listening socket the same
 // system call would silently change what the socket is.
 func TestSockResetRefusesOtherSockets(t *testing.T) {
-	main := `func main() {
-    println(str(sock_reset(-1)) + " " + str(sock_reset(0)))
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := free.Addr().(*net.TCPAddr).Port
+	free.Close()
+	main := fmt.Sprintf(`func main() {
+    println(str(sock_reset(-1)) + " " + str(sock_reset(0)) + " " + str(sock_reset(4294967299)))
     u := udp_socket(0)
     println(str(sock_reset(u)))
-    l := listen_on("127.0.0.1", 19763)
+    l := listen_on("127.0.0.1", %d)
     println(str(l >= 0) + " " + str(sock_reset(l)))
-    c := dial("127.0.0.1", 19763)
+    c := dial("127.0.0.1", %d)
     println(str(c >= 0))
     a := accept(l)
     println(str(a >= 0))
@@ -150,6 +156,6 @@ func TestSockResetRefusesOtherSockets(t *testing.T) {
     close(a)
     close(l)
     close(u)
-}`
-	wantLines(t, runNative(t, main), "-1 -1", "-1", "true -1", "true", "true")
+}`, port, port)
+	wantLines(t, runNative(t, main), "-1 -1 -1", "-1", "true -1", "true", "true")
 }
