@@ -140,6 +140,21 @@ func TestDeflateRoundTrip(t *testing.T) {
 	}
 }
 
+// TestDeflateUnbounded verifies the 1-arg form: deflate_decompress with no
+// bound decompresses a raw deflate stream of any size — for trusted input;
+// the 2-arg form bounds the output for untrusted archives.
+func TestDeflateUnbounded(t *testing.T) {
+	src := `func main(){
+		in := bytes("unbounded deflate decompress")
+		c := deflate_compress(in, 6)
+		println(bytes_str(deflate_decompress(c)))
+		println(len(deflate_decompress(bytes("not deflate"))))
+	}`
+	if got := runNative(t, src); got != "unbounded deflate decompress\n0\n" {
+		t.Fatalf("unbounded: got %q", got)
+	}
+}
+
 // TestDeflateGoFlate verifies MFL's deflate_compress output is a valid RAW
 // deflate stream Go's compress/flate can read — the exact bytes a zip
 // method-8 entry stores.

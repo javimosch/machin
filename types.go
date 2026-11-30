@@ -2397,11 +2397,13 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		c.addPair(argSlots[1], c.cInt)
 		return c.cBytes, nil
 	case "deflate_decompress":
-		if len(argSlots) != 2 {
-			return 0, fmt.Errorf("deflate_decompress: 2 args (data bytes, max output int)")
+		if len(argSlots) != 1 && len(argSlots) != 2 {
+			return 0, fmt.Errorf("deflate_decompress: 1 or 2 args (data bytes[, max output int])")
 		}
 		c.addPair(argSlots[0], c.cBytes)
-		c.addPair(argSlots[1], c.cInt)
+		if len(argSlots) == 2 {
+			c.addPair(argSlots[1], c.cInt)
+		}
 		return c.cBytes, nil
 	case "crc32":
 		if len(argSlots) != 1 {

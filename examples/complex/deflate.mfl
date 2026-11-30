@@ -10,8 +10,9 @@ println("entry bytes:",len(out),"round-trip:",bytes_str(out)==bytes_str(sheet))
 //the crc32 field a zip directory records for the entry
 println("crc32:",crc32(sheet))
 
-//deflate_compress writes the same raw format,bounded decompress reads it back
+//deflate_compress writes the same raw format,decompress takes an optional output bound
 c:=deflate_compress(sheet,6)
 println("re-deflate round-trip:",bytes_str(deflate_decompress(c,len(sheet)))==bytes_str(sheet))
+println("unbounded decompress:",bytes_str(deflate_decompress(c))==bytes_str(sheet))
 println("crc32 123456789:",crc32(bytes("123456789")))
 }
