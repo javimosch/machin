@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.149.0
+
+**Three socket builtins, so a program that relays TCP can tell a complete
+transfer from a cut-off one.**
+
+Check before upgrading:
+
+- `sock_read`, `sock_shutdown` and `dial_timeout` are now builtin names. A
+  function of your own with one of these names no longer compiles; rename it.
+
+Added (#798):
+
+- `sock_read(fd) -> (bytes, string)`: the data with `""`, or empty with
+  `"eof"`, `"timeout"`, `"reset"` or `"error"`. `read_bytes` returns empty in
+  all these cases and is unchanged.
+- `sock_shutdown(fd, how) -> int`: `how` is `"read"`, `"write"` or `"both"`.
+  `"write"` gives the peer end of stream while you keep reading. On Linux,
+  `"read"` and `"both"` also wake a read blocked in another goroutine.
+- `dial_timeout(host, port, ms) -> (int, string)`: the fd with `""`, or `-1`
+  with `"refused"`, `"timeout"`, `"unreachable"`, `"dns"` or `"error"`. `ms`
+  covers all resolved addresses together, not name resolution; `ms <= 0` adds
+  no limit.
+- `machin guide` now says to wrap each read of a long-lived goroutine in
+  `arena { }`: each read keeps its 64 KiB buffer until the goroutine ends.
+- Example: `examples/complex/sock_relay.mfl`.
+
+Limits:
+
+- On Windows, `sock_shutdown(fd, "read")` returned 0 but did not wake a blocked
+  read in CI; set `socket_timeout` before reading if the read must end. `"both"`
+  was not tried there. Winsock also reports a dropped connection with the code
+  of an expired receive timeout, so `"timeout"` on Windows does not prove the
+  connection is alive.
+- macOS behaviour was not tested.
+- Replaying a recorded run cuts one socket read larger than about 8000 bytes
+  (`read_bytes` has the same limit).
+
 ## v0.148.0
 
 **JSON safety and fidelity fixes, a faster `parse()`, raw-deflate builtins, and
