@@ -574,6 +574,7 @@ func main() {
     if fd >= 0 {
         data, e := sock_read(fd)
         println(len(data), e)
+        println(sock_reset(fd))
         r := sock_shutdown(fd, "write")
         println(r + sock_shutdown(fd, "both"))
         _, again := sock_read(fd)

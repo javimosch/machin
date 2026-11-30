@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.150.0
+
+**`sock_reset`: end a TCP connection as a failure.** `close` ends it cleanly, so a
+relay had no way to pass a reset on: the peer could take a cut-off transfer as
+complete.
+
+Check before upgrading:
+
+- `sock_reset` is now a builtin name. A function of your own with this name no
+  longer compiles; rename it.
+- Linux only. On other platforms it returns `-1` and does nothing.
+
 ## v0.149.0
 
 **Three socket builtins, so a program that relays TCP can tell a complete

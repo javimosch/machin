@@ -3110,6 +3110,12 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		}
 		c.addPair(argSlots[0], c.cInt)
 		return c.cString, nil
+	case "sock_reset":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("sock_reset: 1 arg (fd)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cInt, nil
 	case "sock_shutdown":
 		if len(argSlots) != 2 {
 			return 0, fmt.Errorf("sock_shutdown: 2 args (fd, how string)")

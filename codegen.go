@@ -6019,6 +6019,35 @@ static int64_t mfl_sock_shutdown(int64_t fd, const char* how) {
     if (mfl_rr_mode == 1) mfl_rr_io_log_i64(r);
     return r;
 }
+/* sock_reset: abort a connected TCP socket, so the peer sees a reset rather than
+   a clean end. SO_LINGER zero + close() is not enough: while another thread is
+   blocked reading the socket, close() sends nothing. On Linux, connect() to
+   AF_UNSPEC aborts the connection at once and wakes blocked readers and writers.
+   It takes no write lock: a writer blocked in send is one it has to release. */
+static int64_t mfl_sock_reset(int64_t fd) {
+    if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
+    int64_t r = -1;
+    if (fd < 0 || fd > 0x7fffffff) { /* (int)fd would name another descriptor */
+        if (mfl_rr_mode == 1) mfl_rr_io_log_i64(r);
+        return r;
+    }
+#ifdef __linux__
+    int kind = 0; socklen_t kl = sizeof(kind);
+    struct sockaddr_storage peer; socklen_t pl = sizeof(peer);
+    /* AF_UNSPEC also undoes a UDP association or stops a listener: refuse both */
+    if (getsockopt((int)fd, SOL_SOCKET, SO_TYPE, &kind, &kl) == 0 && kind == SOCK_STREAM &&
+        getpeername((int)fd, (struct sockaddr*)&peer, &pl) == 0 &&
+        (peer.ss_family == AF_INET || peer.ss_family == AF_INET6)) {
+        struct sockaddr none; memset(&none, 0, sizeof(none)); none.sa_family = AF_UNSPEC;
+        if (connect((int)fd, &none, sizeof(none)) == 0) r = 0;
+    }
+#else
+    (void)fd;
+#endif
+    if (r == 0) mfl_dl_note(); /* it releases blocked threads: progress */
+    if (mfl_rr_mode == 1) mfl_rr_io_log_i64(r);
+    return r;
+}
 typedef struct { int64_t fd; char* err; } mfl_dial_timeout_result;
 static int64_t mfl_mono_ms(void) {
 #ifdef _WIN32
@@ -12461,6 +12490,9 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 	case "peer_addr":
 		g.usesNet = true
 		return fmt.Sprintf("mfl_peer_addr(%s)", args[0]), nil
+	case "sock_reset":
+		g.usesNet = true
+		return fmt.Sprintf("mfl_sock_reset(%s)", args[0]), nil
 	case "sock_shutdown":
 		g.usesNet = true
 		return fmt.Sprintf("mfl_sock_shutdown(%s, %s)", args[0], args[1]), nil
