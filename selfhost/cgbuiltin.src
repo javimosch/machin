@@ -156,6 +156,7 @@ func builtin_cfn(name) (s) {
     if name == "listen_on" { s = "mfl_listen_on"  return s }
     if name == "accept" { s = "mfl_accept"  return s }
     if name == "peer_addr" { s = "mfl_peer_addr"  return s }
+    if name == "sock_shutdown" { s = "mfl_sock_shutdown"  return s }
     if name == "socket_timeout" { s = "mfl_socket_timeout"  return s }
     if name == "udp_socket" { s = "mfl_udp_socket"  return s }
     if name == "udp_sendto" { s = "mfl_udp_sendto"  return s }
@@ -359,6 +360,8 @@ func mrb_info(name) (cfn, ctype, fields) {
     if name == "json_get" { cfn = "mfl_json_get"  ctype = "mfl_json_result"  fields = "value,err"  return cfn, ctype, fields }
     if name == "exec" { cfn = "mfl_exec"  ctype = "mfl_exec_result"  fields = "code,out,err"  return cfn, ctype, fields }
     if name == "mmap_file" { cfn = "mfl_mmap_file"  ctype = "mfl_mmap_result"  fields = "ptr,len"  return cfn, ctype, fields }
+    if name == "sock_read" { cfn = "mfl_sock_read"  ctype = "mfl_sock_read_result"  fields = "data,err"  return cfn, ctype, fields }
+    if name == "dial_timeout" { cfn = "mfl_dial_timeout"  ctype = "mfl_dial_timeout_result"  fields = "fd,err"  return cfn, ctype, fields }
     if name == "udp_recvfrom" { cfn = "mfl_udp_recvfrom"  ctype = "mfl_udp_result"  fields = "data,addr,port"  return cfn, ctype, fields }
 }
 

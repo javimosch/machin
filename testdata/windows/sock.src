@@ -1,0 +1,86 @@
+// CI: run on real Windows by the windows-run job (winsock error codes, ioctlsocket,
+// select and SD_* differ from POSIX). Loopback only.
+func serve(ln) {
+    for {
+        go peer(accept(ln))
+    }
+}
+
+func peer(c) {
+    // exactly one byte: what follows must stay unread for the branch below
+    cmd := bytes_str(read_bytes_exact(c, 1))
+    if cmd == "c" { _ := write(c, "abc") }
+    if cmd == "h" {
+        n := 0
+        more := ""
+        for more == "" {
+            data, e := sock_read(c)
+            n = n + len(data)
+            more = e
+        }
+        _ := write(c, "got " + str(n) + " " + more)
+    }
+    if cmd == "s" { sleep(20000) }
+    close(c)
+}
+
+func open(cmd) (fd) {
+    why := ""
+    fd, why = dial_timeout("127.0.0.1", 39761, 5000)
+    println("dial " + str(fd >= 0) + " [" + why + "]")
+    _ := write(fd, cmd)
+}
+
+func reader(fd, done) {
+    data, why := sock_read(fd)
+    done <- str(len(data)) + " " + why
+}
+
+func main() {
+    ln := listen_on("127.0.0.1", 39761)
+    go serve(ln)
+
+    fd := open("c")
+    data, why := sock_read(fd)
+    println(bytes_str(data) + " [" + why + "]")
+    _, end := sock_read(fd)
+    println(end)
+    close(fd)
+
+    fd = open("h")
+    println("bad " + str(sock_shutdown(fd, "writes")))
+    _ := write(fd, "ping")
+    sleep(200)
+    println("shut " + str(sock_shutdown(fd, "write")))
+    reply, e := sock_read(fd)
+    println(bytes_str(reply) + " [" + e + "]")
+    close(fd)
+
+    fd = open("s")
+    _ := socket_timeout(fd, 500)
+    _, slow := sock_read(fd)
+    println(slow)
+    close(fd)
+
+    gone, refused := dial_timeout("127.0.0.1", 39762, 8000)
+    println(str(gone) + " " + refused)
+
+    // informational: does shutting down reading wake a blocked read here?
+    fd = open("s")
+    done := make(chan string)
+    go reader(fd, done)
+    sleep(300)
+    println("shut " + str(sock_shutdown(fd, "read")))
+    woke := "wake: the blocked read did not return within 3 s"
+    i := 0
+    while i < 150 && has_prefix(woke, "wake: the") {
+        select {
+        case r := <-done:
+            woke = "wake: " + r
+        default:
+            sleep(20)
+            i = i + 1
+        }
+    }
+    println(woke)
+}

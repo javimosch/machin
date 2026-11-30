@@ -565,6 +565,25 @@ func main() {
 EOF
 run "$T/h27.src"
 
+# h28 — sock_read / sock_shutdown / dial_timeout: two multi-return builtins and a
+# plain one must emit identically in both compilers.
+cat > "$T/h28.src" <<'EOF'
+func main() {
+    fd, why := dial_timeout("127.0.0.1", 1, 200)
+    println(fd, why)
+    if fd >= 0 {
+        data, e := sock_read(fd)
+        println(len(data), e)
+        r := sock_shutdown(fd, "write")
+        println(r + sock_shutdown(fd, "both"))
+        _, again := sock_read(fd)
+        println(again)
+        close(fd)
+    }
+}
+EOF
+run "$T/h28.src"
+
 # SELF-APPLICATION: the MFL codegen emits byte-identical C for the compiler's OWN
 # source (checker + full codegen) — the fixpoint-adjacent milestone.
 $N "$MACHIN" encode selfhost/lex.src selfhost/parse.src selfhost/check.src \

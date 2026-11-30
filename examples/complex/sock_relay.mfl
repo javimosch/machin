@@ -1,0 +1,8 @@
+func pump(from,to,done){why:="" for why==""{arena{data,err:=sock_read(from)if err!=""{why=escape(err)}else if write_bytes(to,data)!=len(data){why="write failed"}}}if why=="eof"{_:=sock_shutdown(to,"write")}else{_:=sock_shutdown(to,"both")}done<-why}
+
+func upstream(ln,done){c:=accept(ln)got:="" why:="" for why==""{data,err:=sock_read(c)got=got+bytes_str(data)why=err}_:=write(c,"you sent: "+got)close(c)done<-why}
+
+func relay(ln,port,done){client:=accept(ln)server,err:=dial_timeout("127.0.0.1",port,2000)if server<0{println("relay: "+err)exit(1)}ends:=make(chan string)go pump(client,server,ends)go pump(server,client,ends)a:=<-ends b:=<-ends close(client)close(server)done<-a+" "+b}
+
+func main(){up:=listen_on("127.0.0.1",19761)front:=listen_on("127.0.0.1",19762)if up<0||front<0{println("cannot bind the loopback ports")return}updone:=make(chan string)relaydone:=make(chan string)go upstream(up,updone)go relay(front,19761,relaydone)fd,err:=dial_timeout("127.0.0.1",19762,2000)if fd<0{println("connect: "+err)return}_:=write(fd,"hello")_:=sock_shutdown(fd,"write")reply:="" why:="" for why==""{data,e:=sock_read(fd)reply=reply+bytes_str(data)why=e}println(reply+" ["+why+"]")close(fd)println("upstream saw: "+<-updone)println("relay directions ended: "+<-relaydone)close(up)close(front)}
+

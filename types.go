@@ -2050,6 +2050,10 @@ func (c *Checker) multiRetBuiltin(name string) (args []int, rets []int, ok bool)
 		return []int{c.cString}, []int{c.cInt, c.cInt}, true
 	case "stat":
 		return []int{c.cString}, []int{c.cInt, c.cInt, c.cInt}, true
+	case "sock_read":
+		return []int{c.cInt}, []int{c.cBytes, c.cString}, true
+	case "dial_timeout":
+		return []int{c.cString, c.cInt, c.cInt}, []int{c.cInt, c.cString}, true
 	case "udp_recvfrom":
 		return []int{c.cInt}, []int{c.cBytes, c.cString, c.cInt}, true
 	case "rsa_generate":
@@ -3106,6 +3110,13 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		}
 		c.addPair(argSlots[0], c.cInt)
 		return c.cString, nil
+	case "sock_shutdown":
+		if len(argSlots) != 2 {
+			return 0, fmt.Errorf("sock_shutdown: 2 args (fd, how string)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		c.addPair(argSlots[1], c.cString)
+		return c.cInt, nil
 	case "socket_timeout":
 		if len(argSlots) != 2 {
 			return 0, fmt.Errorf("socket_timeout: 2 args (fd, ms)")
@@ -3456,6 +3467,10 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		return newSliceSlot(c, c.cString), nil
 	case "http_get":
 		return 0, fmt.Errorf("http_get returns 3 values; use: status, body, err := http_get(url)")
+	case "sock_read":
+		return 0, fmt.Errorf("sock_read returns 2 values; use: data, err := sock_read(fd)")
+	case "dial_timeout":
+		return 0, fmt.Errorf("dial_timeout returns 2 values; use: fd, err := dial_timeout(host, port, ms)")
 	case "udp_recvfrom":
 		return 0, fmt.Errorf("udp_recvfrom returns 3 values; use: data, addr, port := udp_recvfrom(fd)")
 	case "http_request":
