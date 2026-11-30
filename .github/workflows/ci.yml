@@ -1,70 +1,65 @@
 name: ci
 
-# Two tiers (issue #708):
+# Everything a person waits on finishes within 5 minutes. The jobs run in
+# parallel and each carries a timeout-minutes, so a slowdown fails loudly instead
+# of creeping back.
 #
-#   gate       — REQUIRED on every PR and on main. ~5-6min. `go test -short`
-#                (the slow tail is tagged `testing.Short()`), the MFL suites,
-#                the coverage floor, the prelude-diff check, and the examples
-#                smoke run. This is the merge gate.
-#   test-full  — the whole suite: `go test -timeout 20m`, ASan, the selfhost
-#                gates, the wasm/windows smoke builds, and the windows-run
-#                execution check. Required on `main` pushes (it is exactly the
-#                verification the release tag-check demands); on PRs it runs
-#                too, so the full signal is visible — it just does not block
-#                the merge. Anything that slips the gate is caught here within
-#                minutes and can never ship: release.yml re-runs the full suite
-#                before publishing.
+#   test (i/3)   — the whole Go suite, sharded by tools/ci-shard.sh. Not -short.
+#   checks       — build, MFL suites + coverage floor, prelude, examples, the
+#                  selfhost oracle + fixpoint, ASan, cross-target smoke builds.
+#   windows-run  — executes the cross-compiled exes on real Windows.
+#   gate         — REQUIRED by branch protection; green only if all of the above are.
+#
+# What is too slow for this path is listed in DAILY_ONLY in tools/ci-shard.sh and
+# runs once a day in nightly.yml.
 
 on:
   push:
     branches: [main]
   pull_request:
 
-# Retriggering on a force-push should cancel the stale run — but never cancel
-# on main: the release tag-check looks up a *completed* ci run for the exact
-# squash SHA, and a cancelled run reads as 'none' (the v0.142.1 tag race).
+# A new push to a PR cancels the stale run. Each main commit gets its own group:
+# the release tag-check needs a completed run for the exact squash SHA, and a
+# shared main group made each merge queue behind the previous one's whole run.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 jobs:
-  gate:
+  test:
+    name: test (${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3] # keep in step with the two "3"s below and in `checks`
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/test-env
+      - name: Test (shard)
+        env:
+          MFL_REQUIRE_LOCALES: "1"
+        run: tools/ci-shard.sh run ${{ matrix.shard }} 3
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-
-      - name: Install system deps (crypto + sqlite builtins link against these)
-        # zlib1g-dev + libzstd-dev + libjitterentropy3-dev: static OpenSSL links
-        # need libz.a/libzstd.a/libjitterentropy.a — distro libcrypto.a
-        # references their symbols (see build.go's static-crypto libs note;
-        # OpenSSL 3.5+ uses jitterentropy for the RNG; Ubuntu names the -dev
-        # package libjitterentropy3-dev).
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev libsqlite3-dev zlib1g-dev libzstd-dev libjitterentropy3-dev
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/test-env
 
       - name: Build
         run: |
           go build ./...
+          go vet ./...
           go build -o bin/machin .
 
-      # The gate suite: -short plus an explicit -skip list for the slow tail.
-      # NOT tagged `testing.Short()` in source — deliberately: the coverage
-      # floor's reentry runs `go test -short`, so a self-tag would also remove
-      # the test's covered statements from the floor's measurement (the first
-      # version of this split sank it 0.10pp under 87%). -skip excludes them
-      # here only; they still run in test-full AND in the floor's own reentry.
-      # Slow means >2s (measured 2026-11-24): static OpenSSL links, coverage
-      # ratchets, multi-second network/RSS/integration probes.
-      # -timeout is a hang detector, not a speed budget: at 5m the suite sat on
-      # the limit and the gate panicked with no test failing (#760).
-      - name: Test (core suite)
-        run: |
-          go test -short -timeout 15m \
-            -skip='TestAndroidLibOnDesktopJVM|TestAndroidLibIgnoresHostLocale|TestTypesCoverageFloor|TestStaticBuildBundlesSqlite|TestCertifyCodegenPaths|TestGemmF32AllTransposeCombos|TestDeadlockStrictIO|TestReadBytesLoopReassemblesLargePayload|TestAttnCausalFwdBwdF32|TestParseIntStrtollContract|TestHttpStreamRoundTrip|TestParseFloatStrtodContract|TestScopedArenaReclaimsMaps|TestScopedArenaReturnsPagesToTheOS|TestSafeChecks|TestCaldavClient|TestHTTPClientResponses|TestWebSocketControlFloodIsFlat|TestMachwebRefusesResponseHeadBreaks' \
-            ./...
+      - name: Every test is in a shard or in the daily list
+        run: tools/ci-shard.sh check 3
 
       # The MFL test suites — the ones written IN machin and run through the
       # `machin test` CLI, not the Go harness. Its own step so a failure here is
@@ -98,52 +93,6 @@ jobs:
 
       - name: Run every example (integration smoke test)
         run: ./examples/run.sh
-
-  test-full:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-
-      - name: Install system deps (crypto + sqlite builtins link against these)
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev libsqlite3-dev zlib1g-dev libzstd-dev libjitterentropy3-dev
-
-      - name: Build
-        run: go build ./...
-
-      # Install zig straight from ziglang.org, not mlugg/setup-zig: that action fetches
-      # only from community mirrors, which lag the canonical site and were 404/503-ing for
-      # every version. `zig cc` is clang-based and version-stable for the C->wasm smoke
-      # build, so pin a widely-available stable (0.15.2).
-      - name: Install zig (the C -> wasm compiler)
-        run: |
-          ZIG_VER=0.15.2
-          curl -fsSL "https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz" -o /tmp/zig.tar.xz
-          mkdir -p /tmp/zig && tar -xf /tmp/zig.tar.xz -C /tmp/zig --strip-components=1
-          echo "/tmp/zig" >> "$GITHUB_PATH"
-
-      # zig is installed ABOVE this step on purpose. The wasm and windows target
-      # tests call zigPath() and `t.Skipf` when zig is missing — so with the install
-      # below them they SKIPPED in CI, and a broken windows target shipped in
-      # v0.122.0 and survived two releases while `TestWindowsNetCompiles` and
-      # `TestWindowsBuildsPE` were red on every developer machine (#549, #517).
-      # TestAndroidLibIgnoresHostLocale proves nothing in a C-only environment:
-      # install locales that change regex ranges and the decimal point, and
-      # make their absence a failure.
-      - name: Install non-C locales
-        run: |
-          sudo apt-get install -y locales
-          sudo locale-gen en_US.UTF-8 fr_FR.UTF-8
-
-      - name: Test (full suite)
-        # The suite runs ~10min on the ubuntu-26.04 runner — right at go test's
-        # default 10m panic timeout (static OpenSSL links are the slow tail).
-        env:
-          MFL_REQUIRE_LOCALES: "1"
-        run: go test -timeout 20m ./...
 
       # The adversarial alias suite under AddressSanitizer (#578 step 2). It runs
       # as part of `go test ./...` above too, but it SKIPS when libasan is missing —
@@ -184,20 +133,6 @@ jobs:
       # claim until now: every selfhost/verify-*.sh was manual-only, and BOTH the
       # embedded prelude and the codegen had silently drifted from the Go
       # reference for an unknown number of commits (#625, #626).
-      # The generated-file half of the check lives in `gate` so stale preludes
-      # also block merges; this job re-runs it because a main push must be fully
-      # verified for the release tag-check to trust it.
-      - name: Selfhost prelude is regenerated (#626)
-        run: |
-          go build -o bin/machin .
-          python3 selfhost/gen-prelude.py
-          if ! git diff --quiet selfhost/cgprelude.src; then
-            echo "::error::selfhost/cgprelude.src is stale — the C runtime changed without re-running selfhost/gen-prelude.py. The self-hosted compiler embeds its OWN copy of the runtime, so a stale prelude means it builds programs against an OLDER runtime than the Go compiler does. Run: python3 selfhost/gen-prelude.py"
-            git diff --stat selfhost/cgprelude.src
-            exit 1
-          fi
-          echo "prelude matches the Go runtime"
-
       - name: Selfhost codegen oracle-diff (#625)
         run: |
           out=$(bash selfhost/verify-cgen.sh 2>&1)
@@ -292,8 +227,9 @@ jobs:
   # nothing about whether it runs — which is exactly how the windows target stayed
   # broken across two releases (#549, #517).
   windows-run:
-    needs: test-full
+    needs: checks
     runs-on: windows-latest
+    timeout-minutes: 3
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -394,3 +330,20 @@ jobs:
           fi
           echo "sock_read, sock_shutdown and dial_timeout work on Windows"
 
+
+  # The required status check. always() matters: a job skipped because a
+  # dependency failed would count as a PASSING required check.
+  gate:
+    needs: [test, checks, windows-run]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Every job succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          for r in $RESULTS; do
+            [ "$r" = success ] || { echo "::error::a required job was '$r'"; exit 1; }
+          done

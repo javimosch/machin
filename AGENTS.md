@@ -127,17 +127,33 @@ go vet ./... && go test ./...  # must be green before a PR
 make examples                  # run every example (also: examples/run.sh)
 ```
 
-CI runs the suite in **two tiers** (#708): a `gate` job (required on every PR,
-~5-6min — `go test -short -skip=<slow-tail list>` + MFL suites + coverage floor +
-prelude-diff + examples) and a `test-full` job (the whole suite + ASan +
-selfhost gates + cross-target smokes — required on `main`, non-blocking on
-PRs). When you add a test that is inherently slow — coverage ratchets, static
-OpenSSL/sqlite links, multi-second network or RSS probes (>2s rule of thumb) —
-add it to the `-skip` list in the gate step of `.github/workflows/ci.yml`. Do
-**not** tag it `testing.Short()` to keep it out of the gate: the coverage
-floor's reentry runs `go test -short`, so a self-tag also removes the test's
-covered statements from the floor's measurement (a tag-based first attempt
-sank it 0.10pp under 87%).
+**Anything a person waits on takes at most 5 minutes** (PR checks, push-to-main
+checks, the tag release). Slower work runs once a day.
+
+| workflow | when | what |
+|---|---|---|
+| `ci.yml` | every PR, every push to `main` | `test (1/3..3/3)`: the whole Go suite (not `-short`) sharded by `tools/ci-shard.sh`. `checks`: build, vet, MFL suites + MFL coverage floor, prelude-diff, examples, ASan, selfhost oracle + fixpoint, wasm/windows smoke builds, version check (`main` only). `windows-run`: runs the exes on Windows. `gate`: **the required check**, green only if all of those are |
+| `nightly.yml` | daily, and `gh workflow run nightly.yml` | the whole suite unsharded, then the `DAILY_ONLY` tests (today: the Go coverage floor, `TestTypesCoverageFloor`) |
+
+- New tests are picked up by a shard automatically. All tests must live in the
+  root package (`tools/ci-shard.sh check` fails otherwise).
+- The jobs carry `timeout-minutes`. When a shard nears it, first make the slow
+  test faster; then add a shard (the matrix, `name`, `run` and `check` counts in
+  `ci.yml`). Moving a test to `DAILY_ONLY` in `tools/ci-shard.sh` is the last
+  resort: a PR can then break it unnoticed for up to 24h.
+- Do **not** tag a slow test `testing.Short()` to dodge the time budget: the
+  coverage floor's reentry runs `go test -short`, so a self-tag also removes the
+  test's covered statements from the floor's measurement (a tag-based attempt
+  sank it 0.10pp under 87%).
+- The Go coverage floor no longer runs on PRs. After removing or weakening
+  tests, check it with a nightly run on your branch:
+  `gh workflow run nightly.yml --ref <branch>` (branch runs never touch the
+  tracking issue or block releases).
+- A red nightly on `main` opens or updates the issue "nightly CI is failing" and
+  **blocks releases**; the next green run closes it. GitHub disables schedules
+  after 60 days without repository activity (`gh workflow enable nightly.yml`).
+- The shared toolchain setup (zig, locales, C libs) is
+  `.github/actions/test-env`, used by both workflows, so they cannot drift.
 
 Author MFL by writing loose Go-like `.src` text and minting `.mfl` from it:
 
@@ -223,7 +239,15 @@ GitHub release.
 > 1. the tagged commit is contained in `origin/main`, and
 > 2. the `ci` run for that exact commit concluded `success`.
 >
-> Either failing stops the release with an explicit error. So a mis-tag now costs
+> It then checks that the latest completed (not cancelled) `nightly` run on
+> `main` is not red. No run yet, or one older than 48h, only warns.
+>
+> The release workflow **runs no tests of its own**. `ci` on the tagged commit
+> covers everything except `DAILY_ONLY`; for those, the nightly verdict may be up
+> to a day (or more, if it only warned) older than the tagged commit. When that
+> matters, run `gh workflow run nightly.yml` on `main` and wait before tagging.
+>
+> Either of the first two failing stops the release with an explicit error. So a mis-tag now costs
 > you a failed workflow instead of a published binary nobody can reproduce from
 > the default branch. Still tag **last**, after the release PR has merged and its
 > CI is green — that is now the only sequence that works, rather than merely the
@@ -256,7 +280,7 @@ GitHub release.
    ```
    release: vX.Y.Z (one-line summary)
    ```
-   Wait for the `test` check; a `release` check showing `CANCELLED` from an
+   Wait for the `gate` check; a `release` check showing `CANCELLED` from an
    earlier aborted tag build does not block the merge.
 
 3. **Tag the merged commit and push the tag:**
@@ -286,16 +310,15 @@ GitHub release.
   still executes the old file. Either land workflow fixes *before* tagging, or
   move the tag forward (`git tag -f vX.Y.Z <new-main-sha>` + `git push -f`) —
   safe while the release never published assets.
-- **Keep `release.yml`'s `Test` step in parity with `ci.yml`.** v0.142.1 died
-  because ci.yml ran `go test -timeout 20m` but release.yml ran plain `go test`
-  and the ~10min suite hit the 600s default mid-flight. Any test-invocation
-  change (flags, splits, timeouts) must land in both files.
-- **Wall-clock floor:** each PR costs ~11–13min of `ci`, the release run ~9min.
-  A fix→release two-PR cycle cannot beat ~35–45min end to end. To go faster:
-  batch *all* pending changes into the single release PR (the bump covers
-  whatever is already merged), pre-stage the `release/vX.Y.Z` branch while the
-  feature PR's CI runs, and arm `gh pr merge --squash --auto --delete-branch`
-  on both PRs so merges land the moment checks pass.
+- **Test setup lives in one place.** v0.142.1 died because release.yml had its
+  own `go test` line without ci.yml's `-timeout`. release.yml no longer runs
+  tests; `ci.yml` and `nightly.yml` share `.github/actions/test-env`. A change to
+  how tests are invoked must be checked in both (`tools/ci-shard.sh` and
+  `nightly.yml`).
+- **Wall-clock:** `ci` takes under 5min per PR and per `main` commit, the release
+  run about 1min. To go faster still, batch pending changes into the single
+  release PR, pre-stage the `release/vX.Y.Z` branch while the feature PR's CI
+  runs, and arm `gh pr merge --squash --auto --delete-branch`.
 
 5. **Verify the assets landed — and that the shipped binary is the version you
    think it is:**

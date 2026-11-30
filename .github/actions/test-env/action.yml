@@ -1,0 +1,36 @@
+name: test-env
+description: Go, the C libraries, zig and the non-C locales the test suite needs. Without zig or the locales some tests skip instead of failing.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+        cache: false # there is no go.sum to key a cache on
+
+    # zlib1g-dev + libzstd-dev + libjitterentropy3-dev: static OpenSSL links
+    # need libz.a/libzstd.a/libjitterentropy.a — distro libcrypto.a references
+    # their symbols (see build.go's static-crypto libs note; OpenSSL 3.5+ uses
+    # jitterentropy for the RNG; Ubuntu names the -dev package
+    # libjitterentropy3-dev).
+    # TestAndroidLibIgnoresHostLocale proves nothing in a C-only environment, so
+    # install locales that change regex ranges and the decimal point.
+    - name: Install system deps and non-C locales
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libssl-dev libsqlite3-dev zlib1g-dev libzstd-dev libjitterentropy3-dev locales
+        sudo locale-gen en_US.UTF-8 fr_FR.UTF-8
+
+    # Straight from ziglang.org, not mlugg/setup-zig: that action fetches only
+    # from community mirrors, which lag the canonical site and were 404/503-ing
+    # for every version. zig must be present BEFORE any test runs: the wasm and
+    # windows target tests t.Skipf without it, which is how a broken windows
+    # target shipped in v0.122.0 and survived two releases (#549, #517).
+    - name: Install zig (the C -> wasm compiler)
+      shell: bash
+      run: |
+        ZIG_VER=0.15.2
+        curl -fsSL --retry 3 "https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz" -o /tmp/zig.tar.xz
+        mkdir -p /tmp/zig && tar -xf /tmp/zig.tar.xz -C /tmp/zig --strip-components=1
+        echo "/tmp/zig" >> "$GITHUB_PATH"
