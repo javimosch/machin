@@ -4,9 +4,10 @@ name: ci
 # parallel and each carries a timeout-minutes, so a slowdown fails loudly instead
 # of creeping back.
 #
-#   test (i/3)   — the whole Go suite, sharded by tools/ci-shard.sh. Not -short.
+#   test (i/4)   — the whole Go suite, sharded by tools/ci-shard.sh. Not -short.
 #   checks       — build, MFL suites + coverage floor, prelude, examples, the
-#                  selfhost oracle + fixpoint, ASan, cross-target smoke builds.
+#                  selfhost oracle + fixpoint, ASan.
+#   cross        — wasm/windows smoke builds.
 #   windows-run  — executes the cross-compiled exes on real Windows.
 #   gate         — REQUIRED by branch protection; green only if all of the above are.
 #
@@ -30,20 +31,20 @@ permissions:
 
 jobs:
   test:
-    name: test (${{ matrix.shard }}/3)
+    name: test (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3] # keep in step with the two "3"s below and in `checks`
+        shard: [1, 2, 3, 4] # keep in step with the "4"s here and in `checks`
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/test-env
       - name: Test (shard)
         env:
           MFL_REQUIRE_LOCALES: "1"
-        run: tools/ci-shard.sh run ${{ matrix.shard }} 3
+        run: tools/ci-shard.sh run ${{ matrix.shard }} 4
 
   checks:
     runs-on: ubuntu-latest
@@ -59,7 +60,7 @@ jobs:
           go build -o bin/machin .
 
       - name: Every test is in a shard or in the daily list
-        run: tools/ci-shard.sh check 3
+        run: tools/ci-shard.sh check 4
 
       # The MFL test suites — the ones written IN machin and run through the
       # `machin test` CLI, not the Go harness. Its own step so a failure here is
@@ -151,6 +152,13 @@ jobs:
             exit 1
           }
 
+  cross:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/test-env
+
       # Guard the wasm target: a POSIX-only helper (mmap, madvise, a <sys/*> include)
       # that lands in the always-on cRuntime compiles fine natively but breaks
       # `--target wasm` under a strict zig (wasi-libc has no mmap). This smoke build
@@ -227,7 +235,7 @@ jobs:
   # nothing about whether it runs — which is exactly how the windows target stayed
   # broken across two releases (#549, #517).
   windows-run:
-    needs: checks
+    needs: cross
     runs-on: windows-latest
     timeout-minutes: 3
     steps:
@@ -334,7 +342,7 @@ jobs:
   # The required status check. always() matters: a job skipped because a
   # dependency failed would count as a PASSING required check.
   gate:
-    needs: [test, checks, windows-run]
+    needs: [test, checks, cross, windows-run]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2

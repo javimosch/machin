@@ -132,7 +132,7 @@ checks, the tag release). Slower work runs once a day.
 
 | workflow | when | what |
 |---|---|---|
-| `ci.yml` | every PR, every push to `main` | `test (1/3..3/3)`: the whole Go suite (not `-short`) sharded by `tools/ci-shard.sh`. `checks`: build, vet, MFL suites + MFL coverage floor, prelude-diff, examples, ASan, selfhost oracle + fixpoint, wasm/windows smoke builds, version check (`main` only). `windows-run`: runs the exes on Windows. `gate`: **the required check**, green only if all of those are |
+| `ci.yml` | every PR, every push to `main` | `test (1/4..4/4)`: the whole Go suite (not `-short`) sharded by `tools/ci-shard.sh`. `checks`: build, vet, MFL suites + MFL coverage floor, prelude-diff, examples, ASan, selfhost oracle + fixpoint, version check (`main` only). `cross`: wasm/windows smoke builds. `windows-run`: runs the exes on Windows. `gate`: **the required check**, green only if all of those are |
 | `nightly.yml` | daily, and `gh workflow run nightly.yml` | the whole suite unsharded, then the `DAILY_ONLY` tests (today: the Go coverage floor, `TestTypesCoverageFloor`) |
 
 - New tests are picked up by a shard automatically. All tests must live in the
