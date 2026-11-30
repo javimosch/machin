@@ -888,10 +888,11 @@ func TestGlobalPromoteArenaSlice(t *testing.T) {
 	}
 }
 
-// A global whose type needs promotion but has no copier (a channel anywhere
-// inside it, or a func field) is rejected at compile time — the same boundary
-// copy() enforces.
-func TestGlobalPromoteRejectsUnserializable(t *testing.T) {
+// Channels and func values carry no arena payload — a chan is a malloc'd
+// handle (mfl_make_chan) and a closure env is heap-allocated — so composites
+// containing them promote by carrying the handle through, where copy()
+// refuses the same types outright.
+func TestGlobalPromoteChanAndFunc(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		decls []string
@@ -900,31 +901,55 @@ func TestGlobalPromoteRejectsUnserializable(t *testing.T) {
 		{"slice-of-chan", []string{
 			`var chs = make([]chan int, 0)`,
 			`func main() { c := make(chan int)  chs = append(chs, c)  println(len(chs)) }`,
-		}, "rendezvous"},
+		}, "1\n"},
 		{"map-of-chan", []string{
 			`var gm = make(map[string]chan int)`,
-			`func main() { m := make(map[string]chan int)  gm = m  println(len(gm)) }`,
-		}, "rendezvous"},
+			`func main() { m := make(map[string]chan int)  c := make(chan int)  m["k"] = c  gm = m  println(len(gm)) }`,
+		}, "1\n"},
 		{"func-field", []string{
 			`type W struct { f func  xs []int }`,
 			`var gw = W{xs: []int{}}`,
 			`func main() { gw = W{xs: []int{1}}  println(len(gw.xs)) }`,
-		}, "function value"},
+		}, "1\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			nd := make([]string, len(tc.decls))
-			for i, d := range tc.decls {
-				nd[i] = normalize(d)
-			}
-			prog, err := ParseProgram(nd)
-			if err != nil {
-				t.Fatalf("parse: %v", err)
-			}
-			_, err = RunCaptured(prog)
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("expected %q error, got %v", tc.want, err)
+			out := buildRunProg(t, tc.decls...)
+			if out != tc.want {
+				t.Fatalf("got %q, want %q", out, tc.want)
 			}
 		})
+	}
+}
+
+// A []chan global stored from a goroutine: the slice backing is rebuilt in
+// the main arena while the channel handles — malloc'd, not arena — pass
+// through and stay valid after the goroutine's arena is reclaimed.
+func TestGlobalPromoteChanSliceFromGoroutine(t *testing.T) {
+	out := buildRunProg(t,
+		`var gchs = make([]chan int, 0)`,
+		`func writer(done) { gchs = append(gchs, done)  done <- 1  done <- 2 }`,
+		`func main() { done := make(chan int)  go writer(done)  <-done  sleep(30)  v := <-gchs[0]  println(str(v) + " " + str(len(gchs))) }`)
+	want := "2 1\n"
+	if out != want {
+		t.Fatalf("global chan-slice promote: got %q, want %q", out, want)
+	}
+}
+
+// The copier has no representation for a type outside the builtin/struct
+// universe — promoteCopier reports it rather than emitting a bad copy.
+func TestPromoteCopierRejectsUnknownType(t *testing.T) {
+	prog := &Program{
+		Funcs: []*FuncDecl{
+			{Name: "main", Params: []string{}, Returns: []string{}, Body: []Stmt{}},
+		},
+	}
+	c, err := Check(prog)
+	if err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	g := &cgen{c: c, pcopyMemo: map[string]string{}}
+	if _, err := g.promoteCopier("nosuchtype"); err == nil {
+		t.Fatal("expected promoteCopier to reject an unknown type")
 	}
 }
 

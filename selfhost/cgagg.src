@@ -301,8 +301,11 @@ func chan_json_fns(t) (ser, des) {
 // JSON round-trip, which cost ~9x the data size in transient allocations.
 // Unlike copy()'s deepCopier, strings and bytes ARE copied (a global must not
 // keep pointers into a reclaimed arena); scalars return "" — the value is its
-// own copy. Channels/function values mark the compile unsupported, the same
-// boundary the Go side rejects at compile time.
+// own copy. Channels and func values pass through as well: promoting stores
+// the SAME handle in longer-lived global storage — a channel is a malloc'd
+// mfl_chan (mfl_make_chan), a closure's environment is heap-allocated — so
+// there is no arena payload to rebuild. A func type carrying a signature
+// still marks the compile unsupported, the same boundary the Go side keeps.
 var g_pcopyid = 0
 var g_pcopyfns = []string{}    // accumulated generated copier text -- spliced
                                // before globals in cg_program, the reference's
@@ -326,7 +329,7 @@ func pcopymemo_set(t, name) { g_pcopymemo_k = append(g_pcopymemo_k, t)  g_pcopym
 func promote_copier(t) (name) {
     memo, found := pcopymemo_get(t)
     if found == 1 { name = memo  return name }
-    if t == "int" || t == "float" || t == "bool" || t == "" { name = ""  return name }
+    if t == "int" || t == "float" || t == "bool" || t == "func" || t == "" { name = ""  return name }
     if t == "string" {
         name = "mfl_pcopy_v" + str(g_pcopyid)
         g_pcopyid = g_pcopyid + 1
@@ -343,7 +346,7 @@ func promote_copier(t) (name) {
         pcopyfn_emit("static mfl_bytes " + name + "(mfl_bytes v) {\n    mfl_bytes r = v;\n    r.data = (uint8_t*)mfl_alloc(v.len ? (size_t)v.len : 1);\n    if (v.len) memcpy(r.data, v.data, (size_t)v.len);\n    return r;\n}\n")
         return name
     }
-    if has_prefix(t, "chan ") { g_cg_unsup = 1  name = ""  return name }
+    if has_prefix(t, "chan ") { name = ""  return name }
     if has_prefix(t, "func") { g_cg_unsup = 1  name = ""  return name }
     name = "mfl_pcopy_v" + str(g_pcopyid)
     g_pcopyid = g_pcopyid + 1
@@ -366,15 +369,13 @@ func promote_copier(t) (name) {
     if body == "" && has_prefix(t, "map[") {
         kt, vt := split_map_type(t)
         vp := promote_copier(vt)
-        kct := ctype_name(kt)
         vct := ctype_name(vt)
-        keyisstr := 0
-        getcall := "mfl_map_get(v, _k, NULL, &_val);"
-        setcall := "mfl_map_set(m, _k, NULL, &_val);"
-        if kt == "string" { keyisstr = 1  getcall = "mfl_map_get(v, 0, _k, &_val);"  setcall = "mfl_map_set(m, 0, _k, &_val);" }
         deep := ""
-        if vp != "" { deep = "_val = " + vp + "(_val);" }
-        body = "mfl_map* m = mfl_make_map(" + str(keyisstr) + ", sizeof(" + vct + "));\n    mfl_slice _ks = mfl_map_keys(v);\n    for (int64_t i = 0; i < _ks.len; i++) {\n        " + kct + " _k = ((" + kct + "*)_ks.data)[i];\n        " + vct + " _val; " + getcall + "\n        " + deep + "\n        " + setcall + "\n    }\n    return m;"
+        if vp != "" { deep = "            _val = " + vp + "(_val);\n" }
+        // walk the source buckets directly: mfl_map_keys would allocate its
+        // result slice in the (main) arena -- never reclaimed -- leaving
+        // O(entries) permanent garbage. mfl_map_set memcpy's key and value.
+        body = "mfl_map* m = mfl_make_map(v->sk, sizeof(" + vct + "));\n    for (int64_t _b = 0; _b < v->nb; _b++) {\n        for (mfl_ment* _e = v->buckets[_b]; _e; _e = _e->next) {\n            " + vct + " _val = *(" + vct + "*)_e->val;\n" + deep + "            mfl_map_set(m, _e->ik, _e->sk, &_val);\n        }\n    }\n    return m;"
     }
     if body == "" {
         di := struct_def_idx(t)
