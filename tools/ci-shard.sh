@@ -36,7 +36,16 @@ case "${1:-}" in
     echo "shard $2/$3: $(wc -l <<<"$names") of $(wc -l <<<"$ALL") tests"
     # -timeout is a hang detector that fires before the job's timeout-minutes,
     # so a hung test prints its goroutines.
-    go test -timeout 4m -run "$(regex <<<"$names")" .
+    log=$(mktemp)
+    status=0
+    # -v only to learn each test's duration; the passing noise is filtered out.
+    go test -v -timeout 4m -run "$(regex <<<"$names")" . 2>&1 |
+      tee "$log" | { grep -vE '^ *(=== (RUN|PAUSE|CONT|NAME)|--- PASS)' || true; } || status=$?
+    echo "slowest tests of this shard:"
+    awk '$1 == "---" && $3 !~ "/" { gsub(/[()s]/, "", $4); print $4 "s", $3 }' "$log" |
+      sort -rn | awk 'NR <= 10'
+    rm -f "$log"
+    exit "$status"
     ;;
   check)
     n=$2
