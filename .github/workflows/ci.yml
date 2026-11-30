@@ -276,6 +276,11 @@ jobs:
           /tmp/machin encode /tmp/win_re.src > /tmp/win_re.mfl
           /tmp/machin build /tmp/win_re.mfl --target windows -o /tmp/win_re.exe
           cp /tmp/win_re.exe /tmp/winart/
+          # sockets: sock_read reasons, half-close and dial_timeout take their
+          # own winsock paths. Also executed on Windows.
+          /tmp/machin encode testdata/windows/sock.src > /tmp/win_sock.mfl
+          /tmp/machin build /tmp/win_sock.mfl --target windows -o /tmp/win_sock.exe
+          cp /tmp/win_sock.exe /tmp/winart/
 
       - uses: actions/upload-artifact@v4
         with:
@@ -372,3 +377,20 @@ jobs:
             exit 1
           fi
           echo "regex works on Windows: vendored TRE, output matches native"
+
+      - name: run the cross-compiled socket binary (sock_read, sock_shutdown, dial_timeout)
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 60 ./win_sock.exe > /tmp/sock_out.txt
+          tr -d '\r' < /tmp/sock_out.txt
+          # the last line (does shutdown("read") wake a blocked read) is reported,
+          # not asserted: that is only promised on Linux
+          got=$(tr -d '\r' < /tmp/sock_out.txt | sed '$d')
+          expected=$(printf 'dial true []\nabc []\neof\ndial true []\nbad -1\nshut 0\ngot 4 eof []\ndial true []\ntimeout\n-1 refused\ndial true []\nshut 0')
+          if [ "$got" != "$expected" ]; then
+            echo "::error::windows socket binary produced [$got], expected [$expected]"
+            exit 1
+          fi
+          echo "sock_read, sock_shutdown and dial_timeout work on Windows"
+

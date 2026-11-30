@@ -5819,6 +5819,9 @@ static void mfl_freeaddrinfo(struct addrinfo* res) {
 `
 
 const netRuntime = `/* networking: the low-level shape of Go's net package */
+#ifndef _WIN32
+#include <poll.h>
+#endif
 /* listen_on: bind a listening socket to a SPECIFIC address, which listen(port)
    cannot do -- it hardcodes INADDR_ANY. A server told to serve 127.0.0.1 was
    therefore reachable from the whole network, and had no way not to be: essaim's
@@ -5946,6 +5949,193 @@ static int64_t mfl_dial(const char* host, int64_t port) {
     mfl_freeaddrinfo(res);
     if (mfl_rr_mode == 1) mfl_rr_io_log_i64(fd);
     return fd;
+}
+/* sock_read / sock_shutdown / dial_timeout: what a relay needs and read_bytes /
+   dial cannot say -- why a read came back empty, how to end one direction, and a
+   bounded connect that reports why it failed. */
+typedef struct { mfl_bytes data; char* err; } mfl_sock_read_result;
+static const char* mfl_sock_read_class(void) { /* call right after a failed recv */
+#ifdef _WIN32
+    int e = WSAGetLastError();
+    if (e == WSAETIMEDOUT || e == WSAEWOULDBLOCK) return "timeout";
+    if (e == WSAECONNRESET) return "reset";
+#else
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return "timeout";
+    if (errno == ECONNRESET) return "reset";
+#endif
+    /* ETIMEDOUT lands here on purpose: it means the connection itself died, while
+       "timeout" is a socket_timeout expiry a caller may retry. */
+    return "error";
+}
+static mfl_sock_read_result mfl_sock_read(int64_t fd) {
+    mfl_sock_read_result R;
+    if (mfl_rr_mode == 2) {
+        size_t L; char* s = mfl_hexdec(mfl_io_pop(), &L);
+        R.data.data = (uint8_t*)mfl_alloc(L ? L : 1); R.data.len = (int64_t)L;
+        if (L) memcpy(R.data.data, s, L);
+        free(s);
+        { size_t EL; char* e = mfl_hexdec(mfl_io_pop(), &EL); R.err = mfl_dup_arena(e, EL); free(e); }
+        return R;
+    }
+    R.data.data = (uint8_t*)mfl_alloc(65536);
+    const char* err = "";
+    ssize_t n;
+    mfl_dl_io_park(1);
+    for (;;) {
+        n = MFL_SOCK_READ(fd, R.data.data, 65536);
+#ifndef _WIN32
+        if (n < 0 && errno == EINTR) continue; /* a signal is not a socket failure */
+#endif
+        break;
+    }
+    if (n == 0) err = "eof";
+    else if (n < 0) err = mfl_sock_read_class();
+    mfl_dl_io_park(0);
+    if (n > 0) mfl_dl_note(); /* got data = progress */
+    R.data.len = n > 0 ? (int64_t)n : 0;
+    R.err = (char*)err;
+    if (mfl_rr_mode == 1) {
+        mfl_rr_io_log_bytes((char*)R.data.data, (size_t)R.data.len);
+        mfl_rr_io_log_bytes(err, strlen(err));
+    }
+    return R;
+}
+static int64_t mfl_sock_shutdown(int64_t fd, const char* how) {
+    if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
+    int h = -1;
+#ifdef _WIN32
+    if (strcmp(how, "read") == 0) h = SD_RECEIVE;
+    else if (strcmp(how, "write") == 0) h = SD_SEND;
+    else if (strcmp(how, "both") == 0) h = SD_BOTH;
+    int64_t r = (h >= 0 && shutdown((SOCKET)fd, h) == 0) ? 0 : -1;
+#else
+    if (strcmp(how, "read") == 0) h = SHUT_RD;
+    else if (strcmp(how, "write") == 0) h = SHUT_WR;
+    else if (strcmp(how, "both") == 0) h = SHUT_RDWR;
+    int64_t r = (h >= 0 && shutdown((int)fd, h) == 0) ? 0 : -1;
+#endif
+    if (r == 0) mfl_dl_note(); /* it releases a blocked reader: progress */
+    if (mfl_rr_mode == 1) mfl_rr_io_log_i64(r);
+    return r;
+}
+typedef struct { int64_t fd; char* err; } mfl_dial_timeout_result;
+static int64_t mfl_mono_ms(void) {
+#ifdef _WIN32
+    return (int64_t)GetTickCount64();
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+static const char* mfl_connect_class(int e) {
+#ifdef _WIN32
+    if (e == WSAECONNREFUSED) return "refused";
+    if (e == WSAETIMEDOUT) return "timeout";
+    if (e == WSAENETUNREACH || e == WSAEHOSTUNREACH || e == WSAENETDOWN || e == WSAEHOSTDOWN) return "unreachable";
+#else
+    if (e == ECONNREFUSED) return "refused";
+    if (e == ETIMEDOUT) return "timeout";
+    if (e == ENETUNREACH || e == EHOSTUNREACH || e == ENETDOWN) return "unreachable";
+#ifdef EHOSTDOWN
+    if (e == EHOSTDOWN) return "unreachable";
+#endif
+#endif
+    return "error";
+}
+static int mfl_sock_blocking(int fd, int blocking) {
+#ifdef _WIN32
+    u_long nb = blocking ? 0 : 1;
+    return ioctlsocket((SOCKET)fd, FIONBIO, &nb) == 0 ? 0 : -1;
+#else
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0) return -1;
+    return fcntl(fd, F_SETFL, blocking ? (fl & ~O_NONBLOCK) : (fl | O_NONBLOCK)) < 0 ? -1 : 0;
+#endif
+}
+/* wait until a non-blocking connect on fd finishes or deadline (<0 = none) passes;
+   returns "" once connected, else why not. */
+static const char* mfl_connect_wait(int fd, int64_t deadline) {
+    for (;;) {
+        int64_t left = -1;
+        if (deadline >= 0) {
+            left = deadline - mfl_mono_ms();
+            if (left < 0) left = 0;
+            if (left > 1000000000) left = 1000000000;
+        }
+#ifdef _WIN32
+        /* select, not WSAPoll: older Windows never reports a failed connect there */
+        fd_set wr, ex; FD_ZERO(&wr); FD_ZERO(&ex); FD_SET((SOCKET)fd, &wr); FD_SET((SOCKET)fd, &ex);
+        struct timeval tv; tv.tv_sec = (long)(left / 1000); tv.tv_usec = (long)((left % 1000) * 1000);
+        int n = select(0, NULL, &wr, &ex, left < 0 ? NULL : &tv);
+        if (n < 0) return "error";
+#else
+        struct pollfd p; p.fd = fd; p.events = POLLOUT; p.revents = 0;
+        int n = poll(&p, 1, (int)left);
+        if (n < 0 && errno == EINTR) continue; /* the deadline still stands */
+        if (n < 0) return "error";
+#endif
+        if (n == 0) {
+            if (deadline >= 0 && mfl_mono_ms() >= deadline) return "timeout";
+            continue;
+        }
+        int soerr = 0; socklen_t sl = sizeof(soerr);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (void*)&soerr, &sl) != 0) return "error";
+        return soerr == 0 ? "" : mfl_connect_class(soerr);
+    }
+}
+/* dial_timeout: dial with one ms budget over all resolved addresses (ms <= 0 = no
+   limit of our own). Name resolution is not covered. The fd comes back blocking. */
+static mfl_dial_timeout_result mfl_dial_timeout(const char* host, int64_t port, int64_t ms) {
+    mfl_dial_timeout_result R;
+    if (mfl_rr_mode == 2) {
+        R.fd = mfl_rr_io_pop_i64();
+        { size_t EL; char* e = mfl_hexdec(mfl_io_pop(), &EL); R.err = mfl_dup_arena(e, EL); free(e); }
+        return R;
+    }
+    mfl_net_init();
+    int fd = -1;
+    const char* err = "error";
+    struct addrinfo hints, *res, *rp;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
+    char ps[24]; snprintf(ps, sizeof(ps), "%lld", (long long)port);
+    if (port < 0 || port > 65535) {
+        /* err stays "error": the resolver would silently truncate the number */
+    } else if (mfl_getaddrinfo(host, ps, &hints, &res) != 0) {
+        err = "dns";
+    } else {
+        int64_t deadline = -1;
+        if (ms > 0) deadline = mfl_mono_ms() + (ms > 1000000000000LL ? 1000000000000LL : ms);
+        for (rp = res; rp; rp = rp->ai_next) {
+            if (deadline >= 0 && mfl_mono_ms() >= deadline) { err = "timeout"; break; }
+            fd = (int)socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+            if (fd < 0) { fd = -1; continue; }
+            if (mfl_sock_blocking(fd, 0) != 0) {
+                err = "error";
+            } else if (connect(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0) {
+                err = "";
+            } else {
+#ifdef _WIN32
+                int e = WSAGetLastError();
+                err = e == WSAEWOULDBLOCK ? mfl_connect_wait(fd, deadline) : mfl_connect_class(e);
+#else
+                /* after EINTR the connect carries on in the background, like EINPROGRESS */
+                err = (errno == EINPROGRESS || errno == EINTR) ? mfl_connect_wait(fd, deadline) : mfl_connect_class(errno);
+#endif
+            }
+            if (!*err && mfl_sock_blocking(fd, 1) != 0) err = "error";
+            if (!*err) break;
+            MFL_CLOSESOCK(fd); fd = -1;
+        }
+        mfl_freeaddrinfo(res);
+    }
+    R.fd = fd;
+    R.err = (char*)err;
+    if (mfl_rr_mode == 1) {
+        mfl_rr_io_log_i64(R.fd);
+        mfl_rr_io_log_bytes(err, strlen(err));
+    }
+    return R;
 }
 static char* mfl_read(int64_t fd) {
     /* a socket read is external input, like read_file/read_stdin — record the bytes so
@@ -9873,6 +10063,10 @@ func multiRetBuiltinC(name string) (cfn, ctype string, fields []string, needsTLS
 		return "mfl_mmap_file", "mfl_mmap_result", []string{"ptr", "len"}, false, true
 	case "stat":
 		return "mfl_stat", "mfl_stat_result", []string{"kind", "size", "mtime"}, false, true
+	case "sock_read":
+		return "mfl_sock_read", "mfl_sock_read_result", []string{"data", "err"}, false, true
+	case "dial_timeout":
+		return "mfl_dial_timeout", "mfl_dial_timeout_result", []string{"fd", "err"}, false, true
 	case "udp_recvfrom":
 		return "mfl_udp_recvfrom", "mfl_udp_result", []string{"data", "addr", "port"}, false, true
 	case "rsa_generate":
@@ -12256,6 +12450,9 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 	case "peer_addr":
 		g.usesNet = true
 		return fmt.Sprintf("mfl_peer_addr(%s)", args[0]), nil
+	case "sock_shutdown":
+		g.usesNet = true
+		return fmt.Sprintf("mfl_sock_shutdown(%s, %s)", args[0], args[1]), nil
 	case "socket_timeout":
 		g.usesNet = true
 		return fmt.Sprintf("mfl_socket_timeout(%s, %s)", args[0], args[1]), nil
