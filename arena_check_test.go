@@ -206,6 +206,71 @@ func TestArenaSendIsSafe(t *testing.T) {
 	}
 }
 
+// TestArenaChanEscapeVectors: a channel allocated inside an arena block is the one heap
+// value a send or go-argument does NOT deep-copy — it crosses as a bare mfl_chan*, so
+// handing it to a goroutine, another channel, or a select send leaves a dangling pointer
+// when the block is reclaimed (#740). Each route must fire ARENA001.
+func TestArenaChanEscapeVectors(t *testing.T) {
+	cases := []struct {
+		name  string
+		decls []string
+	}{
+		{"go-arg", []string{
+			`func sink(c) { println("s") }`,
+			`func f() { arena { c := make(chan int)  go sink(c) } }`,
+			`func main() { f() }`}},
+		{"chan-of-chan send", []string{
+			`func f() { arena { c := make(chan int)  d := make(chan chan int)  d <- c } }`,
+			`func main() { f() }`}},
+		{"select send", []string{
+			`func f() { arena { c := make(chan int)  d := make(chan chan int)  select { case d <- c:  case <-d: } } }`,
+			`func main() { f() }`}},
+		{"struct-carrying-chan to go", []string{
+			`type Wrap struct { c chan int }`,
+			`func sink(w) { println("s") }`,
+			`func f() { arena { c := make(chan int)  w := Wrap{c}  go sink(w) } }`,
+			`func main() { f() }`}},
+	}
+	for _, tc := range cases {
+		fs := arenaEscapes(t, tc.decls...)
+		if !hasEscapeIn(fs, "f") {
+			t.Errorf("%s: expected an ARENA001 escape, got %+v", tc.name, fs)
+		}
+	}
+}
+
+// TestArenaChanClean: channels that never leave the block must NOT fire — made and used
+// entirely inside, received-from in a select, sent-to with a non-chan payload, and passed
+// to go only when they were allocated outside the block.
+func TestArenaChanClean(t *testing.T) {
+	cases := []struct {
+		name  string
+		decls []string
+	}{
+		{"used-inside-only", []string{
+			`func f() { arena { c := make(chan int)  c <- 7  close(c)  for v := range c { println(v) } } }`,
+			`func main() { f() }`}},
+		{"select recv", []string{
+			`func f() { arena { c := make(chan int)  select { case <-c:  case <-c: } } }`,
+			`func main() { f() }`}},
+		{"struct-without-chan to go", []string{
+			`type W struct { s string }`,
+			`func sink(w) { println(w.s) }`,
+			`func f() { arena { w := W{"x" + str(1)}  go sink(w) } }`,
+			`func main() { f() }`}},
+		{"outer chan to go", []string{
+			`func sink(c) { println("s") }`,
+			`func f(c) { arena { go sink(c) } }`,
+			`func main() { c := make(chan int)  f(c) }`}},
+	}
+	for _, tc := range cases {
+		fs := arenaEscapes(t, tc.decls...)
+		if hasEscapeIn(fs, "f") {
+			t.Errorf("%s: expected NO escape, got %+v", tc.name, fs)
+		}
+	}
+}
+
 // TestArenaNoArenaNoFindings: a program with no arena block produces nothing.
 func TestArenaNoArenaNoFindings(t *testing.T) {
 	fs := arenaEscapes(t,

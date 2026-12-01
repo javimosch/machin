@@ -53,10 +53,47 @@ func (af arenaFinding) toDiagnostic() Diagnostic {
 // and stored in the closure's block-outliving environment.
 func arenaHeapKind(c *Checker, slot int) bool {
 	switch c.kindOf(slot) {
-	case KString, KSlice, KBytes, KMap, KFunc:
+	case KString, KSlice, KBytes, KMap, KFunc, KChan:
 		return true
 	case KStruct:
-		return typeSharesHeap(c, c.sname[c.find(slot)], 0)
+		return typeSharesHeap(c, c.sname[c.find(slot)], 0) || arenaTypeHasChan(c, slot, 0)
+	}
+	return false
+}
+
+// arenaTypeHasChan reports whether a value of this slot's type can carry a channel
+// pointer — directly (chan T) or nested inside a struct field, slice element, or
+// map key/value. Channels are the one heap kind a channel send or go-argument does
+// NOT deep-copy (the runtime copies strings/slices/maps across those boundaries,
+// but a chan is a bare mfl_chan*), so an arena-allocated channel crossing either
+// one dangles when the block is reclaimed (#740).
+func arenaTypeHasChan(c *Checker, slot int, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	r := c.find(slot)
+	switch c.kind[r] {
+	case KChan:
+		return true
+	case KSlice:
+		if c.elem[r] >= 0 {
+			return arenaTypeHasChan(c, c.elem[r], depth+1)
+		}
+	case KMap:
+		if c.mkey[r] >= 0 && arenaTypeHasChan(c, c.mkey[r], depth+1) {
+			return true
+		}
+		if c.mval[r] >= 0 {
+			return arenaTypeHasChan(c, c.mval[r], depth+1)
+		}
+	case KStruct:
+		if td := c.structs[c.sname[r]]; td != nil {
+			for _, f := range td.Fields {
+				if fs, err := c.typeSlot(f.Type); err == nil && arenaTypeHasChan(c, fs, depth+1) {
+					return true
+				}
+			}
+		}
 	}
 	return false
 }
@@ -198,6 +235,8 @@ func detectArenaEscapes(prog *Program, c *Checker) []arenaFinding {
 					return true
 				case *SliceExpr:
 					return true // mfl_subslice always allocates a fresh copy
+				case *MakeChan:
+					return true // inside an arena block the header is arena-allocated (#740)
 				case *MakeClosure:
 					// a closure created here dangles if it captures a variable that currently
 					// holds arena memory: the capture is read at this make site (inside the
@@ -231,6 +270,26 @@ func detectArenaEscapes(prog *Program, c *Checker) []arenaFinding {
 					return carriesArena(t.X)
 				}
 				return false
+			}
+			// chanCarrier reports whether e evaluates to a value that can carry a
+			// channel pointer out of the block — tainted AND chan-containing.
+			// Channel sends and go-arguments deep-copy strings/slices/maps but
+			// pass a chan through as a bare mfl_chan*, so only a chan-carrying
+			// value actually escapes through them (#740).
+			chanCarrier := func(e Expr) bool {
+				if !carriesArena(e) {
+					return false
+				}
+				slot, ok := c.nodeSlot[inst][e]
+				return ok && arenaTypeHasChan(c, slot, 0)
+			}
+			// chanPlace names the escaping value for the message, when it is a
+			// plain variable/field place.
+			chanPlace := func(e Expr) string {
+				if p, ok := arenaPlaceString(e); ok {
+					return "`" + p + "`"
+				}
+				return "a channel"
 			}
 			flag := func(code, detail string) {
 				key := f.Name + "\x00" + code + "\x00" + detail
@@ -304,6 +363,33 @@ func detectArenaEscapes(prog *Program, c *Checker) []arenaFinding {
 								flag("ARENA001", "`"+r+"` outlives this arena block but is stored a field allocated inside it — it dangles after the block's memory is reclaimed")
 							}
 						}
+					case *GoStmt:
+						// go f(c): the spawned goroutine gets the same mfl_chan* —
+						// go-arguments deep-copy strings/slices/maps but a chan is a
+						// bare pointer, so an arena channel handed to a goroutine
+						// dangles when the block ends while the goroutine still runs.
+						// (A closure literal's captures are not inspected here — the
+						// same documented shared-value caveat as any go-closure.)
+						for _, a := range st.Call.Args {
+							if chanCarrier(a) {
+								flag("ARENA001", chanPlace(a)+" carries a channel allocated inside this arena block into `go` — the spawned goroutine can outlive the block and its copy is the same pointer, which dangles after the block's memory is reclaimed")
+								break
+							}
+						}
+					case *SendStmt:
+						// ch <- c: a chan element is memcpy'd, not deep-copied, so the
+						// receiver holds the same arena header.
+						if chanCarrier(st.Val) {
+							flag("ARENA001", chanPlace(st.Val)+" carries a channel allocated inside this arena block across a channel send — the receiver's copy is the same pointer, which dangles after the block's memory is reclaimed")
+						}
+					case *SelectStmt:
+						for _, sc := range st.Cases {
+							if sc.SendCh != nil && chanCarrier(sc.SendVal) {
+								flag("ARENA001", chanPlace(sc.SendVal)+" carries a channel allocated inside this arena block across a select send — the receiver's copy is the same pointer, which dangles after the block's memory is reclaimed")
+							}
+							scan(sc.Body)
+						}
+						scan(st.Default)
 					case *IfStmt:
 						scan(st.Then)
 						scan(st.Else)
@@ -342,6 +428,11 @@ func arenaFindEach(body []Stmt, fn func(*ArenaStmt)) {
 			arenaFindEach(st.Body, fn)
 		case *RangeStmt:
 			arenaFindEach(st.Body, fn)
+		case *SelectStmt:
+			for _, sc := range st.Cases {
+				arenaFindEach(sc.Body, fn)
+			}
+			arenaFindEach(st.Default, fn)
 		}
 	}
 }
@@ -372,6 +463,17 @@ func arenaInnerDeclared(body []Stmt) map[string]bool {
 					m[st.Val] = true
 				}
 				walk(st.Body)
+			case *SelectStmt:
+				for _, sc := range st.Cases {
+					if sc.Name != "" && sc.Name != "_" {
+						m[sc.Name] = true
+					}
+					if sc.OkName != "" && sc.OkName != "_" {
+						m[sc.OkName] = true
+					}
+					walk(sc.Body)
+				}
+				walk(st.Default)
 			case *IfStmt:
 				walk(st.Then)
 				walk(st.Else)
@@ -404,6 +506,11 @@ func arenaFindCall(body []Stmt, name string, hit func()) {
 			arenaFindCall(st.Body, name, hit)
 		case *ArenaStmt:
 			arenaFindCall(st.Body, name, hit)
+		case *SelectStmt:
+			for _, sc := range st.Cases {
+				arenaFindCall(sc.Body, name, hit)
+			}
+			arenaFindCall(st.Default, name, hit)
 		}
 	}
 }
@@ -506,6 +613,11 @@ func detectArenaResetHazards(prog *Program, c *Checker, retProv map[string]*prov
 					scan(t.Body)
 				case *ArenaStmt:
 					scan(t.Body)
+				case *SelectStmt:
+					for _, sc := range t.Cases {
+						scan(sc.Body)
+					}
+					scan(t.Default)
 				}
 			}
 		}
@@ -583,6 +695,17 @@ func arenaReadIdents(body []Stmt, out map[string]bool) {
 			arenaReadIdents(t.Body, out)
 		case *ArenaStmt:
 			arenaReadIdents(t.Body, out)
+		case *SelectStmt:
+			for _, sc := range t.Cases {
+				if sc.RecvCh != nil {
+					expr(sc.RecvCh)
+				} else {
+					expr(sc.SendCh)
+					expr(sc.SendVal)
+				}
+				arenaReadIdents(sc.Body, out)
+			}
+			arenaReadIdents(t.Default, out)
 		}
 	}
 }

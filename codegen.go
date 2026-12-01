@@ -341,10 +341,13 @@ typedef struct { void* fn; void* env; } mfl_closure;
    own goroutine and frees everything it allocated on return. Subsystems that
    free explicitly (channels, maps, goroutine args) use raw malloc/free. */
 typedef struct mfl_blk { struct mfl_blk* next; size_t size; } mfl_blk;
+struct mfl_chan;  /* fwd: channels made inside a scoped arena are reclaimed with it (#740) */
 /* scoped: 1 for an arena-block's arena (freed at block exit), 0 for a goroutine's or
    main's root arena (freed only when the goroutine returns / at exit). warned: the growth
-   tripwire below fired already for this arena. */
-typedef struct { mfl_blk* head; size_t bytes; int scoped; int warned; } mfl_arena;
+   tripwire below fired already for this arena. chans: channels made while this arena was
+   current (scoped arenas only), reclaimed — drain + unregister + quarantine — before the
+   blocks are freed (#740). */
+typedef struct { mfl_blk* head; size_t bytes; int scoped; int warned; struct mfl_chan** chans; int nchans, capchans; } mfl_arena;
 static mfl_arena mfl_main_arena = { NULL };
 static _Thread_local mfl_arena* mfl_arena_cur = NULL;
 /* Arena growth tripwire (#660). A root arena is reclaimed only when its goroutine exits, so
@@ -417,7 +420,9 @@ static char* mfl_escape_str(mfl_arena* parent, const char* s) {
     return out;
 }
 
+static void mfl_chan_arena_reclaim(mfl_arena* a); /* defined with the channel runtime below */
 static void mfl_arena_free(mfl_arena* a) {
+    if (a->chans) mfl_chan_arena_reclaim(a); /* #740: drain + unregister arena channels first */
     mfl_blk* b = a->head;
     while (b) { mfl_blk* n = b->next; free(b); b = n; }
     a->head = NULL;
@@ -673,7 +678,7 @@ static void mfl_sleep(int64_t ms) {
 static char* mfl_dup_arena(const char* s, size_t n); /* defined later in the runtime */
 typedef struct { uint8_t* data; int64_t len; } mfl_bytes;
 typedef struct mfl_cnode { struct mfl_cnode* next; void* data; uint64_t sender; } mfl_cnode;
-typedef struct {
+typedef struct mfl_chan {
     pthread_mutex_t mu; pthread_cond_t cnd;
     mfl_cnode *head, *tail; int64_t es; int closed;
     int dead;                            /* freed by chan_free; every op panics while the header lives */
@@ -732,7 +737,17 @@ static int mfl_chreg_del(mfl_chan* c) {
     return 0;
 }
 static mfl_chan* mfl_make_chan(int64_t es, char* (*ser)(const void*), void (*des)(const char*, void*), int nstr, ...) {
-    mfl_chan* c = malloc(sizeof(mfl_chan));
+    /* #740: inside an arena { } block the channel is registered on that arena, so
+       its memory is reclaimed in bulk when the block ends — automatic channel
+       freeing for a provably non-escaping local channel (ARENA001 rejects the
+       escape routes: outer/global assignment, go/send/select hand-off, return).
+       The header itself stays malloc'd and goes through the same quarantine a
+       chan_free'd channel does, so a stale reference gets identical protection.
+       Outside a scoped arena the channel lives until chan_free or process exit;
+       a goroutine's root arena deliberately does NOT qualify — a channel pointer
+       crosses go-arguments by reference, so it could outlive its creator. */
+    int ar = mfl_arena_cur && mfl_arena_cur != &mfl_main_arena && mfl_arena_cur->scoped;
+    mfl_chan* c = (mfl_chan*)malloc(sizeof(mfl_chan));
     pthread_mutex_init(&c->mu, NULL); pthread_cond_init(&c->cnd, NULL);
     c->head = c->tail = NULL; c->es = es; c->closed = 0; c->dead = 0; c->waiters = 0; c->pollers = 0;
     c->ser = ser; c->des = des;
@@ -747,6 +762,14 @@ static mfl_chan* mfl_make_chan(int64_t es, char* (*ser)(const void*), void (*des
     pthread_mutex_lock(&mfl_chreg_mu);
     mfl_chreg_add(c);
     pthread_mutex_unlock(&mfl_chreg_mu);
+    if (ar) {   /* register on the owning arena so its free can reclaim the channel */
+        mfl_arena* a = mfl_arena_cur;
+        if (a->nchans == a->capchans) {
+            a->capchans = a->capchans ? a->capchans * 2 : 8;
+            a->chans = (struct mfl_chan**)realloc(a->chans, (size_t)a->capchans * sizeof(struct mfl_chan*));
+        }
+        a->chans[a->nchans++] = c;
+    }
     return c;
 }
 /* freeze: replace each string field (found at the given byte offsets within
@@ -865,6 +888,44 @@ static void mfl_chan_destroy(mfl_chan* c) {
     free(c->stroff);
     free(c);
 }
+/* drain a channel's queued payloads: each node's data is malloc'd (stable across
+   arena boundaries) and must be freed individually — the arena bulk free cannot
+   reclaim it. Shared by chan_free and the scoped-arena reclaim (#740). */
+static void mfl_chan_drain(mfl_chan* c) {
+    mfl_cnode* n = c->head;
+    while (n) {
+        mfl_cnode* nx = n->next;
+        if (c->nstr > 0) { /* string mode: n->data holds frozen malloc'd strings */
+            for (int i = 0; i < c->nstr; i++) {
+                if (c->stroff[i] < 0) { /* bytes field: -(1+offset) */
+                    mfl_bytes* b = (mfl_bytes*)((char*)n->data + (-c->stroff[i] - 1));
+                    free(b->data);
+                } else {
+                    char** p = (char**)((char*)n->data + c->stroff[i]);
+                    free(*p);
+                }
+            }
+        }
+        free(n->data); free(n); n = nx;
+    }
+    c->head = c->tail = NULL;
+}
+/* park a drained, dead-marked channel header in the bounded quarantine ring;
+   the oldest entry is really freed once the ring is full. Shared by chan_free
+   and the scoped-arena reclaim (#740) so an arena-reclaimed channel gets the
+   same stale-reference protection a chan_free'd one does. */
+static void mfl_chan_quar_push(mfl_chan* c) {
+    pthread_mutex_lock(&mfl_chreg_mu);
+    if (mfl_chquar_n == MFL_CHQUAR) {
+        mfl_chan* old = mfl_chquar[mfl_chquar_head];
+        mfl_chquar_head = (mfl_chquar_head + 1) % MFL_CHQUAR;
+        mfl_chquar_n--;
+        mfl_chan_destroy(old);
+    }
+    mfl_chquar[(mfl_chquar_head + mfl_chquar_n) % MFL_CHQUAR] = c;
+    mfl_chquar_n++;
+    pthread_mutex_unlock(&mfl_chreg_mu);
+}
 /* chan_free: hand a channel's memory back (#724). Channels are malloc'd and
    were never freed anywhere — not even close() — so a program that keeps
    making channels grew without bound (~156 bytes each). Queued messages are
@@ -913,23 +974,7 @@ static void mfl_chan_release(mfl_chan* c, int quarantine) {
         pthread_mutex_unlock(&c->mu);
         mfl_panic("chan_free: goroutine(s) still selecting on the channel");
     }
-    mfl_cnode* n = c->head;
-    while (n) {
-        mfl_cnode* nx = n->next;
-        if (c->nstr > 0) { /* string mode: n->data holds frozen malloc'd strings */
-            for (int i = 0; i < c->nstr; i++) {
-                if (c->stroff[i] < 0) { /* bytes field: -(1+offset) */
-                    mfl_bytes* b = (mfl_bytes*)((char*)n->data + (-c->stroff[i] - 1));
-                    free(b->data);
-                } else {
-                    char** p = (char**)((char*)n->data + c->stroff[i]);
-                    free(*p);
-                }
-            }
-        }
-        free(n->data); free(n); n = nx;
-    }
-    c->head = c->tail = NULL;
+    mfl_chan_drain(c);
     /* mark dead in every build: while the header lives (quarantine, or forever
        under --safe) a stale op panics instead of touching freed memory */
     c->dead = 1;
@@ -937,19 +982,40 @@ static void mfl_chan_release(mfl_chan* c, int quarantine) {
     if (quarantine) return;   /* --safe: the header is never destroyed or reused */
     /* normal build: park the header in the bounded quarantine ring; the oldest
        entry is really freed once the ring is full */
-    pthread_mutex_lock(&mfl_chreg_mu);
-    if (mfl_chquar_n == MFL_CHQUAR) {
-        mfl_chan* old = mfl_chquar[mfl_chquar_head];
-        mfl_chquar_head = (mfl_chquar_head + 1) % MFL_CHQUAR;
-        mfl_chquar_n--;
-        mfl_chan_destroy(old);
-    }
-    mfl_chquar[(mfl_chquar_head + mfl_chquar_n) % MFL_CHQUAR] = c;
-    mfl_chquar_n++;
-    pthread_mutex_unlock(&mfl_chreg_mu);
+    mfl_chan_quar_push(c);
 }
 static void mfl_chan_free(mfl_chan* c) { mfl_chan_release(c, 0); }
 static void mfl_chan_free_chk(mfl_chan* c) { mfl_chan_release(c, 1); }
+/* scoped-arena teardown for channels allocated inside an arena { } block (#740):
+   ARENA001 proves none of them can be referenced after the block (no outer/global
+   store, no go/send/select hand-off, no return), so each is unregistered, drained,
+   dead-marked, and parked in the quarantine ring exactly like a chan_free — a
+   stale reference then panics cleanly instead of touching reused memory. Only the
+   arena's own thread can hold these channels, so no concurrent sender can be
+   mid-enqueue; the mutex is still taken for the drain to stay atomic. A channel
+   the program already chan_free'd inside the block is skipped (it is no longer
+   in the live registry). */
+static void mfl_chan_arena_reclaim(mfl_arena* a) {
+    for (int i = 0; i < a->nchans; i++) {
+        mfl_chan* c = a->chans[i];
+        if (!c) continue;
+        pthread_mutex_lock(&mfl_chreg_mu);
+        int live = mfl_chreg_del(c);
+        pthread_mutex_unlock(&mfl_chreg_mu);
+        if (!live) continue;   /* already chan_free'd inside the block */
+        pthread_mutex_lock(&c->mu);
+        if (c->waiters > 0 || c->pollers > 0) {
+            pthread_mutex_unlock(&c->mu);
+            mfl_panic("arena exit: channel still has a blocked receiver or select");
+        }
+        mfl_chan_drain(c);
+        c->dead = 1;
+        pthread_mutex_unlock(&c->mu);
+        mfl_chan_quar_push(c);
+    }
+    free(a->chans);
+    a->chans = NULL; a->nchans = 0; a->capchans = 0;
+}
 /* ---- record/replay (Phase 0 spike) ------------------------------------------
    SOUND because the program is proved data-race-free: the only inter-goroutine
    nondeterminism is the ORDER channel operations complete. We record that order

@@ -1,0 +1,1 @@
+func main(){total:=0 i:=0 while i<1000{arena{c:=make(chan int)j:=0 while j<10{c<-i*10+j j=j+1}close(c)for v:=range c{total=total+v}}i=i+1}println("total:",total)}
