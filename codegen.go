@@ -6006,6 +6006,94 @@ static int64_t mfl_listen(int64_t port) {
     if (mfl_rr_mode == 1) mfl_rr_io_log_i64(fd);
     return fd;
 }
+typedef struct { int64_t fd; char* err; } mfl_listen_result;
+/* mfl_listen_class: why a bind/listen failed, as a short token for the
+   listen_err/listen_on_err err field. Call it right after the failed call,
+   before close() or anything else can clobber errno. */
+static const char* mfl_listen_class(void) {
+#ifdef _WIN32
+    int e = WSAGetLastError();
+    if (e == WSAEADDRINUSE) return "inuse";
+    if (e == WSAEADDRNOTAVAIL) return "unavailable";
+    if (e == WSAEACCES) return "denied";
+#else
+    if (errno == EADDRINUSE) return "inuse";
+    if (errno == EADDRNOTAVAIL) return "unavailable";
+    if (errno == EACCES) return "denied";
+#endif
+    return "error";
+}
+/* listen_err/listen_on_err (#807): listen/listen_on with the failure reason
+   RETURNED instead of perror'd to stderr, for a caller that reports errors
+   itself — one structured stderr line must not get an extra unstructured one
+   first. err is "" on success, else "dns" (listen_on_err only), "inuse",
+   "unavailable", "denied" or "error". listen/listen_on keep the perror. */
+static mfl_listen_result mfl_listen_err(int64_t port) {
+    mfl_listen_result R;
+    if (mfl_rr_mode == 2) {
+        R.fd = mfl_rr_io_pop_i64();
+        { size_t EL; char* e = mfl_hexdec(mfl_io_pop(), &EL); R.err = mfl_dup_arena(e, EL); free(e); }
+        return R;
+    }
+    mfl_net_init();
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    const char* err = "error";
+    if (fd >= 0) {
+        int opt = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+        struct sockaddr_in a; memset(&a, 0, sizeof(a));
+        a.sin_family = AF_INET; a.sin_addr.s_addr = INADDR_ANY; a.sin_port = htons((uint16_t)port);
+        if (bind(fd, (struct sockaddr*)&a, sizeof(a)) < 0 || listen(fd, 64) < 0) {
+            err = mfl_listen_class();
+            MFL_CLOSESOCK(fd); fd = -1;
+        } else {
+            err = "";
+        }
+    }
+    R.fd = fd;
+    R.err = (char*)err;
+    if (mfl_rr_mode == 1) {
+        mfl_rr_io_log_i64(R.fd);
+        mfl_rr_io_log_bytes(err, strlen(err));
+    }
+    return R;
+}
+static mfl_listen_result mfl_listen_on_err(const char* host, int64_t port) {
+    mfl_listen_result R;
+    if (mfl_rr_mode == 2) {
+        R.fd = mfl_rr_io_pop_i64();
+        { size_t EL; char* e = mfl_hexdec(mfl_io_pop(), &EL); R.err = mfl_dup_arena(e, EL); free(e); }
+        return R;
+    }
+    mfl_net_init();
+    const char* err = "error";
+    int fd = -1;
+    struct addrinfo hints, *res, *rp;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    const char* h = (host && *host && strcmp(host, "0.0.0.0") != 0) ? host : NULL;
+    char ps[16]; snprintf(ps, sizeof(ps), "%lld", (long long)port);
+    if (mfl_getaddrinfo(h, ps, &hints, &res) != 0) {
+        err = "dns";
+    } else {
+        for (rp = res; rp; rp = rp->ai_next) {
+            fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+            if (fd < 0) { err = "error"; continue; }
+            int opt = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+            if (bind(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0 && listen(fd, 64) == 0) { err = ""; break; }
+            err = mfl_listen_class();
+            MFL_CLOSESOCK(fd); fd = -1;
+        }
+        mfl_freeaddrinfo(res);
+    }
+    R.fd = fd;
+    R.err = (char*)err;
+    if (mfl_rr_mode == 1) {
+        mfl_rr_io_log_i64(R.fd);
+        mfl_rr_io_log_bytes(err, strlen(err));
+    }
+    return R;
+}
 static int64_t mfl_accept(int64_t fd) {
     /* replay: recorded fd, and crucially DON'T block on a real accept (no client exists). */
     if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
@@ -10230,6 +10318,10 @@ func multiRetBuiltinC(name string) (cfn, ctype string, fields []string, needsTLS
 		return "mfl_sock_read", "mfl_sock_read_result", []string{"data", "err"}, false, true
 	case "dial_timeout":
 		return "mfl_dial_timeout", "mfl_dial_timeout_result", []string{"fd", "err"}, false, true
+	case "listen_err":
+		return "mfl_listen_err", "mfl_listen_result", []string{"fd", "err"}, false, true
+	case "listen_on_err":
+		return "mfl_listen_on_err", "mfl_listen_result", []string{"fd", "err"}, false, true
 	case "udp_recvfrom":
 		return "mfl_udp_recvfrom", "mfl_udp_result", []string{"data", "addr", "port"}, false, true
 	case "rsa_generate":
@@ -10456,7 +10548,7 @@ func (g *cgen) multiAssign(st *MultiAssign, depth int) error {
 				// a socket program may use nothing else: wasm/windows emit the
 				// net runtime only on demand
 				switch call.Callee {
-				case "sock_read", "dial_timeout", "udp_recvfrom":
+				case "sock_read", "dial_timeout", "udp_recvfrom", "listen_err", "listen_on_err":
 					g.usesNet = true
 				}
 				args := make([]string, len(call.Args))

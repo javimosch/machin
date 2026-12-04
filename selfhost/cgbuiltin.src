@@ -363,6 +363,8 @@ func mrb_info(name) (cfn, ctype, fields) {
     if name == "mmap_file" { cfn = "mfl_mmap_file"  ctype = "mfl_mmap_result"  fields = "ptr,len"  return cfn, ctype, fields }
     if name == "sock_read" { cfn = "mfl_sock_read"  ctype = "mfl_sock_read_result"  fields = "data,err"  return cfn, ctype, fields }
     if name == "dial_timeout" { cfn = "mfl_dial_timeout"  ctype = "mfl_dial_timeout_result"  fields = "fd,err"  return cfn, ctype, fields }
+    if name == "listen_err" { cfn = "mfl_listen_err"  ctype = "mfl_listen_result"  fields = "fd,err"  return cfn, ctype, fields }
+    if name == "listen_on_err" { cfn = "mfl_listen_on_err"  ctype = "mfl_listen_result"  fields = "fd,err"  return cfn, ctype, fields }
     if name == "udp_recvfrom" { cfn = "mfl_udp_recvfrom"  ctype = "mfl_udp_result"  fields = "data,addr,port"  return cfn, ctype, fields }
 }
 
