@@ -271,12 +271,35 @@ func detectArenaEscapes(prog *Program, c *Checker) []arenaFinding {
 				}
 				return false
 			}
-			// chanCarrier reports whether e evaluates to a value that can carry a
-			// channel pointer out of the block — tainted AND chan-containing.
-			// Channel sends and go-arguments deep-copy strings/slices/maps but
-			// pass a chan through as a bare mfl_chan*, so only a chan-carrying
-			// value actually escapes through them (#740).
+			// closureCaps records, per local variable, the capture list of the
+			// MakeClosure most recently assigned to it — a func-typed local's
+			// captures are invisible at a `go f()` / `ch <- f` use site.
+			closureCaps := map[string][]string{}
+			chanCaps := func(caps []string) bool {
+				for _, cap := range caps {
+					if slot, ok := c.vars[inst][cap]; ok &&
+						arenaTypeHasChan(c, slot, 0) && placeCarries(cap) {
+						return true
+					}
+				}
+				return false
+			}
+			// chanCarrier reports whether e would smuggle an arena-allocated
+			// CHANNEL across a boundary the runtime cannot deep-copy — a `go`
+			// argument, a channel send, a select send case (#740). A func-typed
+			// value is checked through the captures of the closure most recently
+			// assigned to it. Strings, slices and maps cross safely (freeze/thaw,
+			// JSON round-trip), but a chan value is a raw mfl_chan* that dangles
+			// once the block reclaims the header.
 			chanCarrier := func(e Expr) bool {
+				if mc, ok := e.(*MakeClosure); ok {
+					return chanCaps(mc.Captures)
+				}
+				if id, ok := e.(*Ident); ok {
+					if slot, ok2 := c.vars[inst][id.Name]; ok2 && c.kindOf(slot) == KFunc {
+						return chanCaps(closureCaps[id.Name])
+					}
+				}
 				if !carriesArena(e) {
 					return false
 				}
@@ -304,6 +327,11 @@ func detectArenaEscapes(prog *Program, c *Checker) []arenaFinding {
 				for _, s := range body {
 					switch st := s.(type) {
 					case *AssignStmt:
+						if mc, ok := st.Val.(*MakeClosure); ok {
+							closureCaps[st.Name] = mc.Captures
+						} else {
+							delete(closureCaps, st.Name)
+						}
 						tv := carriesArena(st.Val)
 						if inner[st.Name] {
 							setPlace(st.Name, tv) // propagate within the block
@@ -317,6 +345,11 @@ func detectArenaEscapes(prog *Program, c *Checker) []arenaFinding {
 								v = st.Rhs[i]
 							} else if len(st.Rhs) == 1 {
 								v = st.Rhs[0]
+							}
+							if mc, ok := v.(*MakeClosure); ok {
+								closureCaps[n] = mc.Captures
+							} else {
+								delete(closureCaps, n)
 							}
 							tv := v != nil && carriesArena(v)
 							if inner[n] {
@@ -368,8 +401,13 @@ func detectArenaEscapes(prog *Program, c *Checker) []arenaFinding {
 						// go-arguments deep-copy strings/slices/maps but a chan is a
 						// bare pointer, so an arena channel handed to a goroutine
 						// dangles when the block ends while the goroutine still runs.
-						// (A closure literal's captures are not inspected here — the
-						// same documented shared-value caveat as any go-closure.)
+						// A local closure callee is checked through the captures
+						// recorded for it; a closure literal's captures are not
+						// inspected (the same documented shared-value caveat as any
+						// go-closure).
+						if chanCaps(closureCaps[st.Call.Callee]) {
+							flag("ARENA001", "`"+st.Call.Callee+"` outlives this arena block but is spawned with `go` while capturing a channel allocated inside it — the channel's header is reclaimed when the block ends and the goroutine would hold a dangling channel; make the channel outside the block")
+						}
 						for _, a := range st.Call.Args {
 							if chanCarrier(a) {
 								flag("ARENA001", chanPlace(a)+" carries a channel allocated inside this arena block into `go` — the spawned goroutine can outlive the block and its copy is the same pointer, which dangles after the block's memory is reclaimed")
