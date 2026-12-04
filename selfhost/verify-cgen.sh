@@ -585,6 +585,20 @@ func main() {
 EOF
 run "$T/h28.src"
 
+# h29 — listen_try / listen_on_try: two more multi-return builtins sharing one
+# result struct must emit identically in both compilers.
+cat > "$T/h29.src" <<'EOF'
+func main() {
+    fd, why := listen_try(1)
+    println(fd, why)
+    lfd, lwhy := listen_on_try("127.0.0.1", 2)
+    println(lfd, lwhy)
+    if fd >= 0 { close(fd) }
+    if lfd >= 0 { close(lfd) }
+}
+EOF
+run "$T/h29.src"
+
 # SELF-APPLICATION: the MFL codegen emits byte-identical C for the compiler's OWN
 # source (checker + full codegen) — the fixpoint-adjacent milestone.
 $N "$MACHIN" encode selfhost/lex.src selfhost/parse.src selfhost/check.src \
