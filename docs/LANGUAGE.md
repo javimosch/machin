@@ -510,6 +510,8 @@ first := users[0]                                // value copy
 | `accept(fd)`                | accept a connection, return its socket fd    |
 | `dial(host, port)`          | open an outbound TCP connection, return its socket fd |
 | `dial_timeout(host, port, ms)` | connect within `ms` milliseconds → `(fd, "")`, or `-1` with `"refused"`, `"timeout"`, `"unreachable"`, `"dns"` or `"error"`. Bounds the connect, not name resolution. Multi-assign only |
+| `listen_try(port)`            | `listen`'s bind, but the failure reason comes back instead of a `perror` line: `(fd, "")`, or `-1` with `"in_use"`, `"permission"`, `"unavailable"` or `"error"`. For a caller that reports its own errors. Multi-assign only |
+| `listen_on_try(host, port)`   | `listen_on`'s bind with `listen_try`'s contract — adds `"dns"` when the host does not resolve; same host rules (`""`/`"0.0.0.0"` = every interface). Nothing on stderr. Multi-assign only |
 | `sock_read(fd)`             | one read → `(data, "")`, or empty data with `"eof"`, `"timeout"`, `"reset"` or `"error"` (on Windows `"timeout"` can also mean a dropped connection). Multi-assign only. In a long-lived goroutine wrap each read in `arena { }` |
 | `sock_reset(fd)`            | abort a TCP connection so the peer sees a reset, not a clean end → `0` ok, `-1` not done. Linux only; still `close` the fd. |
 | `sock_shutdown(fd, how)`    | shut down `"read"`, `"write"` or `"both"` → `0` ok, `-1` error. On Linux, shutting down reading wakes a blocked read; on Windows `"read"` did not |
@@ -578,6 +580,11 @@ whether to report, retry on another port, or fall back:
 srv := listen(port)
 if srv < 0 { println("port " + str(port) + " is busy")  return }
 ```
+
+That stderr line cannot be turned off. When the program reports failures itself
+— one structured error line, say — use `listen_try(port)` /
+`listen_on_try(host, port)` instead: same bind, but `(fd, "")` or
+`(-1, reason)` with nothing printed (#807).
 
 Skipping that check is not silently tolerated: `accept` on a negative fd cannot
 succeed and retrying it would only spin, so it reports and exits rather than
