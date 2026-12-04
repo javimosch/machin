@@ -585,6 +585,24 @@ func main() {
 EOF
 run "$T/h28.src"
 
+# h29 — listen_err / listen_on_err (#807): two more multi-return builtins must
+# emit identically in both compilers.
+cat > "$T/h29.src" <<'EOF'
+func main() {
+    fd, why := listen_on_err("127.0.0.1", 0)
+    println(fd >= 0, why)
+    if fd >= 0 {
+        lfd, lerr := listen_err(0)
+        println(lfd >= 0, lerr)
+        close(lfd)
+        close(fd)
+    }
+    bad, dns := listen_on_err("no.such.host.invalid", 0)
+    println(bad, dns)
+}
+EOF
+run "$T/h29.src"
+
 # SELF-APPLICATION: the MFL codegen emits byte-identical C for the compiler's OWN
 # source (checker + full codegen) — the fixpoint-adjacent milestone.
 $N "$MACHIN" encode selfhost/lex.src selfhost/parse.src selfhost/check.src \

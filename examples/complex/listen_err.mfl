@@ -1,0 +1,2 @@
+func main(){fd,err:=listen_on_err("127.0.0.1",39771)if fd<0{eprintln("{\"error\":\"bind failed\",\"reason\":\""+err+"\"}")return}println("bound "+str(fd>=0)+" ["+err+"]")again,why:=listen_on_err("127.0.0.1",39771)println("again "+str(again)+" ["+why+"]")wild,werr:=listen_err(39771)println("wild  "+str(wild)+" ["+werr+"]")bad,dns:=listen_on_err("no.such.host.invalid",39771)println("bad   "+str(bad)+" ["+dns+"]")close(fd)}
+

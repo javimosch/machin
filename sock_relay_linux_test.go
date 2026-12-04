@@ -291,6 +291,8 @@ func TestSockMultiReturnEmitsNetRuntime(t *testing.T) {
 	for src, want := range map[string]string{
 		`func main() { f, e := dial_timeout("h", 1, 1)  println(f, e) }`: "static mfl_dial_timeout_result mfl_dial_timeout(",
 		`func main() { d, e := sock_read(0)  println(len(d), e) }`:       "static mfl_sock_read_result mfl_sock_read(",
+		`func main() { f, e := listen_err(0)  println(f, e) }`:           "static mfl_listen_result mfl_listen_err(",
+		`func main() { f, e := listen_on_err("h", 1)  println(f, e) }`:   "static mfl_listen_result mfl_listen_on_err(",
 	} {
 		fn, err := ParseFunc(normalize(src))
 		if err != nil {
