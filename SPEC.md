@@ -768,7 +768,9 @@ extern "m" { header "math.h" link "m" fn sqrt(float) float fn pow(float, float) 
   for truncated answers. Extern code that calls NSS functions is still affected.
   `--static-link <name>` links `lib<name>.a` in place of `-l<name>` for a library
   the program links, searching the `-L` directories and then the compiler's own
-  path, and fails if no archive is found. These apply to native builds only.
+  path, and fails if no archive is found. `--cflags`/`--ldflags` reach the C
+  toolchain on every binary target (native, windows, android-lib;
+  wasm-freestanding takes `--cflags` only); `--static-link` is native-only.
 - A block must declare at least one `fn` or `cstruct` — `header`/`link`/`cflags`
   are modifiers, not declarations. A **types-only** block (cstructs, no fns) is
   allowed: it shares C layouts across modules or declares types whose functions

@@ -531,8 +531,18 @@ func cmdBuild(args []string) error {
 	if target != targetAndroidLib && (javaPkg != "" || len(abis) > 0) {
 		return fmt.Errorf("build: --java-package and --abi apply only to --target android-lib")
 	}
-	if !link.empty() && ((target != "native" && target != targetAndroidLib && target != targetWasmFreestanding) || emitC) {
+	if emitC && !link.empty() {
 		return fmt.Errorf("build: --cflags/--ldflags/--static-link apply only to a native binary build")
+	}
+	// --cflags/--ldflags pass through to the C toolchain on every binary target
+	// (#810 added windows); --static-link resolves archives via the host cc's
+	// search path, so it stays native-only — the per-target checks above
+	// already reject it for android-lib and wasm-freestanding.
+	if (len(link.CFlags) > 0 || len(link.LDFlags) > 0) && target != "native" && target != targetAndroidLib && target != targetWasmFreestanding && target != "windows" {
+		return fmt.Errorf("build: --cflags/--ldflags do not apply to --target %s", target)
+	}
+	if len(link.StaticLinks) > 0 && target != "native" {
+		return fmt.Errorf("build: --static-link applies only to the native target")
 	}
 	prog, err := loadMFL(src)
 	if err != nil {
@@ -593,7 +603,7 @@ func cmdBuild(args []string) error {
 		if out == "" {
 			out = strings.TrimSuffix(filepath.Base(src), filepath.Ext(src)) + ".exe"
 		}
-		if err := BuildWindows(prog, out, safe); err != nil {
+		if err := BuildWindowsLinked(prog, out, safe, link); err != nil {
 			return err
 		}
 		fmt.Fprintf(os.Stderr, "built %s (windows)\n", out)

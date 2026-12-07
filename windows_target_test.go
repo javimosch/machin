@@ -519,6 +519,72 @@ func TestWindowsAcceptsTTY(t *testing.T) {
 	}
 }
 
+// #810: the windows target honours extern-block cflags/link and the
+// --cflags/--ldflags flags — they reach the `zig cc` command line in the same
+// positions the native build gives them. Each input is load-bearing here: the
+// extern cflags' -I finds vt.h, --cflags' -I finds the vt2.h it includes,
+// extern link emits -lvt, and --ldflags' -L finds libvt.a. Before the fix the
+// extern cflags were silently dropped ('vt.h' file not found) and
+// --cflags/--ldflags were rejected outright.
+func TestWindowsHonoursLinkFlags(t *testing.T) {
+	if err := exec.Command(zigPath(), "version").Run(); err != nil {
+		t.Skipf("zig not runnable (%v) — skipping windows FFI link-flag build", err)
+	}
+	if _, err := exec.LookPath("ar"); err != nil {
+		t.Skipf("ar not found: %v", err)
+	}
+	dir := t.TempDir()
+	inc2 := filepath.Join(dir, "inc2")
+	if err := os.Mkdir(inc2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path, body string) {
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// vt.h is found via the extern block's cflags -I<dir>; the <vt2.h> it
+	// pulls in is found only via --cflags -I<dir>/inc2.
+	write(filepath.Join(dir, "vt.h"), "#include <vt2.h>\n")
+	write(filepath.Join(inc2, "vt2.h"), "int vt_val(void);\n")
+	c := filepath.Join(dir, "vt.c")
+	write(c, "#include \"vt.h\"\nint vt_val(void){return 42;}\n")
+	obj := filepath.Join(dir, "vt.o")
+	for _, cmd := range []*exec.Cmd{
+		exec.Command(zigPath(), "cc", "-target", "x86_64-windows-gnu", "-I"+inc2, "-c", c, "-o", obj),
+		exec.Command("ar", "rcs", filepath.Join(dir, "libvt.a"), obj),
+	} {
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Skipf("cannot build the windows fixture archive: %v %s", err, out)
+		}
+	}
+	src := filepath.Join(dir, "app.src")
+	write(src, "extern \"vt\" {\n header \"vt.h\"\n cflags \"-I"+dir+"\"\n link \"vt\"\n fn vt_val() int\n}\nfunc main() { println(vt_val()) }\n")
+	_, text, err := composeSources([]string{src})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mfl := filepath.Join(dir, "app.mfl")
+	write(mfl, text)
+	exe := filepath.Join(dir, "app.exe")
+	if err := cmdBuild([]string{mfl, "--target", "windows", "-o", exe,
+		"--cflags", "-I" + inc2, "--ldflags", "-L" + dir}); err != nil {
+		t.Fatalf("windows build with extern cflags/link + --cflags/--ldflags: %v", err)
+	}
+	b, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) < 2 || b[0] != 'M' || b[1] != 'Z' {
+		t.Fatal("output is not a PE executable")
+	}
+	// --static-link stays native-only: its archive probe asks the host cc,
+	// which knows nothing of the windows-gnu library dirs.
+	if err := cmdBuild([]string{mfl, "--target", "windows", "-o", exe, "--static-link", "vt"}); err == nil || !strings.Contains(err.Error(), "static-link") {
+		t.Fatalf("expected a --static-link rejection, got: %v", err)
+	}
+}
+
 // The cross-target contract, pinned on POSIX. CI asserts byte-identical output
 // from the windows .exe for the same two stdin shapes.
 func TestTTYOffATtyContract(t *testing.T) {
