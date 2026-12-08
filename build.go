@@ -568,6 +568,18 @@ func BuildWasm(prog *Program, outPath string, safe bool) error {
 // are needed). This mirrors how the native build already requires libssl-dev
 // and libsodium-dev on the build host. Override the zig binary with $ZIG.
 func BuildWindows(prog *Program, outPath string, safe bool) error {
+	return BuildWindowsLinked(prog, outPath, safe, LinkOptions{})
+}
+
+// BuildWindowsLinked is BuildWindows plus the per-machine link inputs (#810):
+// --cflags/--ldflags and each extern block's own cflags/link reach the
+// `zig cc` command line in the same positions the native build gives them.
+// --static-link stays native-only: its archive probe asks the host cc's
+// search path, which knows nothing of the windows-gnu library dirs.
+func BuildWindowsLinked(prog *Program, outPath string, safe bool, link LinkOptions) error {
+	if len(link.StaticLinks) > 0 {
+		return fmt.Errorf("the windows target does not support --static-link (pass the archive's directory with --cflags/-L or --ldflags)")
+	}
 	csrc, _, err := CompileToCTarget(prog, safe, targetWindows)
 	if err != nil {
 		return err
@@ -673,9 +685,24 @@ func BuildWindows(prog *Program, outPath string, safe bool) error {
 		args = append(args, "-I"+dir)
 		srcs = append(srcs, csrcs...)
 	}
+	// foreign linkage, same positions as the native build: --cflags first (they
+	// win the include search), then each extern block's own cflags; `link`
+	// names become -l flags after the sources, --ldflags dead last.
+	args = append(args, link.CFlags...)
+	var libs []string
+	for _, ed := range prog.Externs {
+		if ed.CFlags != "" {
+			args = append(args, strings.Fields(ed.CFlags)...)
+		}
+		for _, l := range ed.Links {
+			libs = append(libs, "-l"+l)
+		}
+	}
 	args = append(args, "-o", outPath, tmp.Name())
 	args = append(args, srcs...)
+	args = append(args, libs...)
 	args = append(args, windowsLinkLibs(usesTLS, usesOpenSSL, usesSodium, usesNet, sslDir, sodiumDir)...)
+	args = append(args, link.LDFlags...)
 	cmd := exec.Command(zigPath(), args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("%s failed: %v\n%s", zigPath(), err, out)
