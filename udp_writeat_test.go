@@ -136,3 +136,31 @@ func TestWriteFileAtRejectsNegativeOffset(t *testing.T) {
 		t.Fatalf("negative offset created the file (err=%v), want no file", err)
 	}
 }
+
+// #816: several goroutines making the FIRST write to a not-yet-existing file used to lose
+// data -- the create path opened "w+b", truncating blocks another goroutine had already
+// written. Eight writers x 300 rounds on distinct 16-byte regions must lose nothing.
+func TestWriteFileAtConcurrentCreate(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "race.bin")
+	wfn := `func w(p, off, ch) { write_file_at(p, off, bytes("AAAAAAAAAAAAAAAA"))
+    ch <- 1 }`
+	src := `func main() { bad := 0
+    t := 0
+    for t < 300 {
+        remove("` + p + `")
+        ch := make(chan int)
+        i := 0
+        for i < 8 { go w("` + p + `", i * 16, ch)  i = i + 1 }
+        i = 0
+        for i < 8 { x := <-ch  i = i + 1 }
+        b := read_file_bytes("` + p + `")
+        j := 0
+        for j < 128 { if byte_at(b, j) != 65 { bad = bad + 1 }  j = j + 1 }
+        t = t + 1
+    }
+    println("bad=" + str(bad))
+}`
+	if out := runNative(t, wfn, src); !strings.Contains(out, "bad=0") {
+		t.Fatalf("concurrent first writes lost data: %q", out)
+	}
+}

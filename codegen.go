@@ -4876,16 +4876,37 @@ static int64_t mfl_write_file_raw(const char* path, int64_t ptr, int64_t nbytes)
    piece, a block in a paged store -- without buffering the whole file in memory.
    Opens "r+b" and falls back to "w+b" so a first write creates the file; returns
    the byte count written, -1 if the file cannot be opened or the seek fails. */
+#ifdef _WIN32
 static int64_t mfl_write_file_at(const char* path, int64_t off, mfl_bytes b) {
     if (off < 0) return -1;
     FILE* f = fopen(path, "r+b");
-    if (!f) f = fopen(path, "w+b");
+    if (!f) f = fopen(path, "w+b"); /* not atomic: two first writers can race here (#816) */
     if (!f) return -1;
     if (MFL_FSEEK(f, (MFL_OFF_T)off, SEEK_SET) != 0) { fclose(f); return -1; }
     size_t w = b.len ? fwrite(b.data, 1, (size_t)b.len, f) : 0;
     fclose(f);
     return (int64_t)w;
 }
+#else
+/* POSIX: open(O_CREAT) WITHOUT O_TRUNC plus pwrite, so several goroutines making the
+   first write to a not-yet-existing file never truncate each other's data (#816: the
+   old "r+b" then "w+b" fallback truncated whatever another writer had already put
+   there). pwrite also carries its own offset, so distinct-offset writers need no lock. */
+static int64_t mfl_write_file_at(const char* path, int64_t off, mfl_bytes b) {
+    if (off < 0) return -1;
+    int fd = open(path, O_RDWR | O_CREAT, 0666);
+    if (fd < 0) return -1;
+    int64_t done = 0;
+    while (done < (int64_t)b.len) {
+        ssize_t n = pwrite(fd, b.data + done, (size_t)(b.len - done), (off_t)(off + done));
+        if (n < 0) { if (errno == EINTR) continue; close(fd); return -1; }
+        if (n == 0) break;
+        done += n;
+    }
+    close(fd);
+    return done;
+}
+#endif
 static int64_t mfl_read_file_raw(const char* path, int64_t ptr, int64_t nbytes) {
     FILE* f = fopen(path, "rb");
     if (!f) return -1;
