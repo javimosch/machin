@@ -8421,6 +8421,44 @@ static mfl_bytes mfl_crypto_sha1(mfl_bytes m) {
     SHA1(m.data, (size_t)m.len, out.data);
     return out;
 }
+/* md5_bytes: MD5 of binary -> 16 bytes. Legacy: for checking digests other people
+   publish (metalinks, mirrors), never for security. EVP, since MD5() is deprecated in 3.0. */
+static mfl_bytes mfl_crypto_md5(mfl_bytes m) {
+    mfl_bytes out = mfl_crypto_buf(16);
+    unsigned int n = 16;
+    EVP_Digest(m.data, (size_t)m.len, out.data, &n, EVP_md5(), NULL);
+    return out;
+}
+/* sha256_file / sha1_file / md5_file: stream a file through EVP in 64 KiB chunks and
+   return the lowercase hex digest ("" if the file cannot be read). Memory is constant
+   whatever the file size, unlike sha256_bytes(read_file_bytes(p)) (#817). The result is
+   recorded under --record like any file read, so replay does not need the file. */
+static char* mfl_crypto_file_digest(const char* path, const EVP_MD* md) {
+    if (mfl_rr_mode == 2) { size_t L; char* s = mfl_hexdec(mfl_io_pop(), &L); char* a = mfl_dup_arena(s, L); free(s); return a; }
+    char hex[2 * EVP_MAX_MD_SIZE + 1];
+    hex[0] = 0;
+    FILE* f = fopen(path, "rb");
+    if (f) {
+        EVP_MD_CTX* c = EVP_MD_CTX_new();
+        int ok = c != NULL && EVP_DigestInit_ex(c, md, NULL) == 1;
+        unsigned char* buf = (unsigned char*)malloc(65536);
+        size_t r;
+        while (ok && buf && (r = fread(buf, 1, 65536, f)) > 0) ok = EVP_DigestUpdate(c, buf, r) == 1;
+        if (ferror(f) || !buf) ok = 0;
+        unsigned char out[EVP_MAX_MD_SIZE];
+        unsigned int n = 0;
+        if (ok) ok = EVP_DigestFinal_ex(c, out, &n) == 1;
+        if (ok) { for (unsigned int i = 0; i < n; i++) snprintf(hex + 2 * i, 3, "%02x", out[i]); }
+        free(buf);
+        if (c) EVP_MD_CTX_free(c);
+        fclose(f);
+    }
+    if (mfl_rr_mode == 1) mfl_rr_io_log_bytes(hex, strlen(hex));
+    return mfl_dup(hex);
+}
+static char* mfl_crypto_sha256_file(const char* p) { return mfl_crypto_file_digest(p, EVP_sha256()); }
+static char* mfl_crypto_sha1_file(const char* p) { return mfl_crypto_file_digest(p, EVP_sha1()); }
+static char* mfl_crypto_md5_file(const char* p) { return mfl_crypto_file_digest(p, EVP_md5()); }
 static mfl_bytes mfl_crypto_hmac256(mfl_bytes key, mfl_bytes msg) {
     mfl_bytes out = mfl_crypto_buf(32);
     unsigned int n = 32;
@@ -12279,6 +12317,18 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 	case "sha1_bytes":
 		g.usesCrypto = true
 		return fmt.Sprintf("mfl_crypto_sha1(%s)", args[0]), nil
+	case "md5_bytes":
+		g.usesCrypto = true
+		return fmt.Sprintf("mfl_crypto_md5(%s)", args[0]), nil
+	case "sha256_file":
+		g.usesCrypto = true
+		return fmt.Sprintf("mfl_crypto_sha256_file(%s)", args[0]), nil
+	case "sha1_file":
+		g.usesCrypto = true
+		return fmt.Sprintf("mfl_crypto_sha1_file(%s)", args[0]), nil
+	case "md5_file":
+		g.usesCrypto = true
+		return fmt.Sprintf("mfl_crypto_md5_file(%s)", args[0]), nil
 	case "hmac_sha256_bytes":
 		g.usesCrypto = true
 		return fmt.Sprintf("mfl_crypto_hmac256(%s, %s)", args[0], args[1]), nil
