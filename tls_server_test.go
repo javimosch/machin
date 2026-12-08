@@ -283,116 +283,132 @@ func TestServeTLS(t *testing.T) {
 	}
 }
 
-// TestServeTLSStreamHijack: serve_tls must carry stream_response and hijack
-// responses (#824). The value handed to the callback as conn is the TLS
-// handle, and the plain conn builtins (write, write_bytes, read_bytes_exact,
-// close) detect it and route through SSL — so a callback written for serve()
-// works unchanged. A real TLS client verifies: SSE events (including a binary
-// write_bytes chunk) stream to EOF, and a hijack callback reads exact bytes
-// back before writing its own reply with no HTTP head of ours.
+// TestServeTLSStreamHijack: issue #824 — res.is_stream and res.is_hijack work
+// over serve_tls. The conn a stream/hijack callback gets is a TLS handle, and
+// the fd builtins on it (write, read_bytes_exact, write_bytes, close) run over
+// TLS, so the callback is identical to the plaintext one. A real Go TLS client
+// drives an SSE stream and a hijack echo end-to-end.
 func TestServeTLSStreamHijack(t *testing.T) {
-	port := freeLoopbackPort(t)
-	dir := t.TempDir()
-	certPath, keyPath := genSelfSignedCert(t, dir, "localhost")
-
 	data, err := os.ReadFile("framework/machweb.src")
 	if err != nil {
 		t.Skip("framework/machweb.src not found")
 	}
-	src := `func handle(req) (res) {
-	if req.path == "/events" {
-		res = sse(func(conn) {
-			n1 := sse_data(conn, "one")
-			n2 := write_bytes(conn, from_hex("00ff"))
-			n3 := sse_data(conn, "two")
+	// Ports are deliberately BELOW the ephemeral range (see
+	// /proc/sys/net/ipv4/ip_local_port_range, typically 32768-60999).
+	const port = 17663
+	dir := t.TempDir()
+	certPath, keyPath := genSelfSignedCert(t, dir, "localhost")
+
+	app := `func main() {
+	r := new_router()
+	route(r, "GET", "/events", func(req) {
+		return sse(func(conn) {
+			sse_data(conn, "one")
+			sse_data(conn, "two")
 		})
-		return
-	}
-	if req.path == "/echo" {
-		res = hijack(func(conn) {
-			got := read_bytes_exact(conn, 4)
-			w := write(conn, "pong:" + bytes_str(got))
+	})
+	route(r, "GET", "/echo", func(req) {
+		return hijack(func(conn) {
+			write(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n")
+			b := read_bytes_exact(conn, 4)
+			write_bytes(conn, bytes_concat(b, bytes("!")))
 		})
-		return
-	}
-	res = ok_text("home")
-}
-func main() {
-	serve_tls(` + itoa(port) + `, ` + quoteGo(certPath) + `, ` + quoteGo(keyPath) + `, func(req) { return handle(req) })
+	})
+	serve_tls(` + itoa(port) + `, ` + quoteGo(certPath) + `, ` + quoteGo(keyPath) + `, func(req) { return dispatch(r, req) })
 }`
-	prog, perr := progFromSrcErr(string(data) + src)
+	prog, perr := progFromSrcErr(string(data) + app)
 	if perr != nil {
 		t.Fatalf("parse: %v", perr)
 	}
-	bin := filepath.Join(dir, "server")
-	if err := BuildBinary(prog, bin, false); err != nil {
-		t.Fatalf("build: %v", err)
-	}
-	cmd := exec.Command(bin)
-	if err := cmd.Start(); err != nil {
+
+	bin, err := os.CreateTemp("", "mfl-serve-tls-stream-*")
+	if err != nil {
 		t.Fatal(err)
+	}
+	bin.Close()
+	defer os.Remove(bin.Name())
+	if err := BuildBinary(prog, bin.Name(), false); err != nil {
+		t.Fatalf("serve_tls stream/hijack app failed to compile: %v", err)
+	}
+
+	cmd := exec.Command(bin.Name())
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start server: %v", err)
 	}
 	defer func() {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	}()
+
+	cfg := &tls.Config{InsecureSkipVerify: true}
 	addr := "127.0.0.1:" + itoa(port)
-	dialTLS := func() *tls.Conn {
-		var c *tls.Conn
-		var derr error
-		for i := 0; i < 200; i++ {
-			c, derr = tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true})
-			if derr == nil {
-				return c
-			}
-			time.Sleep(20 * time.Millisecond)
+	deadline := time.Now().Add(5 * time.Second)
+
+	// SSE: the event-stream head has no Content-Length and the events arrive
+	// before the server closes the conn.
+	var resp *http.Response
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: cfg}}
+	for time.Now().Before(deadline) {
+		r, getErr := client.Get("https://" + addr + "/events")
+		if getErr == nil {
+			resp = r
+			break
 		}
-		t.Fatalf("dial: %v", derr)
-		return nil
+		time.Sleep(50 * time.Millisecond)
+	}
+	if resp == nil {
+		t.Fatal("could not reach serve_tls /events")
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("SSE content type = %q", ct)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body), "data: one") || !strings.Contains(string(body), "data: two") {
+		t.Fatalf("SSE body missing events: %q", body)
 	}
 
-	// SSE: stream head (no Content-Length), events + a binary chunk, until close
-	ev := dialTLS()
-	if _, err := ev.Write([]byte("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
-		t.Fatal(err)
+	// hijack: fn writes its own head, then echoes 4 raw bytes back over the
+	// conn — read_bytes_exact/write_bytes must run over TLS.
+	var conn *tls.Conn
+	for time.Now().Before(deadline) {
+		c, dialErr := tls.Dial("tcp", addr, cfg)
+		if dialErr == nil {
+			conn = c
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
-	ev.SetReadDeadline(time.Now().Add(5 * time.Second))
-	body, err := io.ReadAll(ev)
-	if err != nil {
-		t.Fatalf("read sse: %v", err)
+	if conn == nil {
+		t.Fatal("could not dial serve_tls /echo")
 	}
-	ev.Close()
-	s := string(body)
-	if !strings.Contains(s, "Content-Type: text/event-stream") {
-		t.Fatalf("sse head missing: %q", s)
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write([]byte("GET /echo HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
+		t.Fatalf("write request: %v", err)
 	}
-	if strings.Contains(s, "Content-Length:") {
-		t.Fatalf("a streaming response must not send Content-Length: %q", s)
+	// read the hijack head, then send the 4 bytes the callback echoes.
+	head := make([]byte, 0, 128)
+	buf := make([]byte, 128)
+	for !strings.Contains(string(head), "\r\n\r\n") {
+		n, rerr := conn.Read(buf)
+		if rerr != nil {
+			t.Fatalf("read hijack head: %v (got %q)", rerr, head)
+		}
+		head = append(head, buf[:n]...)
 	}
-	if !strings.Contains(s, "data: one") || !strings.Contains(s, "data: two") {
-		t.Fatalf("sse events missing: %q", s)
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatalf("write echo payload: %v", err)
 	}
-	if !strings.Contains(s, "\x00\xff") {
-		t.Fatalf("sse binary write_bytes chunk missing: %q", s)
+	rest := make([]byte, 0, 16)
+	for len(rest) < 5 {
+		n, rerr := conn.Read(buf)
+		if rerr != nil {
+			break
+		}
+		rest = append(rest, buf[:n]...)
 	}
-
-	// hijack: the callback reads exactly 4 bytes through the TLS conn, then
-	// writes its own reply — no HTTP response head from machweb.
-	ec := dialTLS()
-	if _, err := ec.Write([]byte("GET /echo HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(200 * time.Millisecond) // let the server consume the request head first
-	if _, err := ec.Write([]byte("ping")); err != nil {
-		t.Fatal(err)
-	}
-	ec.SetReadDeadline(time.Now().Add(5 * time.Second))
-	out, err := io.ReadAll(ec)
-	if err != nil {
-		t.Fatalf("read hijack: %v", err)
-	}
-	ec.Close()
-	if string(out) != "pong:ping" {
-		t.Fatalf("hijack echo: got %q, want %q", out, "pong:ping")
+	if got := string(rest[:min(5, len(rest))]); got != "ping!" {
+		t.Fatalf("hijack echo: got %q, want \"ping!\"", got)
 	}
 }

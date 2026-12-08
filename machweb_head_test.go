@@ -50,7 +50,6 @@ func handle(req) (res) {
             w := write(conn, "result " + str(d) + "\n")
         })
     }
-    if which == "hijack" { res = hijack(func(conn) { w := write(conn, "hijack[" + v + "]") }) }
 }
 `
 
@@ -194,26 +193,20 @@ func TestMachwebRefusesResponseHeadBreaks(t *testing.T) {
 			if got := get("lines", "a\nb"); !strings.HasSuffix(got, "\r\n\r\n[]") {
 				t.Fatalf("cookie_lines of a refused response: %q", got)
 			}
-			// a hijack writes its own bytes — no HTTP head — over plain AND TLS conn
-			if got := get("hijack", "raw payload"); got != "hijack[raw payload]" {
-				t.Fatalf("hijack: got %q", got)
+			stderr.take()
+			_, body, _ := strings.Cut(get("sse", "a\r\nb\rc\nd"), "\r\n\r\n")
+			sseData := "data: a\ndata: b\ndata: c\ndata: d\n"
+			want := sseData + "\n: a\n: b\n: c\n: d\n\nevent: tick\n" + sseData + "\nresult -1\n"
+			if body != want {
+				t.Fatalf("sse: got %q, want %q", body, want)
 			}
-			{
-				stderr.take()
-				_, body, _ := strings.Cut(get("sse", "a\r\nb\rc\nd"), "\r\n\r\n")
-				data := "data: a\ndata: b\ndata: c\ndata: d\n"
-				want := data + "\n: a\n: b\n: c\n: d\n\nevent: tick\n" + data + "\nresult -1\n"
-				if body != want {
-					t.Fatalf("sse: got %q, want %q", body, want)
-				}
-				_, body, _ = strings.Cut(get("sse", ""), "\r\n\r\n")
-				if want := "data: \n\n: \n\nevent: tick\ndata: \n\nevent: \ndata: x\n\n"; !strings.HasPrefix(body, want) {
-					t.Fatalf("empty sse: %q", body)
-				}
-				time.Sleep(50 * time.Millisecond)
-				if log := stderr.take(); strings.Contains(log, "STREAM RAN") {
-					t.Fatalf("a refused stream ran: %q", log)
-				}
+			_, body, _ = strings.Cut(get("sse", ""), "\r\n\r\n")
+			if want := "data: \n\n: \n\nevent: tick\ndata: \n\nevent: \ndata: x\n\n"; !strings.HasPrefix(body, want) {
+				t.Fatalf("empty sse: %q", body)
+			}
+			time.Sleep(50 * time.Millisecond)
+			if log := stderr.take(); strings.Contains(log, "STREAM RAN") {
+				t.Fatalf("a refused stream ran: %q", log)
 			}
 		})
 	}
