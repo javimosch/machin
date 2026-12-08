@@ -454,6 +454,7 @@ first := users[0]                                // value copy
 | `write_file_bytes(path, b)` | write raw `bytes` to a file, NUL-safe (`-1` on error) — for binary uploads/assets |
 | `write_file_at(path, off, b)` | write `bytes` at a byte **offset**, creating the file if absent and extending it (with a hole) past the end → bytes written (`-1` on error). The only random-access write — `mmap_file` is read-only — so this is how a file gets filled out of order without buffering it all in RAM |
 | `remove(path)`              | delete a file (`0` ok; `-1` error)           |
+| `rename(from, to)`          | move a file, atomic on one filesystem, replaces `to` (`0` ok; `-1` error) |
 | `list_dir(path)`            | directory entries → `[]string` (excludes `.` / `..`) |
 | `mkdir(path)`               | create a directory (`0` ok; `-1` error)      |
 | `args()`                    | command-line args → `[]string` (`args()[0]` is the program path) |

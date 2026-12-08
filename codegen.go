@@ -4916,6 +4916,19 @@ static int64_t mfl_read_file_raw(const char* path, int64_t ptr, int64_t nbytes) 
 }
 /* delete a file (0 on success, -1 on error) — e.g. removing a stored upload. */
 static int64_t mfl_remove_file(const char* path) { return remove(path) == 0 ? 0 : -1; }
+/* rename a file (0 ok, -1 error) -- atomic on one filesystem, and it replaces an existing
+   target. The stage-then-swap primitive: write <dest>.tmp, then rename it over <dest>, so a
+   reader sees the old file or the new one, never half of either. On POSIX the target may be
+   a running binary (the directory entry moves; the process keeps its inode), which a
+   truncating write cannot do (ETXTBSY). Windows' rename refuses an existing target, so
+   there it is MoveFileExA with MOVEFILE_REPLACE_EXISTING. (#818) */
+static int64_t mfl_rename_file(const char* from, const char* to) {
+#ifdef _WIN32
+    return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+#else
+    return rename(from, to) == 0 ? 0 : -1;
+#endif
+}
 /* fsync a path — the missing half of durability. write_file returns when the
    data is in the page cache, so a power loss can still lose it; fsync returns
    only once the storage device has it.
@@ -12828,6 +12841,8 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 		return fmt.Sprintf("mfl_write_file_raw(%s, %s, %s)", args[0], args[1], args[2]), nil
 	case "read_file_raw":
 		return fmt.Sprintf("mfl_read_file_raw(%s, %s, %s)", args[0], args[1], args[2]), nil
+	case "rename":
+		return fmt.Sprintf("mfl_rename_file(%s, %s)", args[0], args[1]), nil
 	case "remove":
 		return fmt.Sprintf("mfl_remove_file(%s)", args[0]), nil
 	case "list_dir":

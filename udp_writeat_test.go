@@ -164,3 +164,24 @@ func TestWriteFileAtConcurrentCreate(t *testing.T) {
 		t.Fatalf("concurrent first writes lost data: %q", out)
 	}
 }
+
+// #818: rename is the stage-then-swap primitive. It replaces an existing target (so
+// write x.tmp then rename over x works), the source is gone afterwards, and a missing
+// source reports -1 instead of silently succeeding.
+func TestRenameReplacesTarget(t *testing.T) {
+	d := t.TempDir()
+	src := `func main() {
+    write_file("` + d + `/x", "old")
+    write_file("` + d + `/x.tmp", "new")
+    println("r=" + str(rename("` + d + `/x.tmp", "` + d + `/x")))
+    println("x=" + read_file("` + d + `/x"))
+    println("tmp=" + str(file_size("` + d + `/x.tmp")))
+    println("missing=" + str(rename("` + d + `/nope", "` + d + `/y")))
+}`
+	out := runNative(t, src)
+	for _, want := range []string{"r=0", "x=new", "tmp=-1", "missing=-1"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("rename output = %q, want it to contain %q", out, want)
+		}
+	}
+}
