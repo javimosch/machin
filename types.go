@@ -2445,7 +2445,13 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		}
 		c.addPair(argSlots[0], c.cInt)
 		return c.cBytes, nil
-	case "sha256_bytes", "sha1_bytes", "x25519_pub", "ed25519_pub", "keccak256", "secp256k1_pubkey":
+	case "sha256_file", "sha1_file", "md5_file":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("%s: 1 arg (path)", ex.Callee)
+		}
+		c.addPair(argSlots[0], c.cString)
+		return c.cString, nil
+	case "sha256_bytes", "sha1_bytes", "md5_bytes", "x25519_pub", "ed25519_pub", "keccak256", "secp256k1_pubkey":
 		if len(argSlots) != 1 {
 			return 0, fmt.Errorf("%s: 1 arg (bytes)", ex.Callee)
 		}

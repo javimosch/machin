@@ -641,6 +641,8 @@ when any crypto builtin is used.
 | `rand_bytes(n)`                                | `n` cryptographically-random bytes (CSPRNG)                     |
 | `sha256_bytes(b)`                              | SHA-256 of `b` → 32-byte digest (binary-safe)                   |
 | `sha1_bytes(b)`                                | SHA-1 of `b` → 20-byte digest (legacy auth only)                |
+| `md5_bytes(b)`                                 | MD5 of `b` → 16 bytes (legacy digest checking only)             |
+| `sha256_file(p)` / `sha1_file(p)` / `md5_file(p)` | digest of a file, streamed in constant memory → lowercase hex (`""` if unreadable) |
 | `hmac_sha256_bytes(key, msg)`                  | HMAC-SHA256(key, msg) → 32 bytes                                |
 | `hkdf_sha256(ikm, salt, info, length)`         | HKDF-SHA256 key derivation → `length` bytes                     |
 | `pbkdf2_sha256(pass, salt, iters, dklen)`      | PBKDF2-HMAC-SHA256 → derived key of `dklen` bytes (password hashing) |
