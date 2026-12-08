@@ -252,6 +252,7 @@ func machinGuide() guideCatalog {
 			{"write_file_raw", "(string, int, int) -> int", "write a raw memory region (ptr, nbytes) to a file in one fwrite; for large buffers a bytes value cant hold (e.g. a KV-cache snapshot)", "io"},
 			{"read_file_raw", "(string, int, int) -> int", "read a file into a raw memory region (ptr, nbytes) in one fread; returns bytes read, -1 on open error", "io"},
 			{"remove", "(string) -> int", "delete a file (0 ok; -1 error)", "io"},
+			{"rename", "(string, string) -> int", "move/rename a file (0 ok; -1 error): atomic on one filesystem and replaces an existing target -- the stage-then-swap primitive (write x.tmp, then rename it over x; also swaps a running binary without ETXTBSY). Across filesystems it fails: copy then rename", "io"},
 			{"list_dir", "(string) -> []string", "directory entries (excludes . / ..)", "io"},
 			{"stat", "(string) -> (int, int, int)", "file metadata in ONE syscall -> (kind, size, mtime). MULTI-ASSIGN ONLY: kind, size, mtime := stat(path). kind: 0 missing, 1 file, 2 directory, 3 other; size -1 and mtime 0 when the path cannot be stat'd; mtime is Unix seconds. Follows symlinks (like Go's os.Stat). This is what makes a recursive walk writable: every list_dir() entry may be a subdirectory", "io"},
 			{"is_dir", "(string) -> bool", "true if the path is a directory (follows symlinks); false if missing", "io"},
