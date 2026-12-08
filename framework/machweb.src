@@ -721,13 +721,12 @@ func serve(port, handler) {
 //
 // serve_tls is `serve`, but the process terminates HTTPS itself via tls_server_ctx
 // / tls_accept (issue #260) instead of expecting nginx/Caddy/Traefik in front of
-// it. v1 scope: plain request/response only — res.is_hijack (protocol upgrades,
-// e.g. a raw WebSocket handoff) and res.is_stream (SSE) are NOT supported here
-// yet (they hand the raw `conn` to a callback that does plain read/write; over
-// TLS that callback would need to be tls_read/tls_write-aware instead, which is
-// a separate follow-up) — such a handler gets a 501 rather than silently
-// misbehaving. Use `serve` behind a reverse proxy for hijack/stream endpoints
-// until that lands.
+// it. res.is_hijack (protocol upgrades, e.g. a raw WebSocket handoff) and
+// res.is_stream (SSE) work here too (#824): the value handed to the stream fn
+// as `conn` is the TLS handle, and the usual conn builtins (read, read_bytes,
+// read_bytes_exact, write, write_bytes, close, socket_timeout, peer_addr)
+// detect it and route through SSL — so a callback written for `serve` works
+// unchanged over `serve_tls`.
 
 // read_request_bytes_tls is read_request_bytes, over a tls handle instead of a
 // raw fd.
@@ -765,12 +764,12 @@ func machweb_handle_tls(fd, tls, handler) {
         return
     }
     res := handler(req)
-    if res.is_hijack == 1 || res.is_stream == 1 {
-        body := "hijack/stream responses are not yet supported over serve_tls"
-        out := "HTTP/1.1 501 Not Implemented\r\nContent-Type: text/plain\r\nContent-Length: " + str(len(body)) + "\r\nConnection: close\r\n\r\n" + body
-        tls_write(tls, out)
-        tls_close(tls)
-        if machweb_access_log == 1 { access_log(req, "501 Not Implemented (hijack/stream)", len(body), now_ms() - started) }
+    if res.is_hijack == 1 {
+        // protocol upgrade: hand over the conn, write no HTTP response of our
+        // own. conn is the TLS handle — the conn builtins route it through
+        // SSL (#824), so a hijack callback written for `serve` works as-is.
+        res.stream(tls)
+        close(tls)
         return
     }
     why := response_refusal(res)
@@ -779,6 +778,16 @@ func machweb_handle_tls(fd, tls, handler) {
         tls_write(tls, refusal_response())
         tls_close(tls)
         if machweb_access_log == 1 { access_log(req, "500 Internal Server Error", 21, now_ms() - started) }
+        return
+    }
+    if res.is_stream == 1 {
+        // streaming body: write the headers (no Content-Length), then let the
+        // handler write events over the open conn — same shape as machweb_handle.
+        shead := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\n" + cookie_lines(res) + "Connection: close\r\n\r\n"
+        tls_write(tls, shead)
+        if machweb_access_log == 1 { access_log(req, res.status + " (stream)", 0, now_ms() - started) }
+        res.stream(tls)
+        close(tls)
         return
     }
     nbytes := 0
