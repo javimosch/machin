@@ -109,11 +109,12 @@ type Checker struct {
 	curExpr Expr       // expression being constraint-generated; recorded by addPair
 	plus    []plusCons // overloaded '+' constraints, resolved by fixpoint
 
-	lenArgs   []int      // slots passed to len(); must resolve to string/slice/map
-	strArgs   []int      // slots passed to str(); must resolve to a number, bool, or string
-	fieldUses []fieldUse // struct field access/assign, resolved after solve
-	indexUses []indexUse // x[i] access/assign, resolved after solve (slice or map)
-	rangeUses []rangeUse // for-range loops, resolved after solve
+	lenArgs    []int      // slots passed to len(); must resolve to string/slice/map
+	strArgs    []int      // slots passed to str(); must resolve to a number, bool, or string
+	fieldUses  []fieldUse // struct field access/assign, resolved after solve
+	indexUses  []indexUse // x[i] access/assign, resolved after solve (slice or map)
+	rangeUses  []rangeUse // for-range loops, resolved after solve
+	sliceUses  []sliceUse // x[lo:hi] slice-range, resolved after solve (slice, string, or bytes)
 
 	// monomorphization: each call instantiates a fresh copy of the callee, so a
 	// function is specialized per concrete call-site type (deduped at codegen).
@@ -204,6 +205,15 @@ type indexUse struct {
 	result int
 	// in names the source function, so a deferred-resolution failure can say
 	// where — same role as fieldUse.in.
+	in string
+}
+
+// sliceUse defers x[lo:hi]: the result keeps the base's type, so once base
+// resolves it must be a slice, string, or bytes — anything else would reach
+// codegen as an mfl_subslice call on a non-slice and fail inside cc (#814).
+type sliceUse struct {
+	base int
+	// in names the source function — same role as indexUse.in.
 	in string
 }
 
@@ -1218,6 +1228,23 @@ func (c *Checker) resolveDeferred() error {
 			return fmt.Errorf("cannot index a non-slice/map value%s", whereIn(iu.in))
 		}
 	}
+	// slice-range bases run AFTER the fixpoint: a KVar here is genuinely
+	// unbound (a --all root param), so it defaults to a slice — the same
+	// commitment inferIndexBase makes for x[i] (#645). Checking inside the
+	// loop would misread a base still awaiting field/index resolution (e.g.
+	// p.name[0:1] on a string field) as unbound and pin it to a slice.
+	for _, su := range c.sliceUses {
+		switch c.kindOf(su.base) {
+		case KSlice, KString, KBytes:
+		case KVar:
+			bs := newSliceSlot(c, newSlot(c, KVar))
+			if _, err := c.union(su.base, bs); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("cannot slice-range a non-slice/string/bytes value%s", whereIn(su.in))
+		}
+	}
 	for i, ru := range c.rangeUses {
 		if !rangeDone[i] {
 			return fmt.Errorf("cannot range over this value (need a slice, map, string, or channel)%s", whereIn(ru.in))
@@ -1899,6 +1926,7 @@ func (c *Checker) genExprInner(fn *FuncDecl, e Expr) (int, error) {
 		}
 		res := newSlot(c, KVar)
 		c.addPair(res, xs) // s[lo:hi] has the same type as s
+		c.sliceUses = append(c.sliceUses, sliceUse{base: xs, in: srcFnName(fn.Name)})
 		return res, nil
 	case *MakeMap:
 		ks, err := c.typeSlot(ex.Key)

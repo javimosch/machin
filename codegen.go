@@ -10999,6 +10999,30 @@ func (g *cgen) expr(e Expr) (string, error) {
 				return "", err
 			}
 		}
+		// the result keeps the base's type (#814): a string slices exactly like
+		// substr(s, lo, hi) — fresh NUL-terminated copy, bounds clamped — and
+		// bytes like bytes_sub; only a slice goes through mfl_subslice (fresh
+		// copy, bounds panic). The typechecker rejects every other base kind.
+		switch g.c.NodeKind(g.curFn, ex.X) {
+		case KString:
+			hi := fmt.Sprintf("mfl_strlen_cached(_ss%d)", id)
+			if ex.Hi != nil {
+				hi, err = g.expr(ex.Hi)
+				if err != nil {
+					return "", err
+				}
+			}
+			return fmt.Sprintf("({ const char* _ss%d = %s; mfl_substr(_ss%d, %s, %s); })", id, x, id, lo, hi), nil
+		case KBytes:
+			hi := fmt.Sprintf("_bb%d.len", id)
+			if ex.Hi != nil {
+				hi, err = g.expr(ex.Hi)
+				if err != nil {
+					return "", err
+				}
+			}
+			return fmt.Sprintf("({ mfl_bytes _bb%d = %s; mfl_bytes_sub(_bb%d, %s, %s); })", id, x, id, lo, hi), nil
+		}
 		hi := fmt.Sprintf("_sl%d.len", id)
 		if ex.Hi != nil {
 			hi, err = g.expr(ex.Hi)
