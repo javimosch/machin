@@ -281,6 +281,7 @@ zs := make([]int, 0, 100) // empty, room for 100 — append never reallocates
 xs = append(xs, 42)    // grow
 v := xs[0]             // index (0-based)
 xs[1] = 7              // assign element
+sub := xs[1:3]         // slice-range: always a fresh copy, bounds panic
 n := len(xs)           // length
 ys := sort(xs)         // ascending; returns a NEW slice
 zs := sort_by(xs, func(a, b) { return a > b })   // your own ordering
@@ -396,6 +397,9 @@ if has_prefix(f[1], "/users/") {
     id := substr(f[1], 7, len(f[1]))
 }
 ```
+
+`s[i:j]` (and `s[i:]`, `s[:j]`) works too — it is `substr` with the same
+bounds-clamped, fresh-copy semantics, so `s[0:1] == "@"` is a cheap prefix check.
 
 See `examples/complex/strings.mfl` and the HTTP router `examples/complex/router_api.mfl`.
 

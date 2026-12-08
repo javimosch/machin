@@ -252,6 +252,10 @@ startup (before `main`; at `_initialize` for a wasm reactor).
 - **Comparisons** yield `bool`; `&&`/`||` short-circuit.
 - **Indexing** `x[i]`: slice (by `int`) or map (by key); also map/slice
   assignment `x[i] = v`.
+- **Slice-range** `x[lo:hi]` (also `x[lo:]`, `x[:hi]`; `lo` defaults 0, `hi`
+  defaults `len(x)`): on a slice it always returns a fresh copy and panics on
+  out-of-range bounds; on a `string`/`bytes` it behaves like
+  `substr`/`bytes_sub` — bounds-clamped, fresh copy.
 - **Field access** `x.f` and assignment `x.f = v`.
 - **Calls** `f(args)`; a function value may also be called: `g()(x)`, `fs[i](x)`.
 - **Receive** `<-ch`.
