@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.151.0
+
+**Streaming file hashes, an atomic `rename`, and a `write_file_at` data-loss fix.**
+Found while building rafale, an aria2-style downloader that writes segments from
+several goroutines and verifies multi-GB files.
+
+Check before upgrading:
+
+- `rename`, `sha256_file`, `sha1_file`, `md5_file` and `md5_bytes` are now builtin
+  names. A function of your own with one of these names no longer compiles; rename it.
+
+Fixed (#816):
+
+- `write_file_at`: when several goroutines made the first write to a file that did
+  not exist yet, some writes were lost (84 of 2000 rounds in the repro). The create
+  path opened the file truncating; POSIX now uses `open(O_CREAT)` without truncation
+  plus `pwrite`. Windows keeps the old path.
+
+Added:
+
+- `rename(from, to)`: atomic on one filesystem, replaces an existing target; the
+  stage-then-swap primitive (#818).
+- `sha256_file(p)`, `sha1_file(p)`, `md5_file(p)`: a file's digest streamed in
+  constant memory, as lowercase hex (`""` if unreadable). `md5_bytes(b)` for
+  checking published md5 digests; not for security (#817).
+
 ## v0.150.0
 
 **`sock_reset`: end a TCP connection as a failure.** `close` ends it cleanly, so a
