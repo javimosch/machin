@@ -5387,6 +5387,41 @@ static void mfl_net_init(void) {}
 #define MFL_SOCK_READ(fd,b,n)  read((int)(fd), (b), (n))
 #define MFL_SOCK_WRITE(fd,b,n) write((int)(fd), (b), (n))
 #endif
+
+/* TLS connection handles (#824): tls_client_fd/tls_accept hand MFL an SSL*
+   with MFL_TLS_HBIT set, so the plain fd builtins (read/read_bytes/
+   read_bytes_exact/write/write_bytes/close/socket_timeout/peer_addr) can
+   tell a TLS conn from a socket fd and route it through the SSL* vtable the
+   TLS runtime fills in when it mints a handle. serve_tls then hands that
+   same value to a stream_response/hijack callback as conn, and the usual
+   conn I/O just works — SSE, chunked streams and WebSocket upgrades over
+   HTTPS need no TLS-aware callback code. Bit 62 sits above every canonical
+   user pointer (<= 56 bits) and far above any fd, so the tag cannot
+   collide; h > 0 keeps the -1/0 error sentinels on the fd path. The vtable
+   stays zeroed until a TLS handle exists — a program that never calls
+   tls_* pays one predictable branch per socket op and nothing else. */
+#define MFL_TLS_HBIT (((int64_t)1) << 62)
+#define MFL_TLS_UNTAG(h) ((h) & ~MFL_TLS_HBIT)
+static int mfl_is_tls_h(int64_t h) { return h > 0 && (h & MFL_TLS_HBIT) != 0; }
+typedef struct {
+    char* (*read_str)(int64_t);
+    mfl_bytes (*read_bytes)(int64_t);
+    mfl_bytes (*read_exact)(int64_t, int64_t);
+    int64_t (*write_str)(int64_t, const char*);
+    int64_t (*write_bytes)(int64_t, mfl_bytes);
+    int64_t (*close_h)(int64_t);
+    int64_t (*fd_of)(int64_t);
+} mfl_tls_io_vt;
+static mfl_tls_io_vt mfl_tls_io_v;
+/* the one place a conn is really closed: a tagged TLS handle hangs up its
+   SSL* (which also closes the underlying fd), anything else is a plain
+   closesocket. Used by close() and by the deferred close a blocked writer
+   leaves behind (#747). A tagged handle with no registered hook is leaked,
+   never closed as an fd — (int)fd would name an unrelated descriptor. */
+static void mfl_fd_close(int64_t fd) {
+    if (mfl_is_tls_h(fd)) { if (mfl_tls_io_v.close_h) mfl_tls_io_v.close_h(fd); }
+    else MFL_CLOSESOCK(fd);
+}
 `
 
 // resolverRuntime provides mfl_getaddrinfo/mfl_freeaddrinfo, the drop-in
@@ -6057,6 +6092,8 @@ static int64_t mfl_accept(int64_t fd) {
    client IP when not behind a proxy (behind one, prefer X-Forwarded-For). */
 static const char* mfl_peer_addr(int64_t fd) {
     if (mfl_rr_mode == 2) { size_t L; char* s = mfl_hexdec(mfl_io_pop(), &L); char* a = mfl_dup_arena(s, L); free(s); return a; }
+    /* a tagged TLS handle names its SSL*, not a socket: act on the fd under it */
+    if (mfl_is_tls_h(fd) && mfl_tls_io_v.fd_of) fd = mfl_tls_io_v.fd_of(fd);
     const char* out = "";
     struct sockaddr_storage ss; socklen_t sl = sizeof(ss);
     char host[64] = {0};
@@ -6071,6 +6108,9 @@ static const char* mfl_peer_addr(int64_t fd) {
    slow client can't park a connection forever. Returns 0 on success, -1 on error. */
 static int64_t mfl_socket_timeout(int64_t fd, int64_t ms) {
     if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
+    /* a tagged TLS handle names its SSL*, not a socket: the timeout lands on
+       the fd under it, which is what SSL_read/SSL_write actually block on */
+    if (mfl_is_tls_h(fd) && mfl_tls_io_v.fd_of) fd = mfl_tls_io_v.fd_of(fd);
 #ifdef _WIN32
     /* winsock SO_RCVTIMEO/SO_SNDTIMEO take a DWORD of milliseconds, not a timeval */
     DWORD tv = (DWORD)ms;
@@ -6329,6 +6369,12 @@ static char* mfl_read(int64_t fd) {
     /* a socket read is external input, like read_file/read_stdin — record the bytes so
        replay reproduces the exchange with no network (the trace is self-contained). */
     if (mfl_rr_mode == 2) { size_t L; char* s = mfl_hexdec(mfl_io_pop(), &L); char* a = mfl_dup_arena(s, L); free(s); return a; }
+    /* a tagged TLS handle reads through its SSL* (#824); never fall through to
+       MFL_SOCK_READ — (int)fd would name an unrelated descriptor. */
+    if (mfl_is_tls_h(fd)) {
+        if (mfl_tls_io_v.read_str) return mfl_tls_io_v.read_str(fd);
+        char* e = (char*)mfl_alloc(1); e[0] = 0; return e;
+    }
     char* buf = mfl_alloc(65536);
     mfl_dl_io_park(1);
     ssize_t n = MFL_SOCK_READ(fd, buf, 65535);
@@ -6348,6 +6394,10 @@ static mfl_bytes mfl_read_bytes(int64_t fd) {
         mfl_bytes b; b.data = (uint8_t*)mfl_alloc(L ? L : 1); b.len = (int64_t)L;
         if (L) memcpy(b.data, s, L); free(s); return b;
     }
+    if (mfl_is_tls_h(fd)) {   /* TLS conn (#824): route through the SSL* vtable */
+        if (mfl_tls_io_v.read_bytes) return mfl_tls_io_v.read_bytes(fd);
+        mfl_bytes e; e.data = (uint8_t*)mfl_alloc(1); e.len = 0; return e;
+    }
     mfl_bytes b; b.data = (uint8_t*)mfl_alloc(65536);
     mfl_dl_io_park(1);
     ssize_t n = MFL_SOCK_READ(fd, b.data, 65536);
@@ -6366,6 +6416,10 @@ static mfl_bytes mfl_read_bytes_exact(int64_t fd, int64_t n) {
         size_t L; char* s = mfl_hexdec(mfl_io_pop(), &L);
         mfl_bytes b; b.data = (uint8_t*)mfl_alloc(L ? L : 1); b.len = (int64_t)L;
         if (L) memcpy(b.data, s, L); free(s); return b;
+    }
+    if (mfl_is_tls_h(fd)) {   /* TLS conn (#824): route through the SSL* vtable */
+        if (mfl_tls_io_v.read_exact) return mfl_tls_io_v.read_exact(fd, n);
+        mfl_bytes e; e.data = (uint8_t*)mfl_alloc(1); e.len = 0; return e;
     }
     size_t want = n > 0 ? (size_t)n : 0, got = 0, cap = want < 65536 ? want : 65536;
     uint8_t* tmp = (uint8_t*)malloc(cap ? cap : 1);
@@ -6435,7 +6489,7 @@ static void mfl_wlock_release(mfl_wlock* l) {
     pthread_mutex_lock(&mfl_wlocks_mu);
     if (--l->refs == 0) {
         *mfl_wlock_slot(l->fd) = l->next;
-        if (mfl_wlock_closed(l)) MFL_CLOSESOCK(l->fd);   /* the deferred close() */
+        if (mfl_wlock_closed(l)) mfl_fd_close(l->fd);   /* the deferred close() */
         pthread_mutex_destroy(&l->mu);
         free(l);
     }
@@ -6447,13 +6501,23 @@ static void mfl_wlock_close(int64_t fd) {
     pthread_mutex_lock(&mfl_wlocks_mu);
     mfl_wlock* l = *mfl_wlock_slot(fd);
     if (l) __atomic_store_n(&l->closed, 1, __ATOMIC_SEQ_CST);
-    else MFL_CLOSESOCK(fd);
+    else mfl_fd_close(fd);
     pthread_mutex_unlock(&mfl_wlocks_mu);
 }
 /* a write is an output side-effect: replay records/returns the byte count but performs
    no real send (the fd is a recorded sentinel, so writing would EPIPE). */
 static int64_t mfl_write(int64_t fd, const char* s) {
     if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
+    /* a tagged TLS handle writes through its SSL* under the same per-conn
+       wlock (#824) — SSL* is not thread-safe, so the one-writer rule is not
+       optional here either. mfl_tls_write_str did the rr logging itself. */
+    if (mfl_is_tls_h(fd)) {
+        if (!mfl_tls_io_v.write_str) return -1;
+        mfl_wlock* l = mfl_wlock_acquire(fd);
+        int64_t r = mfl_wlock_closed(l) ? -1 : mfl_tls_io_v.write_str(fd, s);
+        mfl_wlock_release(l);
+        return r;
+    }
     mfl_wlock* l = mfl_wlock_acquire(fd);
     int64_t r = mfl_wlock_closed(l) ? -1 : (int64_t)MFL_SOCK_WRITE(fd, s, strlen(s));
     mfl_wlock_release(l);
@@ -6463,6 +6527,13 @@ static int64_t mfl_write(int64_t fd, const char* s) {
 /* write the exact bytes of a buffer to an fd (NUL-safe, for binary responses). */
 static int64_t mfl_write_bytes(int64_t fd, mfl_bytes b) {
     if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
+    if (mfl_is_tls_h(fd)) {   /* TLS conn (#824): same wlock, SSL* write loop */
+        if (!mfl_tls_io_v.write_bytes) return -1;
+        mfl_wlock* l = mfl_wlock_acquire(fd);
+        int64_t r = mfl_wlock_closed(l) ? -1 : mfl_tls_io_v.write_bytes(fd, b);
+        mfl_wlock_release(l);
+        return r;
+    }
     size_t off = 0;
     mfl_wlock* l = mfl_wlock_acquire(fd);
     while (off < (size_t)b.len && !mfl_wlock_closed(l)) {
@@ -6897,6 +6968,8 @@ extern const unsigned char mfl_ca_bundle_pem[];
 extern const unsigned long mfl_ca_bundle_pem_len;
 #endif
 
+static void mfl_tls_io_register(void);
+
 static SSL_CTX* mfl_ssl_ctx(void) {
     static SSL_CTX* ctx = NULL;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -6985,7 +7058,11 @@ static void mfl_tls_hangup(SSL* ssl) {
    fd on failure (caller owns it, e.g. to log/close/retry plaintext). */
 static int64_t mfl_tls_client_fd(int64_t fd, const char* host) {
     SSL* ssl = mfl_tls_handshake_client((int)fd, host, NULL);
-    return ssl ? (int64_t)(intptr_t)ssl : 0;
+    if (!ssl) return 0;
+    /* tag the handle so the plain fd builtins route it through the SSL* vtable
+       (#824); registered before the value can reach any conn builtin. */
+    mfl_tls_io_register();
+    return ((int64_t)(intptr_t)ssl) | MFL_TLS_HBIT;
 }
 
 /* tls_server_ctx/tls_accept: server-side TLS termination — serve_tls in
@@ -7009,7 +7086,8 @@ static int64_t mfl_tls_accept(int64_t ctxHandle, int64_t fd) {
     SSL* ssl = SSL_new(ctx);
     SSL_set_fd(ssl, (int)fd);
     if (SSL_accept(ssl) != 1) { SSL_free(ssl); if (mfl_rr_mode == 1) mfl_rr_io_log_i64(0); return 0; }
-    int64_t r = (int64_t)(intptr_t)ssl;
+    mfl_tls_io_register();
+    int64_t r = ((int64_t)(intptr_t)ssl) | MFL_TLS_HBIT;   /* tagged conn handle (#824) */
     if (mfl_rr_mode == 1) mfl_rr_io_log_i64(r);
     return r;
 }
@@ -7022,7 +7100,7 @@ static char* mfl_tls_read_str(int64_t h) {
     /* a TLS read is external input: record the plaintext chunk so replay reproduces it
        with no handshake, like mfl_read for raw sockets. */
     if (mfl_rr_mode == 2) { size_t L; char* s = mfl_hexdec(mfl_io_pop(), &L); char* a = mfl_dup_arena(s, L); free(s); return a; }
-    SSL* ssl = (SSL*)(intptr_t)h;
+    SSL* ssl = (SSL*)(intptr_t)MFL_TLS_UNTAG(h);
     char* buf = mfl_alloc(65536);
     int n = ssl ? SSL_read(ssl, buf, 65535) : 0;
     if (n < 0) n = 0;
@@ -7036,7 +7114,7 @@ static mfl_bytes mfl_tls_read_bytes_h(int64_t h) {
         mfl_bytes b; b.data = (uint8_t*)mfl_alloc(L ? L : 1); b.len = (int64_t)L;
         if (L) memcpy(b.data, s, L); free(s); return b;
     }
-    SSL* ssl = (SSL*)(intptr_t)h;
+    SSL* ssl = (SSL*)(intptr_t)MFL_TLS_UNTAG(h);
     mfl_bytes b; b.data = (uint8_t*)mfl_alloc(65536);
     int n = ssl ? SSL_read(ssl, b.data, 65536) : 0;
     if (n < 0) n = 0;
@@ -7046,14 +7124,14 @@ static mfl_bytes mfl_tls_read_bytes_h(int64_t h) {
 }
 static int64_t mfl_tls_write_str(int64_t h, const char* s) {
     if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
-    SSL* ssl = (SSL*)(intptr_t)h;
+    SSL* ssl = (SSL*)(intptr_t)MFL_TLS_UNTAG(h);
     int64_t r = ssl ? (int64_t)SSL_write(ssl, s, (int)strlen(s)) : -1;
     if (mfl_rr_mode == 1) mfl_rr_io_log_i64(r);
     return r;
 }
 static int64_t mfl_tls_write_bytes_h(int64_t h, mfl_bytes b) {
     if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
-    SSL* ssl = (SSL*)(intptr_t)h;
+    SSL* ssl = (SSL*)(intptr_t)MFL_TLS_UNTAG(h);
     if (!ssl) { if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
     size_t off = 0;
     while (off < (size_t)b.len) {
@@ -7066,7 +7144,57 @@ static int64_t mfl_tls_write_bytes_h(int64_t h, mfl_bytes b) {
 }
 /* close is a side-effect with a constant return; on replay just skip the real hangup (the
    handle is a recorded sentinel). No I/O-queue entry either way, so the queue stays balanced. */
-static int64_t mfl_tls_close_h(int64_t h) { if (mfl_rr_mode == 2) return 0; mfl_tls_hangup((SSL*)(intptr_t)h); return 0; }
+static int64_t mfl_tls_close_h(int64_t h) { if (mfl_rr_mode == 2) return 0; mfl_tls_hangup((SSL*)(intptr_t)MFL_TLS_UNTAG(h)); return 0; }
+
+/* read_bytes_exact over a tls handle — the same grow-until-n-or-EOF contract
+   as mfl_read_bytes_exact, read in <=64K SSL_read chunks (one record's worth
+   anyway). Reached through the conn dispatch when a stream/hijack callback
+   does read_bytes_exact(conn, n) on a serve_tls connection (#824). */
+static mfl_bytes mfl_tls_read_exact_h(int64_t h, int64_t n) {
+    if (mfl_rr_mode == 2) {
+        size_t L; char* s = mfl_hexdec(mfl_io_pop(), &L);
+        mfl_bytes b; b.data = (uint8_t*)mfl_alloc(L ? L : 1); b.len = (int64_t)L;
+        if (L) memcpy(b.data, s, L); free(s); return b;
+    }
+    SSL* ssl = (SSL*)(intptr_t)MFL_TLS_UNTAG(h);
+    size_t want = n > 0 ? (size_t)n : 0, got = 0, cap = want < 65536 ? want : 65536;
+    uint8_t* tmp = (uint8_t*)malloc(cap ? cap : 1);
+    while (tmp && got < want) {
+        if (got == cap) {
+            cap = cap > want / 2 ? want : cap * 2;
+            uint8_t* nt = (uint8_t*)realloc(tmp, cap);
+            if (!nt) { free(tmp); tmp = NULL; break; }
+            tmp = nt;
+        }
+        int chunk = cap - got > 65536 ? 65536 : (int)(cap - got);
+        int r = ssl ? SSL_read(ssl, tmp + got, chunk) : 0;
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    mfl_bytes b; b.len = (tmp && got == want) ? (int64_t)got : 0;
+    b.data = (uint8_t*)mfl_alloc(b.len ? (size_t)b.len : 1);
+    if (b.len) memcpy(b.data, tmp, (size_t)b.len);
+    free(tmp);
+    if (mfl_rr_mode == 1) mfl_rr_io_log_bytes((char*)b.data, (size_t)b.len);
+    return b;
+}
+/* the socket fd under a tls handle — socket_timeout/peer_addr act on it. */
+static int64_t mfl_tls_fd_of(int64_t h) {
+    SSL* ssl = (SSL*)(intptr_t)MFL_TLS_UNTAG(h);
+    return ssl ? (int64_t)SSL_get_fd(ssl) : -1;
+}
+/* publish the SSL* io vtable the plain fd builtins dispatch through (#824).
+   Called when a handle is minted, before the tagged value can reach a conn
+   builtin; assigning the same pointers again is harmless. */
+static void mfl_tls_io_register(void) {
+    mfl_tls_io_v.read_str = mfl_tls_read_str;
+    mfl_tls_io_v.read_bytes = mfl_tls_read_bytes_h;
+    mfl_tls_io_v.read_exact = mfl_tls_read_exact_h;
+    mfl_tls_io_v.write_str = mfl_tls_write_str;
+    mfl_tls_io_v.write_bytes = mfl_tls_write_bytes_h;
+    mfl_tls_io_v.close_h = mfl_tls_close_h;
+    mfl_tls_io_v.fd_of = mfl_tls_fd_of;
+}
 `
 
 // tlsRuntime is a minimal HTTPS/1.1 client built on tlsCoreRuntime. Emitted only

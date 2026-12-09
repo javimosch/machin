@@ -50,6 +50,7 @@ func handle(req) (res) {
             w := write(conn, "result " + str(d) + "\n")
         })
     }
+    if which == "hijack" { res = hijack(func(conn) { w := write(conn, "hijack[" + v + "]") }) }
 }
 `
 
@@ -137,12 +138,6 @@ func TestMachwebRefusesResponseHeadBreaks(t *testing.T) {
 				stderr.take()
 				got := get(which, v)
 				want := headRefusal
-				if secure && strings.HasPrefix(which, "s") && which != "status" && which != "sticky" {
-					if !strings.HasPrefix(got, "HTTP/1.1 501 ") {
-						t.Fatalf("%s %q over TLS: %q", which, v, got)
-					}
-					return
-				}
 				if got != want {
 					t.Fatalf("%s %q: got %q", which, v, got)
 				}
@@ -199,7 +194,11 @@ func TestMachwebRefusesResponseHeadBreaks(t *testing.T) {
 			if got := get("lines", "a\nb"); !strings.HasSuffix(got, "\r\n\r\n[]") {
 				t.Fatalf("cookie_lines of a refused response: %q", got)
 			}
-			if !secure {
+			// a hijack writes its own bytes — no HTTP head — over plain AND TLS conn
+			if got := get("hijack", "raw payload"); got != "hijack[raw payload]" {
+				t.Fatalf("hijack: got %q", got)
+			}
+			{
 				stderr.take()
 				_, body, _ := strings.Cut(get("sse", "a\r\nb\rc\nd"), "\r\n\r\n")
 				data := "data: a\ndata: b\ndata: c\ndata: d\n"
