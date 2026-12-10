@@ -5988,6 +5988,12 @@ const netRuntime = `/* networking: the low-level shape of Go's net package */
 #ifndef _WIN32
 #include <poll.h>
 #endif
+/* TCP_NODELAY is 1 on every TCP/IP stack; <netinet/tcp.h> is absent on
+   wasi-libc, so define it rather than depend on the header (#832). winsock2
+   already defines it for _WIN32. */
+#ifndef TCP_NODELAY
+#define TCP_NODELAY 1
+#endif
 /* TLS-aware connections (#824): tls_accept/tls_client_fd hand out an SSL* with
    the sign bit set, so a TLS handle can never be mistaken for a small positive
    fd (and fds/pointers never have it set). The fd builtins below dispatch on
@@ -6086,6 +6092,18 @@ static int64_t mfl_accept(int64_t fd) {
         exit(1);
     }
     int64_t r = accept((int)fd, NULL, NULL);
+    /* TCP_NODELAY on every accepted socket (#832): a response's small tail can
+       otherwise stall up to a delayed-ACK timeout behind Nagle once a conn is
+       kept alive. Unconditional like SO_REUSEADDR on listen — a server socket
+       wants low latency. */
+    if (r >= 0) {
+        int opt = 1;
+#ifdef _WIN32
+        setsockopt((SOCKET)r, IPPROTO_TCP, TCP_NODELAY, (const char*)&opt, sizeof(opt));
+#else
+        setsockopt((int)r, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
+#endif
+    }
     if (mfl_rr_mode == 1) mfl_rr_io_log_i64(r);
     return r;
 }
