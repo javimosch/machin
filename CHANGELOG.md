@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.152.0
+
+**A monotonic clock, streaming responses over `serve_tls`, and extern build flags on Windows.**
+
+Check before upgrading:
+
+- `mono_ns` is now a builtin name. A function of your own with that name no
+  longer compiles; rename it.
+
+Added:
+
+- `mono_ns()`: monotonic nanoseconds for measuring durations, with an
+  unspecified zero point; recorded and replayed like `now_ms` (#834).
+- `serve_tls` now supports `stream_response` and `hijack` (SSE, WebSocket
+  upgrades over HTTPS) with callbacks written for `serve`; the 501 is gone
+  (#824, #826).
+
+Fixed:
+
+- `--target windows` no longer drops extern `cflags`/`link`, and accepts
+  `--cflags`/`--ldflags` (#810).
+
+Docs: README lists recent projects; the native-speed benchmark now includes C
+and C++.
+
 ## v0.151.0
 
 **Streaming file hashes, an atomic `rename`, and a `write_file_at` data-loss fix.**
