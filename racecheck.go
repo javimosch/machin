@@ -924,7 +924,7 @@ func collectCallGraph(ss []Stmt, inLoop bool, normal *[]string, gos *[]goSite) {
 
 // machwebServeFuncs are the framework entry points whose func-valued handler
 // argument runs on a fresh goroutine per request (#647): serve/serve_on/
-// serve_on_quiet spawn `go machweb_handle(conn, handler)` per accepted
+// serve_on_quiet spawn `go machweb_conn(conn, handler)` per accepted
 // connection and serve_tls spawns `go machweb_accept_tls(...)`. A same-named
 // user function whose body contains no `go` is not a spawn site.
 var machwebServeFuncs = map[string]bool{

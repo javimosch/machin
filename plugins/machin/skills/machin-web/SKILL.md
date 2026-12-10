@@ -54,6 +54,14 @@ Response builders: `ok_text` · `ok_html` · `ok_json` · `ok_bytes(ctype, b)` �
 **`ok_wasm(b)`** · `created` · `bad_request` · `not_found`. Add any header with
 `with_header(res, name, value)` (e.g. `Content-Disposition` for a download filename).
 
+**Keep-alive.** `serve`, `serve_on` and `serve_tls` serve several requests per
+connection: 5 s idle timeout (`set_keep_alive(ms)`, 0 turns it off), 1000 requests
+per connection (`set_keep_alive_max(n)`). Each request runs in its own arena. The
+connection closes whenever the end of a request is unclear (chunked body, odd or
+repeated `Content-Length`). `machweb_handle` still serves one request, so a serial
+accept loop is not held up by an idle client. A client that reads until EOF must
+send `Connection: close`.
+
 **Response head checks.** machweb refuses rather than rewrites: CR or LF in the status,
 content type, location, a cookie or a header line answers a plain 500 and logs
 `machweb: response refused: <field>`. `set_cookie` also refuses `;` (and `=` in the

@@ -79,7 +79,7 @@ func headExchange(t *testing.T, c net.Conn, which, v string) string {
 	for _, b := range []byte(v) {
 		fmt.Fprintf(&enc, "%%%02X", b)
 	}
-	fmt.Fprintf(c, "GET /?c=%s&v=%s HTTP/1.1\r\nHost: x\r\n\r\n", which, enc.String())
+	fmt.Fprintf(c, "GET /?c=%s&v=%s HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", which, enc.String())
 	out, _ := io.ReadAll(c)
 	return string(out)
 }

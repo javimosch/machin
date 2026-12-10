@@ -6049,7 +6049,7 @@ static int64_t mfl_listen_on(const char* host, int64_t port) {
         fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (fd < 0) continue;
         int opt = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
-        if (bind(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0 && listen(fd, 64) == 0) break;
+        if (bind(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0 && listen(fd, SOMAXCONN) == 0) break;
         MFL_CLOSESOCK(fd); fd = -1;
     }
     mfl_freeaddrinfo(res);
@@ -6074,7 +6074,7 @@ static int64_t mfl_listen(int64_t port) {
         if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1);
         return -1;
     }
-    if (listen(fd, 64) < 0) {
+    if (listen(fd, SOMAXCONN) < 0) {
         perror("listen"); MFL_CLOSESOCK(fd);
         if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1);
         return -1;
