@@ -27,8 +27,8 @@ type Response struct {
     location string    // Location header (set by redirect); empty for most responses
     extra   []string   // extra header lines "Name: value" (added via with_header), e.g. Content-Disposition
     is_stream int      // 1 = a streaming response: ignore body/bin, call stream(conn) instead
-    is_hijack int      // 1 = hand the raw socket to stream(conn) with NO response written (protocol upgrade, e.g. WebSocket)
-    stream  func       // func(conn): writes the body incrementally over a long-lived socket (SSE / chunked / hijack)
+    is_hijack int      // 1 = hand the raw connection to stream(conn) with NO response written (protocol upgrade, e.g. WebSocket)
+    stream  func       // func(conn): writes the body incrementally over a long-lived conn (SSE / chunked / hijack); conn is an fd under serve and a TLS handle under serve_tls — read/write/read_bytes/write_bytes/read_bytes_exact/close/socket_timeout/peer_addr work on it either way
     refused string     // set by a helper that rejected an argument; machweb then answers 500 (see "response head checks")
 }
 
@@ -721,12 +721,10 @@ func serve(port, handler) {
 //
 // serve_tls is `serve`, but the process terminates HTTPS itself via tls_server_ctx
 // / tls_accept (issue #260) instead of expecting nginx/Caddy/Traefik in front of
-// it. res.is_hijack (protocol upgrades, e.g. a raw WebSocket handoff) and
-// res.is_stream (SSE) work here too (#824): the value handed to the stream fn
-// as `conn` is the TLS handle, and the usual conn builtins (read, read_bytes,
-// read_bytes_exact, write, write_bytes, close, socket_timeout, peer_addr)
-// detect it and route through SSL — so a callback written for `serve` works
-// unchanged over `serve_tls`.
+// it. res.is_hijack and res.is_stream work here exactly as over serve (#824): a
+// tls handle doubles as the conn — read/write/read_bytes/write_bytes/
+// read_bytes_exact/close/socket_timeout/peer_addr on it run over TLS — so the
+// stream/hijack callback needs no TLS-aware variant.
 
 // read_request_bytes_tls is read_request_bytes, over a tls handle instead of a
 // raw fd.
@@ -765,11 +763,10 @@ func machweb_handle_tls(fd, tls, handler) {
     }
     res := handler(req)
     if res.is_hijack == 1 {
-        // protocol upgrade: hand over the conn, write no HTTP response of our
-        // own. conn is the TLS handle — the conn builtins route it through
-        // SSL (#824), so a hijack callback written for `serve` works as-is.
+        // protocol upgrade: hand over the conn, write no HTTP response of our own.
+        // The tls handle IS the conn here — the callback's read/write run over TLS.
         res.stream(tls)
-        close(tls)
+        tls_close(tls)
         return
     }
     why := response_refusal(res)
@@ -781,13 +778,13 @@ func machweb_handle_tls(fd, tls, handler) {
         return
     }
     if res.is_stream == 1 {
-        // streaming body: write the headers (no Content-Length), then let the
-        // handler write events over the open conn — same shape as machweb_handle.
+        // streaming body: write the headers (no Content-Length), then let the handler
+        // write events over the open conn. Same shape as machweb_handle's stream path.
         shead := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\n" + cookie_lines(res) + "Connection: close\r\n\r\n"
         tls_write(tls, shead)
         if machweb_access_log == 1 { access_log(req, res.status + " (stream)", 0, now_ms() - started) }
         res.stream(tls)
-        close(tls)
+        tls_close(tls)
         return
     }
     nbytes := 0
