@@ -720,6 +720,12 @@ var machweb_access_log    = 0    // 1 = one JSON access-log line per request on 
 var machweb_max_body      = 0    // > 0 = reject a request body larger than N bytes (413)
 var machweb_read_timeout  = 0    // > 0 = cap a slow client's request read at N ms (anti slow-loris)
 
+// Keep-alive is on in serve/serve_on/serve_tls. set_keep_alive(0) turns it off.
+var machweb_keep_alive_ms  = 5000  // how long an idle connection is held open
+var machweb_keep_alive_max = 1000  // requests served on one connection
+
+func set_keep_alive(ms)    { machweb_keep_alive_ms = ms }
+func set_keep_alive_max(n) { machweb_keep_alive_max = n }
 func set_trust_proxy(n)    { machweb_trust_proxy = n }
 func set_secure_cookies(n) { machweb_secure_cookies = n }
 func set_access_log(n)     { machweb_access_log = n }
@@ -830,36 +836,41 @@ func read_request_bytes(conn) (raw) {
         // (no buffering, no OOM) rather than draining megabytes off the socket.
         if machweb_max_body == 0 || clen <= machweb_max_body {
             body_start := sep + 4
-            // Same quadratic trap as read_request, in bytes: merge the chunks
-            // pairwise (each pass halves the count) so the total copying is
-            // O(n log n) instead of O(n^2). bytes has no join().
-            have := len(raw) - body_start
-            if have < clen {
-                parts := []bytes{}
-                parts = append(parts, raw)
-                while have < clen {
-                    chunk := read_bytes(conn)
-                    if len(chunk) == 0 { break } // connection closed early (or read timeout)
-                    parts = append(parts, chunk)
-                    have = have + len(chunk)
-                }
-                while len(parts) > 1 {
-                    merged := []bytes{}
-                    i := 0
-                    while i < len(parts) {
-                        if i + 1 < len(parts) {
-                            merged = append(merged, bytes_concat(parts[i], parts[i+1]))
-                        } else {
-                            merged = append(merged, parts[i])
-                        }
-                        i = i + 2
-                    }
-                    parts = merged
-                }
-                raw = parts[0]
-            }
+            raw = machweb_read_until(conn, raw, body_start + clen)
         }
     }
+}
+
+// machweb_read_until reads from conn until raw holds n bytes, or the peer stops.
+func machweb_read_until(conn, start, n) (raw) {
+    raw = start
+    have := len(raw)
+    if have >= n { return }
+    // Same quadratic trap as read_request, in bytes: merge the chunks
+    // pairwise (each pass halves the count) so the total copying is
+    // O(n log n) instead of O(n^2). bytes has no join().
+    parts := []bytes{}
+    parts = append(parts, raw)
+    while have < n {
+        chunk := read_bytes(conn)
+        if len(chunk) == 0 { break } // connection closed early (or read timeout)
+        parts = append(parts, chunk)
+        have = have + len(chunk)
+    }
+    while len(parts) > 1 {
+        merged := []bytes{}
+        i := 0
+        while i < len(parts) {
+            if i + 1 < len(parts) {
+                merged = append(merged, bytes_concat(parts[i], parts[i+1]))
+            } else {
+                merged = append(merged, parts[i])
+            }
+            i = i + 2
+        }
+        parts = merged
+    }
+    raw = parts[0]
 }
 
 // parse_request_bytes builds a Request from raw request bytes, keeping the body as
@@ -890,24 +901,13 @@ func access_log(req, status, bytes_out, ms) {
     w := write(2, line)
 }
 
-func machweb_handle(conn, handler) {
-    started := now_ms()
-    if machweb_read_timeout > 0 { t := socket_timeout(conn, machweb_read_timeout) }   // anti slow-loris
-    raw := read_request_bytes(conn)
-    req := parse_request_bytes(raw)
-    req.remote = peer_addr(conn)
-    // reject an over-cap body before dispatching (read_request_bytes stopped buffering it)
-    if machweb_max_body > 0 && parse_int(header(req, "content-length")) > machweb_max_body {
-        body := "request body exceeds the limit"
-        out := "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\nContent-Length: " + str(len(body)) + "\r\nConnection: close\r\n\r\n" + body
-        write(conn, out)
-        close(conn)
-        if machweb_access_log == 1 { access_log(req, "413 Payload Too Large", len(body), now_ms() - started) }
-        return
-    }
-    res := handler(req)
+// machweb_respond writes res for req on conn (a socket or a TLS handle).
+// keep == 1 asks to leave the connection open; the result says whether it still
+// is (0: it has been closed).
+func machweb_respond(conn, req, res, keep, started) (kept) {
+    kept = 0
     if res.is_hijack == 1 {
-        // protocol upgrade: hand over the raw socket, write no HTTP response of our own.
+        // protocol upgrade: hand over the raw conn, write no HTTP response of our own.
         res.stream(conn)
         close(conn)
         return
@@ -920,16 +920,29 @@ func machweb_handle(conn, handler) {
         if machweb_access_log == 1 { access_log(req, "500 Internal Server Error", 21, now_ms() - started) }
         return
     }
+    // a handler that sets its own framing or Connection header ends the connection
+    own := 0
+    for _, e := range res.extra {
+        le := to_lower(e)
+        if has_prefix(le, "connection:") { own = 1  keep = 0 }
+        if has_prefix(le, "content-length:") || has_prefix(le, "transfer-encoding:") { keep = 0 }
+    }
+    conn_line := ""
+    if keep == 0 && own == 0 { conn_line = "Connection: close\r\n" }
+    // a matching If-None-Match: the 304/412 has no body, so the conn can stay
     pre, pstatus := etag_precondition(req, res)
     if pre != "" {
-        write(conn, pre)
-        close(conn)
+        tail := "Connection: close\r\n\r\n"
+        if keep == 1 && has_suffix(pre, tail) { pre = substr(pre, 0, len(pre) - len(tail)) + "\r\n" }
+        if write(conn, pre) != len(pre) { keep = 0 }
+        if keep == 0 { close(conn) }
+        kept = keep
         if machweb_access_log == 1 { access_log(req, pstatus, 0, now_ms() - started) }
         return
     }
     if res.is_stream == 1 {
         // streaming body: write the headers (no Content-Length), then let the handler
-        // write events over the open socket. X-Accel-Buffering disables nginx buffering.
+        // write events over the open conn. X-Accel-Buffering disables nginx buffering.
         shead := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\n" + cookie_lines(res) + "Connection: close\r\n\r\n"
         write(conn, shead)
         if machweb_access_log == 1 { access_log(req, res.status + " (stream)", 0, now_ms() - started) }
@@ -937,21 +950,155 @@ func machweb_handle(conn, handler) {
         close(conn)
         return
     }
-    nbytes := 0
-    if res.is_bin == 1 {
-        // binary body: ONE gathered write — headers + raw bytes (NUL-safe) in a
-        // single send, so the small tail can't stall behind Nagle + delayed ACK
-        // once keep-alive lands (#832). bytes_concat copies the body once.
-        head := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nContent-Length: " + str(len(res.bin)) + "\r\n" + cookie_lines(res) + "Connection: close\r\n\r\n"
-        write_bytes(conn, bytes_concat(bytes(head), res.bin))
-        nbytes = len(res.bin)
+    nbytes := len(res.body)
+    if res.is_bin == 1 { nbytes = len(res.bin) }
+    head := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nContent-Length: " + str(nbytes) + "\r\n" + cookie_lines(res) + conn_line + "\r\n"
+    // these never carry a body; sending one would desync a reused connection
+    nobody := 0
+    if req.method == "HEAD" || has_prefix(res.status, "204") || has_prefix(res.status, "304") { nobody = 1  nbytes = 0 }
+    // one write for head and body; a short write ends the connection
+    sent := 0
+    want := 0
+    if res.is_bin == 1 && nobody == 0 {
+        out := bytes_concat(bytes(head), res.bin)
+        want = len(out)
+        sent = write_bytes(conn, out)
     } else {
-        out := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nContent-Length: " + str(len(res.body)) + "\r\n" + cookie_lines(res) + "Connection: close\r\n\r\n" + res.body
-        write(conn, out)
-        nbytes = len(res.body)
+        text := head
+        if nobody == 0 { text = head + res.body }
+        want = len(text)
+        sent = write(conn, text)
     }
-    close(conn)
+    if sent != want { keep = 0 }
+    if keep == 0 { close(conn) }
+    kept = keep
     if machweb_access_log == 1 { access_log(req, res.status, nbytes, now_ms() - started) }
+}
+
+// machweb_too_large answers 413 and closes.
+func machweb_too_large(conn, req, started) {
+    body := "request body exceeds the limit"
+    out := "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\nContent-Length: " + str(len(body)) + "\r\nConnection: close\r\n\r\n" + body
+    write(conn, out)
+    close(conn)
+    if machweb_access_log == 1 { access_log(req, "413 Payload Too Large", len(body), now_ms() - started) }
+}
+
+// machweb_handle serves exactly one request on conn and closes it. The serve
+// functions use machweb_conn, which can serve several.
+func machweb_handle(conn, handler) {
+    started := now_ms()
+    if machweb_read_timeout > 0 { t := socket_timeout(conn, machweb_read_timeout) }   // anti slow-loris
+    raw := read_request_bytes(conn)
+    req := parse_request_bytes(raw)
+    req.remote = peer_addr(conn)
+    // reject an over-cap body before dispatching (read_request_bytes stopped buffering it)
+    if machweb_max_body > 0 && parse_int(header(req, "content-length")) > machweb_max_body {
+        machweb_too_large(conn, req, started)
+        return
+    }
+    res := handler(req)
+    k := machweb_respond(conn, req, res, 0, started)
+}
+
+// ---- keep-alive ----
+
+// machweb_framing reads a header block strictly, to decide where a request ends.
+// reuse == 0 when the connection must not carry another request: not HTTP/1.1,
+// "Connection: close", Transfer-Encoding (not decoded here), a bare LF, or a
+// Content-Length that is malformed or repeated. Guessing at any of these would
+// let one request smuggle the next.
+func machweb_framing(head) (clen, reuse) {
+    clen = 0
+    reuse = 1
+    seen := 0
+    lines := split(head, "\r\n")
+    if !has_suffix(lines[0], " HTTP/1.1") { reuse = 0 }
+    for i, line := range lines {
+        if contains(line, "\n") || contains(line, "\r") { reuse = 0 }
+        if i == 0 { continue }
+        ci := index(line, ":")
+        if ci <= 0 { reuse = 0  continue }
+        name := to_lower(substr(line, 0, ci))
+        val := trim(substr(line, ci + 1, len(line)))
+        if name != trim(name) { reuse = 0  name = trim(name) }
+        if name == "transfer-encoding" { reuse = 0 }
+        if name == "connection" && contains(to_lower(val), "close") { reuse = 0 }
+        if name == "content-length" {
+            if seen == 1 || val == "" || len(val) > 15 { reuse = 0 }
+            j := 0
+            while j < len(val) {
+                if !contains("0123456789", charat(val, j)) { reuse = 0 }
+                j = j + 1
+            }
+            seen = 1
+            clen = parse_int(val)
+            if clen < 0 { clen = 0  reuse = 0 }
+        }
+    }
+}
+
+// machweb_next serves the next request on conn. buf holds bytes already read past
+// the previous one; rest returns the same for the next call. keep == 0 means the
+// conn has been closed.
+func machweb_next(conn, handler, buf, served) (keep, rest) {
+    keep = 0
+    rest = bytes("")
+    raw := buf
+    // between requests, wait at most the idle timeout
+    limit := machweb_read_timeout
+    if served > 0 && limit == 0 { limit = machweb_keep_alive_ms }
+    if served > 0 && len(raw) == 0 { t := socket_timeout(conn, machweb_keep_alive_ms) }
+    if served == 0 && machweb_read_timeout > 0 { t := socket_timeout(conn, machweb_read_timeout) }
+    sep := bytes_index(raw, bytes("\r\n\r\n"), 0)
+    reads := 0
+    while sep < 0 {
+        chunk := read_bytes(conn)
+        // closed, timed out, or a header block too big or too fragmented
+        if len(chunk) == 0 || reads >= 256 || len(raw) > 65536 { close(conn)  return }
+        if served > 0 && reads == 0 { t := socket_timeout(conn, limit) }
+        reads = reads + 1
+        raw = bytes_concat(raw, chunk)
+        sep = bytes_index(raw, bytes("\r\n\r\n"), 0)
+    }
+    started := now_ms()
+    clen, reuse := machweb_framing(bytes_str(bytes_sub(raw, 0, sep)))
+    if machweb_max_body > 0 && clen > machweb_max_body {
+        req := parse_request_bytes(raw)
+        req.remote = peer_addr(conn)
+        machweb_too_large(conn, req, started)
+        return
+    }
+    end := sep + 4 + clen
+    raw = machweb_read_until(conn, raw, end)
+    if len(raw) < end { reuse = 0 }
+    if reuse == 1 && len(raw) > end {
+        rest = bytes_sub(raw, end, len(raw))
+        raw = bytes_sub(raw, 0, end)
+    }
+    // the handler and any stream run with the caller's own timeout (0 = none)
+    if served > 0 { t := socket_timeout(conn, machweb_read_timeout) }
+    req := parse_request_bytes(raw)
+    req.remote = peer_addr(conn)
+    res := handler(req)
+    if served + 1 >= machweb_keep_alive_max || machweb_keep_alive_ms <= 0 { reuse = 0 }
+    keep = machweb_respond(conn, req, res, reuse, started)
+}
+
+// machweb_conn serves requests on one conn until it closes. Each request runs in
+// its own arena, so a long-lived connection does not retain memory.
+func machweb_conn(conn, handler) {
+    buf := bytes("")
+    served := 0
+    keep := 1
+    while keep == 1 {
+        arena {
+            k, rest := machweb_next(conn, handler, buf, served)
+            keep = k
+            buf = escape(rest)
+        }
+        served = served + 1
+    }
 }
 
 // serve runs the HTTP server. Each connection is handled in its own goroutine.
@@ -975,7 +1122,7 @@ func serve_on(host, port, handler) {
     flush()
     for {
         conn := accept(server)
-        go machweb_handle(conn, handler)
+        go machweb_conn(conn, handler)
     }
 }
 
@@ -991,7 +1138,7 @@ func serve_on_quiet(host, port, handler) {
     }
     for {
         conn := accept(server)
-        go machweb_handle(conn, handler)
+        go machweb_conn(conn, handler)
     }
 }
 
@@ -1005,7 +1152,7 @@ func serve(port, handler) {
     flush() // otherwise this line never reaches a log file/pipe (nohup, systemd, Docker) — see the stdout-buffering gotcha
     for {
         conn := accept(server)
-        go machweb_handle(conn, handler)
+        go machweb_conn(conn, handler)
     }
 }
 
@@ -1046,59 +1193,11 @@ func machweb_handle_tls(fd, tls, handler) {
     req := parse_request_bytes(raw)
     req.remote = peer_addr(fd)
     if machweb_max_body > 0 && parse_int(header(req, "content-length")) > machweb_max_body {
-        body := "request body exceeds the limit"
-        out := "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\nContent-Length: " + str(len(body)) + "\r\nConnection: close\r\n\r\n" + body
-        tls_write(tls, out)
-        tls_close(tls)
-        if machweb_access_log == 1 { access_log(req, "413 Payload Too Large", len(body), now_ms() - started) }
+        machweb_too_large(tls, req, started)
         return
     }
     res := handler(req)
-    if res.is_hijack == 1 {
-        // protocol upgrade: hand over the conn, write no HTTP response of our own.
-        // The tls handle IS the conn here — the callback's read/write run over TLS.
-        res.stream(tls)
-        tls_close(tls)
-        return
-    }
-    why := response_refusal(res)
-    if why != "" {
-        log_refusal(why)
-        tls_write(tls, refusal_response())
-        tls_close(tls)
-        if machweb_access_log == 1 { access_log(req, "500 Internal Server Error", 21, now_ms() - started) }
-        return
-    }
-    pre, pstatus := etag_precondition(req, res)
-    if pre != "" {
-        tls_write(tls, pre)
-        tls_close(tls)
-        if machweb_access_log == 1 { access_log(req, pstatus, 0, now_ms() - started) }
-        return
-    }
-    if res.is_stream == 1 {
-        // streaming body: write the headers (no Content-Length), then let the handler
-        // write events over the open conn. Same shape as machweb_handle's stream path.
-        shead := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\n" + cookie_lines(res) + "Connection: close\r\n\r\n"
-        tls_write(tls, shead)
-        if machweb_access_log == 1 { access_log(req, res.status + " (stream)", 0, now_ms() - started) }
-        res.stream(tls)
-        tls_close(tls)
-        return
-    }
-    nbytes := 0
-    if res.is_bin == 1 {
-        // same single gathered write as machweb_handle (#832).
-        head := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nContent-Length: " + str(len(res.bin)) + "\r\n" + cookie_lines(res) + "Connection: close\r\n\r\n"
-        tls_write_bytes(tls, bytes_concat(bytes(head), res.bin))
-        nbytes = len(res.bin)
-    } else {
-        out := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nContent-Length: " + str(len(res.body)) + "\r\n" + cookie_lines(res) + "Connection: close\r\n\r\n" + res.body
-        tls_write(tls, out)
-        nbytes = len(res.body)
-    }
-    tls_close(tls)
-    if machweb_access_log == 1 { access_log(req, res.status, nbytes, now_ms() - started) }
+    k := machweb_respond(tls, req, res, 0, started)
 }
 
 // machweb_accept_tls completes the server-side handshake for one connection,
@@ -1111,7 +1210,7 @@ func machweb_accept_tls(ctx, fd, handler) {
         close(fd)
         return
     }
-    machweb_handle_tls(fd, tls, handler)
+    machweb_conn(tls, handler)
 }
 
 // serve_tls runs the HTTPS server directly — no reverse proxy needed. certfile/

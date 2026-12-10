@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+Check before upgrading: `serve`, `serve_on` and `serve_tls` now keep HTTP/1.1
+connections open. A client that reads until EOF without sending
+`Connection: close` waits for the 5 s idle timeout. `set_keep_alive(0)` restores
+one request per connection.
+
+- machweb: HTTP keep-alive, with `set_keep_alive` and `set_keep_alive_max` (#830).
+  HEAD, 204 and 304 send no body; a 304 or 412 keeps the connection open.
+- `listen` / `listen_on` use `SOMAXCONN` instead of a backlog of 64 (#831).
+
 ## v0.152.0
 
 **A monotonic clock, streaming responses over `serve_tls`, and extern build flags on Windows.**
