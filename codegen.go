@@ -4744,6 +4744,15 @@ static int64_t mfl_now_ms(void) {
     if (mfl_rr_mode == 1) mfl_rr_io_log_i64(v);
     return v;
 }
+/* monotonic, for measuring durations; the zero point is unspecified. Recorded
+   like now_ms so a replay sees the same durations. */
+static int64_t mfl_mono_ns(void) {
+    if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t v = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+    if (mfl_rr_mode == 1) mfl_rr_io_log_i64(v);
+    return v;
+}
 /* decompose a Unix timestamp (local time) into
    [year, month(1-12), day(1-31), hour, minute, second, weekday(0=Sun), yearday(1-366)] */
 static mfl_slice mfl_time_fields(int64_t unix) {
@@ -12993,6 +13002,8 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 		return "mfl_now()", nil
 	case "now_ms":
 		return "mfl_now_ms()", nil
+	case "mono_ns":
+		return "mfl_mono_ns()", nil
 	case "time_fields":
 		return fmt.Sprintf("mfl_time_fields(%s)", args[0]), nil
 	case "time_format":
