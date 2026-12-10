@@ -26,6 +26,7 @@ type Response struct {
     cookies []string   // Set-Cookie values (added via set_cookie); empty for most responses
     location string    // Location header (set by redirect); empty for most responses
     extra   []string   // extra header lines "Name: value" (added via with_header), e.g. Content-Disposition
+    etag    string     // strong validator for conditional requests (set via with_etag); "" = none
     is_stream int      // 1 = a streaming response: ignore body/bin, call stream(conn) instead
     is_hijack int      // 1 = hand the raw connection to stream(conn) with NO response written (protocol upgrade, e.g. WebSocket)
     stream  func       // func(conn): writes the body incrementally over a long-lived conn (SSE / chunked / hijack); conn is an fd under serve and a TLS handle under serve_tls — read/write/read_bytes/write_bytes/read_bytes_exact/close/socket_timeout/peer_addr work on it either way
@@ -135,6 +136,289 @@ func ok_bytes(ctype, b) (r) {
 // ok_wasm serves a WebAssembly module with the correct content type, so a single
 // machin binary can ship both its SSR HTML and its own .wasm SPA bundle.
 func ok_wasm(b) (r) { r = ok_bytes("application/wasm", b) }
+
+// ---- ETag / conditional requests (opt-in) ----
+//
+// An ETag is a validator for "the representation has not changed": the server
+// tags a response, the client echoes the tag in If-None-Match on its next
+// request, and machweb answers 304 Not Modified (GET/HEAD) or 412 Precondition
+// Failed (any other method) with no body — the client reuses what it has.
+// Both serve and serve_tls honour it; nothing is sent unless a handler opts in.
+//
+//   tag := etag(body)                     // strong tag for text (SHA-256 hex)
+//   tag := etag_bytes(bin)                // ... or for an ok_bytes body
+//   return with_etag(ok_html(body), tag)
+//
+// with_etag alone is enough — machweb checks If-None-Match itself. For the
+// cheaper early-out (skip building the body at all), test first and return
+// not_modified(tag) on a hit:
+//
+//   tag := page_version()                 // cheap: a counter, an mtime, ...
+//   if if_none_match(req, tag) == 1 && (req.method == "GET" || req.method == "HEAD") {
+//       return not_modified(tag)
+//   }
+//   return with_etag(ok_html(render(req)), tag)
+//
+// ETag values are the BARE opaque tag — no quotes, with_etag adds them. A CR,
+// LF or '"' in a tag refuses the response like any other bad head value.
+
+// etag derives a strong validator for text content: its SHA-256 hex digest.
+func etag(content) (t) { t = sha256(content) }
+
+// etag_bytes is the binary-safe variant of etag, for an ok_bytes body.
+func etag_bytes(b) (t) { t = to_hex(sha256_bytes(b)) }
+
+// etag_token_match reports whether one If-None-Match list member matches tag
+// under weak comparison (RFC 9110): an optional W/ prefix and the quoting are
+// ignored, and "*" matches any current representation.
+func etag_token_match(tok, tag) (hit) {
+    hit = 0
+    tok = trim(tok)
+    if tok == "*" { hit = 1  return }
+    if has_prefix(tok, "W/") { tok = substr(tok, 2, len(tok)) }
+    n := len(tok)
+    if n >= 2 && charat(tok, 0) == "\"" && charat(tok, n - 1) == "\"" {
+        tok = substr(tok, 1, n - 1)
+    }
+    if tok == tag { hit = 1 }
+}
+
+// if_none_match reports whether the request's If-None-Match header matches tag.
+func if_none_match(req, tag) (hit) {
+    hit = 0
+    for _, tok := range split(header(req, "if-none-match"), ",") {
+        if etag_token_match(tok, tag) == 1 { hit = 1  return }
+    }
+}
+
+// with_etag marks res with a strong ETag (the bare opaque tag — quotes are
+// added for you). machweb then answers 304 Not Modified when the request's
+// If-None-Match matches on GET/HEAD, 412 Precondition Failed on other methods,
+// and a matching If-None-Match short-circuits even a streaming response. A CR,
+// LF or '"' in tag refuses the response. Call it once — a second call appends
+// a second ETag header.
+func with_etag(res, tag) (r) {
+    r = res
+    if head_breaks(tag) == 1 || contains(tag, "\"") { r.refused = "with_etag"  return }
+    r.etag = tag
+    r.extra = append(r.extra, "ETag: \"" + tag + "\"")
+}
+
+// not_modified is the explicit 304 for the early-out pattern: when a cheap tag
+// (a version counter, a hash you already had) says the client is current,
+// return this instead of rendering the body. Pair it with if_none_match so it
+// only answers hits — returned unconditionally it still goes out as a 304.
+func not_modified(tag) (r) {
+    r = Response{status: "304 Not Modified", ctype: "text/plain", body: ""}
+    r = with_etag(r, tag)
+}
+
+// etag_precondition builds the head for a conditional response, or "" when the
+// request's If-None-Match does not match res.etag. GET/HEAD get a 304 (no
+// body); other methods get a 412 — RFC 9110's If-None-Match rule. The head
+// carries the usual cookie_lines block, so the ETag and any Cache-Control
+// survive the 304.
+func etag_precondition(req, res) (head, status) {
+    head = ""
+    status = ""
+    if res.etag == "" { return }
+    if if_none_match(req, res.etag) == 0 { return }
+    m := to_lower(req.method)
+    if m == "get" || m == "head" {
+        status = "304 Not Modified"
+        head = "HTTP/1.1 304 Not Modified\r\n" + cookie_lines(res) + "Connection: close\r\n\r\n"
+    } else {
+        status = "412 Precondition Failed"
+        head = "HTTP/1.1 412 Precondition Failed\r\n" + cookie_lines(res) + "Content-Length: 0\r\nConnection: close\r\n\r\n"
+    }
+}
+
+// ---- opt-in in-memory response cache ----
+//
+// A tiny cache for rendered responses with EXPLICIT invalidation — entries
+// never expire on their own. It covers the "unchanged page" case from the
+// server side: cache_lookup skips the render entirely, and a stored ETag still
+// lets machweb answer 304 on top.
+//
+//   cache_init(128)        // ONCE in main(), before serve(); max <= 0 = unlimited
+//   ...
+//   func handler(req) {
+//       key := cache_key(req)                    // "METHOD /path?query"
+//       res, ok := cache_lookup(key)
+//       if ok == 1 { return res }
+//       res = render(req)
+//       cache_store(key, res)
+//       return res
+//   }
+//   // the data changed?  cache_invalidate(key)  or  cache_clear()
+//
+// Concurrency: machweb runs each request on its own goroutine and MFL maps are
+// not internally locked, so the map lives behind a single actor goroutine —
+// every helper is a request/reply round-trip over machweb_cache_req (the hub
+// pattern), and stored entries are promoted into the main arena when written,
+// so they outlive both the request goroutine and the actor's per-op
+// arena_reset(). cache_store refuses stream/hijack responses and any response
+// that would fail the head checks; at the cap, NEW keys are refused while
+// existing keys still update. Forgetting cache_init() leaves helpers blocked
+// on a reply that never comes — the deadlock detector reports it.
+
+// CacheEntry is the stored form of a Response. Every field is a scalar, bytes
+// or string — cookies/extra are joined with "\n", a byte a header value can
+// never contain — so it crosses the request channel in the fast string-marshal
+// mode with no JSON round-trip. The ce_ prefix keeps every field name unique
+// across the module's structs: machin's surface check infers a free param's
+// struct from a field name only when exactly one struct declares it, and a
+// name shared with Response would make res.status-style accesses ambiguous.
+type CacheEntry struct {
+    ce_status   string
+    ce_ctype    string
+    ce_body     string
+    ce_bin      bytes
+    ce_is_bin   int
+    ce_etag     string
+    ce_location string
+    ce_cookies  string
+    ce_extra    string
+}
+
+// CacheReply is the actor's answer; found == 1 carries entry.
+type CacheReply struct {
+    found int
+    entry CacheEntry
+}
+
+var machweb_cache_req = make(chan func)
+var machweb_cache_map = make(map[string]CacheEntry)
+var machweb_cache_cap = 0
+
+// cache_actor owns machweb_cache_map. It runs forever; arena_reset() each
+// iteration returns the per-op temporaries while the stored entries (promoted
+// into the main arena at store time) and the malloc-backed map are unaffected.
+func cache_actor() {
+    for {
+        arena_reset()
+        op := <-machweb_cache_req
+        op()
+    }
+}
+
+// cache_init starts the cache actor — call it ONCE in main() before serve().
+// max <= 0 means unlimited entries; at the cap new keys are refused while
+// existing keys still update.
+func cache_init(max) {
+    machweb_cache_cap = max
+    go cache_actor()
+}
+
+// cache_key is the default cache key: "METHOD /path?query" (req.path already
+// carries the query string). Use your own key for finer control — a
+// canonicalized path, or a page id shared across routes.
+func cache_key(req) (k) { k = req.method + " " + req.path }
+
+// cache_lines splits a stored "\n"-joined header-line block back into a slice;
+// "" stays an empty slice (an empty extra entry would itself be refused).
+func cache_lines(s) (out) {
+    out = []string{}
+    if s != "" { out = split(s, "\n") }
+}
+
+func cache_entry_of(res) (e) {
+    e = CacheEntry{ce_status: res.status, ce_ctype: res.ctype, ce_body: res.body, ce_bin: res.bin, ce_is_bin: res.is_bin, ce_etag: res.etag, ce_location: res.location, ce_cookies: join(res.cookies, "\n"), ce_extra: join(res.extra, "\n")}
+}
+
+func cache_response_of(e) (res) {
+    res = Response{status: e.ce_status, ctype: e.ce_ctype, body: e.ce_body, bin: e.ce_bin, is_bin: e.ce_is_bin, etag: e.ce_etag, location: e.ce_location, cookies: cache_lines(e.ce_cookies), extra: cache_lines(e.ce_extra)}
+}
+
+// cache_lookup returns the stored response for key, ok == 1 on a hit. The
+// reply channel is per-call so concurrent lookups never see each other's
+// answers; chan_free hands it back once the actor's send has landed.
+func cache_lookup(key) (res, ok) {
+    res = Response{}
+    ok = 0
+    rep := make(chan CacheReply)
+    machweb_cache_req <- func() {
+        f := 0
+        e := CacheEntry{}
+        if has(machweb_cache_map, key) {
+            e = machweb_cache_map[key]
+            f = 1
+        }
+        rep <- CacheReply{found: f, entry: e}
+    }
+    ans := <-rep
+    chan_free(rep)
+    if ans.found == 1 {
+        res = cache_response_of(ans.entry)
+        ok = 1
+    }
+}
+
+// cache_store memoizes res under key and returns 1 — or 0 when the response is
+// not cacheable (a stream/hijack, or one that would fail the response head
+// checks) or the cache is at cap and key is new.
+func cache_store(key, res) (stored) {
+    stored = 0
+    if res.is_stream == 1 || res.is_hijack == 1 || response_refusal(res) != "" { return }
+    rep := make(chan CacheReply)
+    e := cache_entry_of(res)
+    machweb_cache_req <- func() {
+        f := 0
+        full := 0
+        if machweb_cache_cap > 0 && len(machweb_cache_map) >= machweb_cache_cap {
+            if has(machweb_cache_map, key) == false { full = 1 }
+        }
+        if full == 0 {
+            machweb_cache_map[key] = e
+            f = 1
+        }
+        rep <- CacheReply{found: f}
+    }
+    ans := <-rep
+    chan_free(rep)
+    stored = ans.found
+}
+
+// cache_invalidate drops one entry; returns 1 if it existed.
+func cache_invalidate(key) (gone) {
+    gone = 0
+    rep := make(chan CacheReply)
+    machweb_cache_req <- func() {
+        f := 0
+        if has(machweb_cache_map, key) {
+            delete(machweb_cache_map, key)
+            f = 1
+        }
+        rep <- CacheReply{found: f}
+    }
+    ans := <-rep
+    chan_free(rep)
+    gone = ans.found
+}
+
+// cache_clear drops every entry.
+func cache_clear() {
+    rep := make(chan CacheReply)
+    machweb_cache_req <- func() {
+        ks := keys(machweb_cache_map)
+        for _, k := range ks { delete(machweb_cache_map, k) }
+        rep <- CacheReply{found: 1}
+    }
+    ans := <-rep
+    chan_free(rep)
+}
+
+// cache_len reports the number of stored entries.
+func cache_len() (n) {
+    n = 0
+    rep := make(chan CacheReply)
+    machweb_cache_req <- func() {
+        rep <- CacheReply{found: len(machweb_cache_map)}
+    }
+    ans := <-rep
+    chan_free(rep)
+    n = ans.found
+}
 
 // ---- streaming responses (Server-Sent Events / live tail) ----
 //
@@ -636,6 +920,13 @@ func machweb_handle(conn, handler) {
         if machweb_access_log == 1 { access_log(req, "500 Internal Server Error", 21, now_ms() - started) }
         return
     }
+    pre, pstatus := etag_precondition(req, res)
+    if pre != "" {
+        write(conn, pre)
+        close(conn)
+        if machweb_access_log == 1 { access_log(req, pstatus, 0, now_ms() - started) }
+        return
+    }
     if res.is_stream == 1 {
         // streaming body: write the headers (no Content-Length), then let the handler
         // write events over the open socket. X-Accel-Buffering disables nginx buffering.
@@ -775,6 +1066,13 @@ func machweb_handle_tls(fd, tls, handler) {
         tls_write(tls, refusal_response())
         tls_close(tls)
         if machweb_access_log == 1 { access_log(req, "500 Internal Server Error", 21, now_ms() - started) }
+        return
+    }
+    pre, pstatus := etag_precondition(req, res)
+    if pre != "" {
+        tls_write(tls, pre)
+        tls_close(tls)
+        if machweb_access_log == 1 { access_log(req, pstatus, 0, now_ms() - started) }
         return
     }
     if res.is_stream == 1 {

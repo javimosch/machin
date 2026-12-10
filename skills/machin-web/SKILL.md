@@ -61,6 +61,15 @@ name), so `url_encode` arbitrary values; `with_header` refuses `:` in the name.
 `sse_event` refuses an event name with CR/LF (returns -1). The exact rules are in the
 "response head checks" comment in `framework/machweb.src`.
 
+**ETag / 304 + response cache (opt-in).** `etag(text)` / `etag_bytes(bin)` make a
+SHA-256 tag; `with_etag(res, tag)` sets it and machweb answers `304 Not Modified`
+itself when `If-None-Match` matches (GET/HEAD; 412 on other methods) — or skip the
+render with `if_none_match(req, tag)` + `not_modified(tag)`. For unchanged pages,
+`cache_init(max)` once in `main()`, then `cache_lookup(cache_key(req))` /
+`cache_store(key, res)` / `cache_invalidate(key)` / `cache_clear()` — an
+actor-goroutine map with explicit invalidation (entries never expire; stream and
+refused responses are never stored). Both are off unless a handler uses them.
+
 ```go
 func handle(req) (res) {
     if req.path == "/app.wasm" { return ok_wasm(read_file_bytes("app.wasm")) }  // serve your own SPA
