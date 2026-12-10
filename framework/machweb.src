@@ -648,10 +648,11 @@ func machweb_handle(conn, handler) {
     }
     nbytes := 0
     if res.is_bin == 1 {
-        // binary body: write the headers, then the raw bytes (NUL-safe).
+        // binary body: ONE gathered write — headers + raw bytes (NUL-safe) in a
+        // single send, so the small tail can't stall behind Nagle + delayed ACK
+        // once keep-alive lands (#832). bytes_concat copies the body once.
         head := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nContent-Length: " + str(len(res.bin)) + "\r\n" + cookie_lines(res) + "Connection: close\r\n\r\n"
-        write(conn, head)
-        write_bytes(conn, res.bin)
+        write_bytes(conn, bytes_concat(bytes(head), res.bin))
         nbytes = len(res.bin)
     } else {
         out := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nContent-Length: " + str(len(res.body)) + "\r\n" + cookie_lines(res) + "Connection: close\r\n\r\n" + res.body
@@ -789,9 +790,9 @@ func machweb_handle_tls(fd, tls, handler) {
     }
     nbytes := 0
     if res.is_bin == 1 {
+        // same single gathered write as machweb_handle (#832).
         head := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nContent-Length: " + str(len(res.bin)) + "\r\n" + cookie_lines(res) + "Connection: close\r\n\r\n"
-        tls_write(tls, head)
-        tls_write_bytes(tls, res.bin)
+        tls_write_bytes(tls, bytes_concat(bytes(head), res.bin))
         nbytes = len(res.bin)
     } else {
         out := "HTTP/1.1 " + res.status + "\r\nContent-Type: " + res.ctype + "\r\nContent-Length: " + str(len(res.body)) + "\r\n" + cookie_lines(res) + "Connection: close\r\n\r\n" + res.body
