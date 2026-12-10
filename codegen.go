@@ -6029,6 +6029,14 @@ static void mfl_freeaddrinfo(struct addrinfo* res) {
 `
 
 const netRuntime = `/* networking: the low-level shape of Go's net package */
+/* listen() backlog: the platform maximum where the libc exposes one (glibc
+   4096, musl/wasi-libc 128, winsock2's hint); a fixed queue where it does not —
+   wasip1's wasi-libc headers omit SOMAXCONN. (#831) */
+#ifndef SOMAXCONN
+#define MFL_LISTEN_BACKLOG 128
+#else
+#define MFL_LISTEN_BACKLOG SOMAXCONN
+#endif
 #ifndef _WIN32
 #include <poll.h>
 #endif
@@ -6093,7 +6101,7 @@ static int64_t mfl_listen_on(const char* host, int64_t port) {
         fd = socket(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
         if (fd < 0) continue;
         int opt = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
-        if (bind(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0 && listen(fd, SOMAXCONN) == 0) break;
+        if (bind(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0 && listen(fd, MFL_LISTEN_BACKLOG) == 0) break;
         MFL_CLOSESOCK(fd); fd = -1;
     }
     mfl_freeaddrinfo(res);
@@ -6118,7 +6126,7 @@ static int64_t mfl_listen(int64_t port) {
         if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1);
         return -1;
     }
-    if (listen(fd, SOMAXCONN) < 0) {
+    if (listen(fd, MFL_LISTEN_BACKLOG) < 0) {
         perror("listen"); MFL_CLOSESOCK(fd);
         if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1);
         return -1;
