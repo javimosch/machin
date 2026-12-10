@@ -98,15 +98,15 @@
     <tr><td>Go</td><td class="n">527 (1.36×)</td><td>14.8 MB binary + a module dep</td></tr>
   </table>
 
-  <p class="lead" style="margin:18px 0 4px"><b>2 · Native-tier fast.</b> Four kernels, byte-identical output, each at its best release setting (min of 5):</p>
+  <p class="lead" style="margin:18px 0 4px"><b>2 · Native-tier fast.</b> Four kernels, identical output, each at its release setting (min of 27 rounds, 2026-12-10):</p>
   <table>
-    <tr><th>kernel</th><th class="n">machin</th><th class="n">Rust -O3</th><th class="n">Zig</th></tr>
-    <tr><td>fib(40)</td><td class="n win">245 ms</td><td class="n">303</td><td class="n">306</td></tr>
-    <tr><td>mandelbrot 1000²</td><td class="n">827</td><td class="n win">814</td><td class="n">819</td></tr>
-    <tr><td>sieve 10⁷</td><td class="n">203</td><td class="n">153</td><td class="n win">145</td></tr>
-    <tr><td>intsum 10⁹</td><td class="n win">2832 ms</td><td class="n">3764</td><td class="n">3556</td></tr>
+    <tr><th>kernel</th><th class="n">machin</th><th class="n">C -O3</th><th class="n">C++ -O3</th><th class="n">Rust -O3</th><th class="n">Zig</th></tr>
+    <tr><td>fib(40)</td><td class="n">162.9 ms</td><td class="n win">146.9</td><td class="n">154.7</td><td class="n">280.9</td><td class="n">254.5</td></tr>
+    <tr><td>mandelbrot 1000²</td><td class="n">616.8</td><td class="n">628.2</td><td class="n">606.4</td><td class="n win">592.2</td><td class="n">624.0</td></tr>
+    <tr><td>sieve 10⁷</td><td class="n win">117.9</td><td class="n">119.1</td><td class="n">179.3</td><td class="n">125.5</td><td class="n">122.2</td></tr>
+    <tr><td>intsum 10⁹</td><td class="n win">3388.8 ms</td><td class="n">3438.7</td><td class="n">3392.5</td><td class="n">3564.1</td><td class="n">3547.1</td></tr>
   </table>
-  <p class="cap">It's C underneath — wins scalar recursion + integer loops, ties float, trails ~1.4× on array-heavy code. In the same tier as Rust/Zig; not "faster than Rust".</p>
+  <p class="cap">It's C underneath: level with C, well ahead of Rust and Zig on recursion, within about 6% elsewhere. Measured on a shared, loaded host, so read small gaps as ties.</p>
 
   <p class="lead" style="margin:18px 0 4px"><b>3 · Ships like nothing in the scripting world.</b> Same HTTP server, deployed:</p>
   <table>
