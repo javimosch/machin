@@ -1205,7 +1205,7 @@ func bspec(name) (s) {
     if name == "input" || name == "read_key" || name == "read_stdin" { s = ">s"  return s }
     if name == "args" { s = ">S"  return s }
     if name == "env" { s = "s>s"  return s }
-    if name == "now" || name == "now_ms" { s = ">i"  return s }
+    if name == "now" || name == "now_ms" || name == "mono_ns" { s = ">i"  return s }
     if name == "time_fields" { s = "i>I"  return s }
     if name == "time_format" || name == "time_format_utc" { s = "is>s"  return s }
     if name == "time_make" { s = "iiiiii>i"  return s }

@@ -175,6 +175,7 @@ func builtin_cfn(name) (s) {
     if name == "env" { s = "mfl_env"  return s }
     if name == "now" { s = "mfl_now"  return s }
     if name == "now_ms" { s = "mfl_now_ms"  return s }
+    if name == "mono_ns" { s = "mfl_mono_ns"  return s }
     if name == "time_fields" { s = "mfl_time_fields"  return s }
     if name == "time_format" { s = "mfl_time_format"  return s }
     if name == "time_format_utc" { s = "mfl_time_format_utc"  return s }

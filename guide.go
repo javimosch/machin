@@ -269,6 +269,7 @@ func machinGuide() guideCatalog {
 			// time
 			{"now", "() -> int", "wall-clock Unix seconds", "time"},
 			{"now_ms", "() -> int", "wall-clock milliseconds", "time"},
+			{"mono_ns", "() -> int", "monotonic nanoseconds for measuring durations (subtract two readings; the zero point is unspecified, so it is not a timestamp). Real resolution depends on the OS", "time"},
 			{"sleep", "(int) ->", "pause for N milliseconds", "time"},
 			{"time_fields", "(int) -> []int", "decompose a unix timestamp (local) -> [year,month,day,hour,min,sec,weekday(0=Sun),yearday]", "time"},
 			{"time_format", "(int, string) -> string", "format a unix timestamp (local) with a strftime pattern (%Y %m %d %H %M %S %A %B %z %Z %F %T ...)", "time"},

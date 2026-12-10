@@ -464,6 +464,7 @@ first := users[0]                                // value copy
 | `exec(cmd)`                 | run a shell command and capture output → `(exit_code int, stdout string, stderr string)` — **multi-assign only** |
 | `now()`                     | wall-clock Unix seconds                      |
 | `now_ms()`                  | wall-clock milliseconds                      |
+| `mono_ns()`                 | monotonic nanoseconds, for durations         |
 | `time_fields(ts)`           | decompose a unix timestamp (local) → `[year,month,day,hour,min,sec,weekday(0=Sun),yearday]` |
 | `time_format(ts, fmt)`      | format a unix timestamp (local) with a strftime pattern |
 | `time_format_utc(ts, fmt)`  | like `time_format` but in UTC (gmtime)       |

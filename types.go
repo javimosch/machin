@@ -3265,6 +3265,11 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 			return 0, fmt.Errorf("now_ms: no args")
 		}
 		return c.cInt, nil
+	case "mono_ns":
+		if len(argSlots) != 0 {
+			return 0, fmt.Errorf("mono_ns: no args")
+		}
+		return c.cInt, nil
 	case "time_fields":
 		if len(argSlots) != 1 {
 			return 0, fmt.Errorf("time_fields: 1 arg (unix seconds)")
