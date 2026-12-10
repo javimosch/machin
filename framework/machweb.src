@@ -493,6 +493,254 @@ func client_ip(req) (ip) {
 // emailed links) that are correct even behind a TLS proxy.
 func base_url(req) (u) { u = scheme(req) + "://" + header(req, "host") }
 
+// ---- conditional requests: ETag / If-None-Match (opt-in) ----
+//
+// Off by default: nothing here runs unless a handler calls it. The tag is the
+// app's choice — a content hash (etag_tag), a version, an mtime — and the
+// helpers only tag and compare; they never decide WHAT is fresh.
+//
+//   res = ok_html(page)
+//   res = etag(req, res, etag_tag(res.body))   // 200 + ETag, or 304 when fresh
+//
+// etag() is the one-call form: it adds the ETag header and, when the request's
+// If-None-Match already matches the tag (weak comparison per RFC 9110 — a
+// comma-list of entity-tags, W/ prefixes ignored, "*" matches anything),
+// returns the 304 form: same head, no body. A streaming or hijack response is
+// tagged but never 304'd — its body isn't computed up front anyway.
+
+// etag_tag builds a strong ETag for a text body: the surrounding quotes are
+// part of the entity-tag, the opaque tag is the body's SHA-256.
+func etag_tag(body) (t) { t = "\"" + sha256(body) + "\"" }
+
+// etag_tag_bytes is etag_tag for a binary body (NUL-safe).
+func etag_tag_bytes(b) (t) { t = "\"" + to_hex(sha256_bytes(b)) + "\"" }
+
+// etag_norm strips whitespace and the weak "W/" indicator for comparison —
+// If-None-Match uses WEAK comparison, so W/"x" matches "x".
+func etag_norm(s) (t) {
+    t = trim(s)
+    if has_prefix(t, "W/") { t = trim(substr(t, 2, len(t))) }
+}
+
+// etag_match reports whether req's If-None-Match header matches tag: 1 on a
+// match (a list entry, a weak form, or "*"), 0 when the header is absent or
+// lists only other tags.
+func etag_match(req, tag) (m) {
+    m = 0
+    inm := header(req, "if-none-match")
+    if inm == "" { return }
+    if trim(inm) == "*" { m = 1  return }
+    want := etag_norm(tag)
+    for _, part := range split(inm, ",") {
+        if etag_norm(part) == want { m = 1  return }
+    }
+}
+
+// with_etag returns res with an ETag header. tag is a full entity-tag —
+// quotes included; etag_tag()/etag_tag_bytes() build one from content. An
+// ETag already on res (same name, any case) is REPLACED, not duplicated —
+// re-tagging a cached response stays a single header.
+func with_etag(res, tag) (r) {
+    r = res
+    kept := []string{}
+    for _, e := range r.extra {
+        ci := index(e, ":")
+        if ci <= 0 || to_lower(substr(e, 0, ci)) != "etag" { kept = append(kept, e) }
+    }
+    r.extra = kept
+    r = with_header(r, "ETag", tag)
+}
+
+// etag returns res tagged with tag, or its 304 form when the request's
+// If-None-Match already matches. Stream/hijack responses keep the tag but
+// are never answered 304.
+func etag(req, res, tag) (r) {
+    r = with_etag(res, tag)
+    if etag_match(req, tag) == 1 && r.is_stream == 0 && r.is_hijack == 0 {
+        r.status = "304 Not Modified"
+        r.body = ""
+        r.bin = bytes("")
+        r.is_bin = 0
+    }
+}
+
+// ---- in-memory response cache (opt-in) ----
+//
+// Off by default and explicit: nothing is cached unless a handler calls
+// cache_set, entries never expire unless cache_set_ttl gave them a TTL, and
+// cache_del(key)/cache_clear() invalidate. The entry map is owned by ONE
+// actor goroutine — handlers send a message on cache_q and wait for the
+// reply, so concurrent requests never touch shared state (machin's inferred
+// race analysis stays clean; this is the share-by-communicating pattern).
+//
+//   set_cache_max(4096)      // optional entry cap; call BEFORE cache_init()
+//   cache_init()             // once, in main(), before serve()
+//
+//   func handle(req) (res) {
+//       key := req.method + " " + req.path
+//       c, hit := cache_get(key)
+//       if hit == 1 { return c }
+//       res = ok_html(render(req))
+//       cache_set(key, res)           // or cache_set_ttl(key, res, 60000)
+//       return res
+//   }
+//
+// cache_get returns (res, 1) on a fresh hit — res is a full Response copy —
+// and (zero Response, 0) on a miss or expiry. Without cache_init() every get
+// misses and sets are dropped (no hang). Stream and hijack responses are NOT
+// stored — a replayed stream func would re-run its side effects — and a
+// refused response isn't either. Responses carrying Set-Cookie or per-user
+// data are the app's responsibility: pick the key (include the user, or skip
+// caching for those routes). The cache is per-process, in-memory only — a
+// restart loses everything, and expired entries of never-revisited keys are
+// only reclaimed lazily (on their next get, or by cache_clear).
+
+// CacheEnt is the storable, channel-safe form of a Response: strings, bytes
+// and ints only — a func/slice/map field would force the channel's JSON
+// round-trip, and a stream func can't be replayed anyway. cookies/extra are
+// joined on "\n": neither can contain a newline (the head checks refuse it),
+// so the join is lossless.
+type CacheEnt struct {
+    status   string
+    ctype    string
+    body     string
+    bin      bytes
+    is_bin   int
+    location string
+    refused  string
+    cookies  string   // res.cookies joined with "\n" ("" = none)
+    extra    string   // res.extra joined with "\n" ("" = none)
+    exp      int      // expiry in now_ms() terms; 0 = never
+}
+
+// CacheMsg is one request to the cache actor. rep is the per-call reply
+// channel — set for get/size, nil for fire-and-forget set/del/clear (the
+// single FIFO queue already orders a set before a later get).
+type CacheMsg struct {
+    op  int          // 0 get, 1 set, 2 del, 3 clear, 4 size
+    key string
+    ent CacheEnt
+    rep chan CacheAns
+}
+
+// CacheAns is the actor's reply: hit==1 carries ent; for op 4, hit is the size.
+type CacheAns struct {
+    hit int
+    ent CacheEnt
+}
+
+var cache_q    = make(chan CacheMsg)
+var cache_map  = make(map[string]CacheEnt)
+var cache_max  = 1024    // entry cap; set_cache_max changes it BEFORE cache_init()
+var cache_live = 0       // 1 once the actor runs (cache_init is idempotent)
+
+func set_cache_max(n) { cache_max = n }
+
+// cache_init starts the cache actor. Call ONCE in main() before serve();
+// idempotent, so a second call is a no-op.
+func cache_init() {
+    if cache_live == 0 {
+        cache_live = 1
+        go cache_actor()
+    }
+}
+
+// cache_actor owns cache_map — the ONLY function that touches it, so the map
+// has exactly one accessor and needs no lock. It runs for the process's life.
+func cache_actor() {
+    for {
+        msg := <-cache_q
+        if msg.op == 0 {
+            ans := CacheAns{hit: 0}
+            if has(cache_map, msg.key) {
+                ent := cache_map[msg.key]
+                if ent.exp == 0 || now_ms() < ent.exp {
+                    ans.hit = 1
+                    ans.ent = ent
+                } else {
+                    delete(cache_map, msg.key)
+                }
+            }
+            msg.rep <- ans
+        } else if msg.op == 1 {
+            if len(cache_map) < cache_max || has(cache_map, msg.key) {
+                cache_map[msg.key] = msg.ent
+            }
+        } else if msg.op == 2 {
+            delete(cache_map, msg.key)
+        } else if msg.op == 3 {
+            for _, k := range keys(cache_map) { delete(cache_map, k) }
+        } else if msg.op == 4 {
+            msg.rep <- CacheAns{hit: len(cache_map)}
+        }
+    }
+}
+
+// cache_pack flattens a Response into its channel-safe CacheEnt form.
+func cache_pack(res) (ent) {
+    ent = CacheEnt{status: res.status, ctype: res.ctype, body: res.body, bin: res.bin, is_bin: res.is_bin, location: res.location, refused: res.refused, cookies: join(res.cookies, "\n"), extra: join(res.extra, "\n"), exp: 0}
+}
+
+// cache_unpack rebuilds a Response from a CacheEnt.
+func cache_unpack(ent) (res) {
+    res = Response{status: ent.status, ctype: ent.ctype, body: ent.body, bin: ent.bin, is_bin: ent.is_bin, location: ent.location, refused: ent.refused}
+    if ent.cookies != "" { res.cookies = split(ent.cookies, "\n") }
+    if ent.extra != "" { res.extra = split(ent.extra, "\n") }
+}
+
+// cacheable is 1 for a response worth storing: not streaming, not a hijack,
+// not refused.
+func cacheable(res) (ok) {
+    ok = 1
+    if res.is_stream == 1 || res.is_hijack == 1 || res.refused != "" { ok = 0 }
+}
+
+// cache_get returns the cached Response for key and hit==1, or a zero
+// Response and hit==0 on a miss or expiry. Safe to call from any handler.
+func cache_get(key) (res, hit) {
+    if cache_live == 0 { return }
+    rep := make(chan CacheAns)
+    cache_q <- CacheMsg{op: 0, key: key, rep: rep}
+    ans := <-rep
+    chan_free(rep)
+    if ans.hit == 1 {
+        res = cache_unpack(ans.ent)
+        hit = 1
+    }
+}
+
+// cache_set stores res under key with no expiry. Stream/hijack responses and
+// refused responses are ignored — they can't be replayed meaningfully.
+func cache_set(key, res) {
+    if cache_live == 0 || cacheable(res) == 0 { return }
+    cache_q <- CacheMsg{op: 1, key: key, ent: cache_pack(res)}
+}
+
+// cache_set_ttl is cache_set with an expiry ttl_ms from now; ttl_ms <= 0
+// means no expiry (same as cache_set).
+func cache_set_ttl(key, res, ttl_ms) {
+    if cache_live == 0 || cacheable(res) == 0 { return }
+    ent := cache_pack(res)
+    if ttl_ms > 0 { ent.exp = now_ms() + ttl_ms }
+    cache_q <- CacheMsg{op: 1, key: key, ent: ent}
+}
+
+// cache_del drops one entry; cache_clear drops all. Both are fire-and-forget
+// — the FIFO queue orders them against later gets.
+func cache_del(key) { if cache_live == 1 { cache_q <- CacheMsg{op: 2, key: key} } }
+func cache_clear() { if cache_live == 1 { cache_q <- CacheMsg{op: 3} } }
+
+// cache_size returns the number of stored entries (expired-but-unreaped
+// entries still count until a get or clear touches them).
+func cache_size() (n) {
+    if cache_live == 0 { return }
+    rep := make(chan CacheAns)
+    cache_q <- CacheMsg{op: 4, rep: rep}
+    ans := <-rep
+    chan_free(rep)
+    n = ans.hit
+}
+
 // ---- server ----
 
 // content_length parses the Content-Length header value from a request's headers.

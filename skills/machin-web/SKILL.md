@@ -61,6 +61,22 @@ name), so `url_encode` arbitrary values; `with_header` refuses `:` in the name.
 `sse_event` refuses an event name with CR/LF (returns -1). The exact rules are in the
 "response head checks" comment in `framework/machweb.src`.
 
+**Conditional GETs + a response cache (both opt-in, off by default).**
+`res = etag(req, res, tag)` adds an `ETag` header and answers `304 Not Modified`
+(empty body, tag kept) when `If-None-Match` matches — exact, weak `W/` form,
+comma-list, or `*`. `etag_tag(body)`/`etag_tag_bytes(b)` build a strong tag
+(quoted SHA-256); `with_etag` tags without the 304; `etag_match` is the bare
+check. Re-tagging replaces the header, never duplicates; stream/hijack responses
+are tagged but never 304'd. For caching: `set_cache_max(n)` then `cache_init()`
+once in `main()` before `serve()`; per request `c, hit := cache_get(key)` returns
+a full `Response` copy on a hit, else render + `cache_set(key, res)` /
+`cache_set_ttl(key, res, ms)`. `cache_del`/`cache_clear`/`cache_size` invalidate
+and inspect — explicit only, nothing expires on its own. The entry map is owned
+by one actor goroutine (handlers sync through channels, so `machin check` stays
+race-clean); stream/hijack/refused responses are never stored; without
+`cache_init()` gets miss and sets drop instead of hanging. The cache knows
+nothing about users — put them in the key or skip those routes.
+
 ```go
 func handle(req) (res) {
     if req.path == "/app.wasm" { return ok_wasm(read_file_bytes("app.wasm")) }  // serve your own SPA
