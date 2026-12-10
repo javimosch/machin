@@ -12,7 +12,7 @@
 
 A language **shaped for AI agents to write and edit cheaply**: zero type annotations, one canonical declaration per line, every design choice measured for token cost. Compiles through C to a single native binary — C/Rust-class speed, unboxed values, no runtime.
 
-[Spec](SPEC.md) · [Language tour](docs/LANGUAGE.md) · [Agent guide](AGENTS.md) · [Contributing](CONTRIBUTING.md) · [Ecosystem → **awesome-machin**](https://github.com/javimosch/awesome-machin) · [Landing](https://javimosch.github.io/machin/) · [Releases](https://github.com/javimosch/machin/releases)
+[Benchmarks vs C, C++, Rust, Zig](#performance) · [Spec](SPEC.md) · [Language tour](docs/LANGUAGE.md) · [Agent guide](AGENTS.md) · [Contributing](CONTRIBUTING.md) · [Ecosystem → **awesome-machin**](https://github.com/javimosch/awesome-machin) · [Landing](https://javimosch.github.io/machin/) · [Releases](https://github.com/javimosch/machin/releases)
 
 > ### ▶ [Try machin in your browser → **play.intrane.fr**](https://play.intrane.fr)
 > Write MFL, hit Run — it compiles to WebAssembly and runs client-side. No install.
@@ -156,33 +156,58 @@ Full surface and grammar: [`SPEC.md`](SPEC.md). Runnable programs: [`examples/`]
 
 ## Ecosystem
 
-Things built with machin — the curated list is [**awesome-machin**](https://github.com/javimosch/awesome-machin):
+Public projects built with machin. The full list is [**awesome-machin**](https://github.com/javimosch/awesome-machin).
 
-- [machin-mail](https://github.com/javimosch/machin-mail) — SMTP send + local catch/sink (à la MailHog), pure MFL over TCP
-- [machin-rooms](https://github.com/javimosch/machin-rooms) — real-time WebSocket chat server, one binary
-- [machin-deploy](https://github.com/javimosch/machin-deploy) — production reference (systemd, Docker, nginx/Caddy)
-- [machin-healthcheck](https://github.com/javimosch/machin-healthcheck) — concurrent HTTP status/latency checker
-- [machin-ssg](https://github.com/javimosch/machin-ssg) — static-site generator (markdown → HTML)
+### Isolation and orchestration
+
+| | |
+|---|---|
+| [cell](https://github.com/javimosch/cell) | Rootless Linux namespace jail for semi-trusted commands: one small binary, ~4 ms per jail, no daemon, no Docker |
+| [spore](https://github.com/javimosch/spore) | Linux KVM guest with its own kernel and only the network reach you list. Early pre-release, **no security claim yet** |
+| [colony](https://github.com/javimosch/colony) | Lightweight, Kubernetes-shaped orchestrator whose pods are cell jails. Not Kubernetes-compatible, no security review |
+
+### Developer and agent tools
+
+| | |
+|---|---|
+| [matest](https://github.com/javimosch/matest) | Language-agnostic test runner (MFL, C, JS, PHP) with one JSON verdict; also a drop-in for `jest` |
+| [rafale](https://github.com/javimosch/rafale) | Agent-first download manager: segmented, resumable, verified |
+| [linux-use](https://github.com/javimosch/linux-use) | GUI control of Linux desktops through the AT-SPI2 accessibility tree |
+| [machin-js](https://github.com/javimosch/machin-js) | Transpiler from a typed JavaScript subset to MFL (alpha) |
+
+### Data and inference
+
+| | |
+|---|---|
+| [grange](https://github.com/javimosch/grange) | Agent-first document database: crash-safe WAL, O(1) aggregates, cold storage |
+| [machin-vk](https://github.com/javimosch/machin-vk) | Vulkan inference engine for Qwen2 GGUF models; see its README for measured speeds against llama.cpp |
+
+Smaller references: [machin-mail](https://github.com/javimosch/machin-mail) (SMTP send and catch), [machin-rooms](https://github.com/javimosch/machin-rooms) (WebSocket chat), [machin-deploy](https://github.com/javimosch/machin-deploy) (systemd, Docker, nginx/Caddy), [machin-healthcheck](https://github.com/javimosch/machin-healthcheck), [machin-ssg](https://github.com/javimosch/machin-ssg).
 
 Built something? Add it to [awesome-machin](https://github.com/javimosch/awesome-machin).
 
 ## Performance
 
 machin compiles through C, so it runs in the **native tier**, not the scripting tier.
-On four kernels with byte-identical output, timed interleaved against Rust `-O3` and
-Zig `ReleaseFast` (min of 9 rounds, this machine):
+Four kernels with identical output in C, C++, Rust and Zig, timed interleaved
+(min of three runs of 9 rounds each; machin v0.151.0, gcc 13.3, rustc 1.100.1, zig 0.16.0, in a 4-core Linux container on a shared i5-13400T host, 2026-12-10):
 
 | | fib(40) | mandelbrot 1000² | sieve 10⁷ | intsum 10⁹ |
 |---|--:|--:|--:|--:|
-| **machin** | **214.7 ms** | 724.2 ms | 202.0 ms | **3079.7 ms** |
-| Rust `-O3` | 289.7 ms | 720.1 ms | 142.9 ms | 3223.8 ms |
-| Zig fast | 292.9 ms | **702.8 ms** | **137.9 ms** | 3189.7 ms |
+| **machin** (`cc -O2`) | 162.9 ms | 616.8 ms | **117.9 ms** | **3388.8 ms** |
+| C (`gcc -O3`) | **146.9 ms** | 628.2 ms | 119.1 ms | 3438.7 ms |
+| C++ (`g++ -O3`) | 154.7 ms | 606.4 ms | 179.3 ms | 3392.5 ms |
+| Rust (`-C opt-level=3`) | 280.9 ms | **592.2 ms** | 125.5 ms | 3564.1 ms |
+| Zig (`ReleaseFast`) | 254.5 ms | 624.0 ms | 122.2 ms | 3547.1 ms |
 
-**Wins 1, ties 2, and the sieve now ties Rust too** (it still trails Zig by ~1.19×).
-Unboxed values, no interpreter, no VM. The sieve gap was never slice indexing —
-that loop always tied Rust; it was `append` copying into a fresh block on every
-growth, fixed in [#578](https://github.com/javimosch/machin/issues/578) by proving
-a slice unaliased and then growing it in place. The table above predates that fix.
+- **vs C and C++:** about level, as expected, since machin's backend is C. Hand-written C
+  is ~11% ahead on `fib`. C++ trails on the sieve, where the kernel grows a
+  `std::vector` with `push_back`.
+- **vs Rust and Zig:** machin is well ahead on `fib` (gcc against LLVM on deep recursion);
+  the other three kernels are within about 6%.
+
+The host was loaded, so read gaps of a few percent as ties. Reproduce:
+[`bench/native-speed/run.sh`](bench/native-speed).
 
 Where machin beats **Rust**: **binary size** — 14 kB stripped vs 335 kB, both dynamic.
 Read that as a fixed offset (Rust starts ~320 kB ahead), not a ratio: machin's hello

@@ -6,11 +6,12 @@ question — and one worth answering with numbers you can re-run rather than
 adjectives.
 
 This is the index. Every claim below links to a directory containing the source
-for all three languages, a harness, and a `run.sh` that reproduces the number on
+for each language compared, a harness, and a `run.sh` that reproduces the number on
 your machine.
 
 **The short version:** machin does not beat Rust or Zig at raw speed in general —
-it ties them, wins one kernel, loses another. It beats them decisively on
+it wins recursion and ties them on the other three kernels, and it is about level
+with the C and C++ it competes against underneath. It beats them decisively on
 **binary size** and on **telling you about a bug at compile time**. It loses to
 Rust on **build time** and on **default runtime safety**. All four are documented
 below with equal prominence, because a benchmark suite that only lists wins is
@@ -20,10 +21,10 @@ marketing, not evidence.
 
 | axis | machin vs Rust | machin vs Zig | where |
 |---|---|---|---|
-| recursion (`fib 40`) | **26% faster** | **27% faster** | [native-speed](../bench/native-speed) |
-| float loop (mandelbrot) | tie | tie (1.03×) | [native-speed](../bench/native-speed) |
-| integer loop (`intsum 10⁹`) | tie (+3%) | tie (+3%) | [native-speed](../bench/native-speed) |
-| array build + sieve | **tie** (1.01×, was 1.41×) | 1.19× slower (was 1.46×) | [native-speed](../bench/native-speed) |
+| recursion (`fib 40`) | **~40% faster** | **~35% faster** | [native-speed](../bench/native-speed) |
+| float loop (mandelbrot) | tie (1.04×) | tie | [native-speed](../bench/native-speed) |
+| integer loop (`intsum 10⁹`) | tie (~5% faster) | tie (~5% faster) | [native-speed](../bench/native-speed) |
+| array build + sieve | tie (~6% faster) | tie (~4% faster) | [native-speed](../bench/native-speed) |
 | build time | **slower** (~100 ms vs ~57 ms) | **~3x faster** warm, ~35x cold (Zig 0.15.2) | [compile-speed](../bench/compile-speed) |
 | binary size floor, stripped, dynamic | **~320 kB smaller** (14 kB vs 335 kB) | tie (Zig 16 kB, and static) | [compile-speed](../bench/compile-speed) |
 | binary size, fully static | — | **~60× larger** (940 kB vs 16 kB) | [compile-speed](../bench/compile-speed) |
@@ -34,7 +35,8 @@ marketing, not evidence.
 | authoring cost, generic algorithmic code | **1.16x cheaper** (after #580) | — | [rest-sqlite](../bench/rest-sqlite) |
 | data race caught with no annotations | **yes** (Rust needs `Send`/`Sync`, `Arc`/`Atomic`) | Zig has no analysis | [race-freedom](../bench/race-freedom) |
 
-Re-measured 2026-08-07: `native-speed`, `compile-speed`, `evidence`. The
+Re-measured 2026-12-10: `native-speed` (which now includes C and C++; see its
+README). Re-measured 2026-08-07: `compile-speed`, `evidence`. The
 `rest-sqlite`, `cold-start` and `tls-static` numbers are as published in their own
 READMEs and were not re-run in that pass.
 
@@ -155,6 +157,8 @@ far more — but it is a different claim, and it does not replace Rust's.
 
 ### The sieve — fixed, and the published reason had been wrong
 
+*History, measured 2026-08. In the 2026-12-10 run the sieve ties both Rust and Zig.*
+
 The benchmark long explained this as machin's "slice indexing/layout" being worse
 than a Rust `Vec`. Phase-timing disproves that:
 
@@ -184,6 +188,8 @@ sieve. It now ties Rust. It still trails **Zig** by ~1.19× (down from 1.32×) �
 a real remaining gap, reported as one.
 
 ## Verified on a second machine
+
+*This section compares the 2026-08 laptop run with a CI runner; its ratios are not the current ones above.*
 
 Every number here was originally measured on one laptop with a worst observed
 run-to-run spread of **41%**, and this document told you that "absolute
@@ -253,7 +259,7 @@ Benchmarks are easy to make lie. What this suite does about it:
 
 | directory | question |
 |---|---|
-| [native-speed](../bench/native-speed) | How fast does the compiled program run vs Rust and Zig? |
+| [native-speed](../bench/native-speed) | How fast does the compiled program run vs C, C++, Rust and Zig? |
 | [compile-speed](../bench/compile-speed) | How long until there's a binary, and how big is it? |
 | [evidence](../bench/evidence) | Which toolchain tells you about the bug, and when? |
 | [race-freedom](../bench/race-freedom) | Who catches a data race, and what does the fix cost? |

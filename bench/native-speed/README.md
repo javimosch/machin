@@ -1,29 +1,27 @@
-# Benchmark — native speed vs Rust & Zig
+# Benchmark — native speed vs C, C++, Rust and Zig
 
 machin compiles MFL **through C** (`cc -O2`) to a native binary, so its runtime
-*is* whatever the C optimizer produces. The README claims "C/Rust-class speed."
-This puts a number on it against the two reference native toolchains — **Rust**
-and **Zig** — on four compute kernels.
+*is* whatever the C optimizer produces. This puts a number on that against **C**,
+**C++**, **Rust** and **Zig** on four compute kernels.
 
-Every kernel produces **byte-for-byte identical output** in all three languages
-(verified each run), so this times the *same computation*, not three different
-ones.
+Every kernel produces **identical output** in all five languages (verified each
+run), so this times the *same computation*.
 
-## Results (this machine — gcc 11.4, rustc 1.98, zig 0.16; min of 9 interleaved rounds)
+## Results
 
-| kernel | what it stresses | machin | Rust `-O3` | Zig `ReleaseFast` | verdict |
-|---|---|--:|--:|--:|---|
-| **fib(40)** | recursion / call overhead | **214.7 ms** ✦ | 289.7 ms | 292.9 ms | **machin faster by 26%** |
-| **mandel** 1000² | float tight loop | 724.2 ms | 720.1 ms | **702.8 ms** ✦ | tie (machin 1.03×) |
-| **sieve** 10⁷ | array build + indexing | 202.0 ms | 142.9 ms | **137.9 ms** ✦ | machin slower, 1.46× |
-| **intsum** 10⁹ | integer ALU (mul+mod) | **3079.7 ms** ✦ | 3223.8 ms | 3189.7 ms | tie (machin +3%) |
+machin v0.151.0, gcc 13.3, rustc 1.100.1, zig 0.16.0, in a 4-core Linux container on a shared i5-13400T host, 2026-12-10. Minimum of three runs of 9 interleaved rounds.
 
-✦ = fastest. **machin wins 1 clearly, ties 2, loses 1.**
+| | fib(40) | mandelbrot 1000² | sieve 10⁷ | intsum 10⁹ |
+|---|--:|--:|--:|--:|
+| **machin** (`cc -O2`) | 162.9 ms | 616.8 ms | **117.9 ms** | **3388.8 ms** |
+| C (`gcc -O3`) | **146.9 ms** | 628.2 ms | 119.1 ms | 3438.7 ms |
+| C++ (`g++ -O3`) | 154.7 ms | 606.4 ms | 179.3 ms | 3392.5 ms |
+| Rust (`-C opt-level=3`) | 280.9 ms | **592.2 ms** | 125.5 ms | 3564.1 ms |
+| Zig (`ReleaseFast`) | 254.5 ms | 624.0 ms | 122.2 ms | 3547.1 ms |
 
-Absolute milliseconds are machine-specific; the **ratios** are the portable
-result. Worst observed run-to-run spread on this laptop was 41% of the min
-sample, which is why the harness reports anything under 3% as a tie rather than
-declaring a winner inside the noise.
+The host was shared and loaded (load average 7–11); one of the three runs was
+visibly disturbed, and the worst run-to-run spread was over 100% of the minimum.
+Minimums are far steadier than that, but treat gaps of a few percent as ties.
 
 ### A methodology fix worth knowing about
 
@@ -39,20 +37,12 @@ The claim has been corrected here and in `machin guide`.
 
 ## The honest read
 
-machin is **native, full stop** — it competes in the same tier as Rust and Zig,
-not the scripting tier. Because it *is* C underneath:
-
-- On **scalar recursion** (`fib`) `gcc -O2` on machin's generated C beats
-  `rustc -O3` and Zig `ReleaseFast` by a clear margin on this CPU.
-- On the **float kernel** and the **integer loop** it is a dead heat — inside
-  the noise band in both directions.
-- On the **sieve** machin trails by 1.46×. See below: this is real, but it is
-  not what it looks like.
-
-The point is not "machin beats Rust" — it doesn't, in general. It's that machin
-is squarely in the **compiled-native performance class**, with no VM, no
-interpreter, unboxed values — and it gets there from source an AI agent writes
-about as cheaply as Python (see [`../rest-sqlite`](../rest-sqlite)).
+- **C and C++** are the real ceiling: machin emits C. Hand-written C at `-O3` is
+  ~11% ahead on `fib` and level elsewhere.
+- **Rust and Zig**: machin is well ahead on `fib`, which is gcc against LLVM as
+  much as anything, and within about 6% on the other three.
+- **C++ on the sieve** is ~1.5x slower here because that kernel grows a
+  `std::vector` with `push_back`; it is not a statement about C++ array access.
 
 ## The sieve gap was `append`, and it is now largely closed
 
@@ -93,6 +83,8 @@ CI.
 
 ## Fairness notes
 
+- C and C++ at `-O3` (machin itself builds its C with `-O2`). The C sieve grows
+  by `realloc` doubling, to mirror `append` / `push`.
 - Each language at its **standard release** setting; Rust at `opt-level=3` (its real
   release level, not the weaker `-O`/level-2), Zig at `ReleaseFast`. machin has one
   setting: `cc -O2`.
@@ -108,10 +100,10 @@ CI.
 ## Reproduce
 
 ```bash
-./run.sh        # builds all 12, checks identical output, prints the timing table
+./run.sh        # builds all 20, checks identical output, prints the timing table
 ```
 
-Needs `machin`, `cc`, `rustc`, `zig`, and `python3`.
+Needs `machin`, `cc`, `gcc`, `g++`, `rustc`, `zig`, and `python3`.
 
 See also [`../compile-speed`](../compile-speed) (how long the *build* takes) and
 [`../evidence`](../evidence) (what each compiler tells you about a bug).
