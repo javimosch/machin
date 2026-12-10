@@ -17,3 +17,11 @@ zig/fib
 zig/mandel
 zig/sieve
 zig/intsum
+c/fib
+c/mandel
+c/sieve
+c/intsum
+cpp/fib
+cpp/mandel
+cpp/sieve
+cpp/intsum

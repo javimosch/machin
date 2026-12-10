@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Time the same four compute kernels built three ways: machin, Rust, Zig.
+"""Time the same four compute kernels built five ways: machin, C, C++, Rust, Zig.
 
 The README claims machin is "C/Rust-class speed" — machin compiles MFL through C
 to native (`cc -O2`), so its runtime is whatever the C optimizer produces. This
-checks that against the two reference native toolchains: Rust (`-C opt-level=3`)
-and Zig (`-OReleaseFast`). Each kernel is byte-for-byte identical in output across
-all three (verified separately), so we are timing the SAME computation.
+checks that against C and C++ (`gcc`/`g++ -O3`), Rust (`-C opt-level=3`) and Zig
+(`-OReleaseFast`). Each kernel is byte-for-byte identical in output across
+all five (verified separately), so we are timing the SAME computation.
 
 METHODOLOGY — two things that matter on a laptop:
 
   * INTERLEAVED, NOT BLOCKED. An earlier version of this script ran all N samples
-    of machin, then all N of Rust, then all N of Zig. On a CPU that heats up and
+    of one language, then all N of the next. On a CPU that heats up and
     down-clocks during a multi-second kernel, that penalizes whichever language
     runs last — an order bias, not a speed difference. We now run one round of
-    (machin, rust, zig), then the next round, rotating who goes first each round,
-    so thermal drift is spread evenly across all three.
+    every language, then the next round, rotating who goes first each round,
+    so thermal drift is spread evenly across all of them.
 
   * MIN AND SPREAD. We report the MIN (the least-interfered-with sample, the
     standard choice for compute benchmarks) but also the median and the observed
@@ -30,7 +30,8 @@ import subprocess
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LANGS = ["machin", "rust", "zig"]
+LANGS = ["machin", "c", "cpp", "rust", "zig"]
+REFS = LANGS[1:]
 KERNELS = ["fib", "mandel", "sieve", "intsum"]
 RUNS = 9
 
@@ -66,8 +67,9 @@ def main():
 
     print(f"min wall-clock over {RUNS} interleaved rounds (lower = faster)")
     print(f"differences under {TIE_PCT:.0f}% are reported as ties (machine noise)\n")
-    print(f"{'kernel':<8} {'machin':>11} {'rust':>11} {'zig':>11}   {'verdict':>22}")
-    print("-" * 70)
+    head = "".join(f"{l:>11}" for l in LANGS)
+    print(f"{'kernel':<8}{head}   {'machin vs best other':>26}")
+    print("-" * 92)
 
     for k in KERNELS:
         mins, spreads = {}, {}
@@ -84,14 +86,12 @@ def main():
             continue
         best = min(live.values())
 
-        cells = []
-        for l in LANGS:
-            cells.append(f"{mins[l]*1000:9.1f}ms" if mins[l] else f"{'--':>11}")
+        cells = "".join(f"{mins[l]*1000:9.1f}ms" if mins[l] else f"{'--':>11}" for l in LANGS)
 
         m = mins["machin"]
         ratio = m / best
-        # Who is machin actually competing with — the best of the two references?
-        refs = [mins[l] for l in ("rust", "zig") if mins[l]]
+        # Who is machin actually competing with — the best of the references?
+        refs = [mins[l] for l in REFS if mins[l]]
         best_ref = min(refs) if refs else None
         if best_ref:
             delta = (best_ref - m) / best_ref * 100  # >0 => machin faster
@@ -106,13 +106,13 @@ def main():
 
         ok = len({outs.get((k, l)) for l in LANGS if mins[l]}) == 1
         flag = "" if ok else "  !! checksum mismatch"
-        print(f"{k:<8} {cells[0]:>11} {cells[1]:>11} {cells[2]:>11}   {verdict:>22}{flag}")
+        print(f"{k:<8}{cells}   {verdict:>26}{flag}")
 
     worst = max((max(((max(s)-min(s))/min(s)*100) for s in [samples[(k, l)]] if s)
                  for k in KERNELS for l in LANGS if samples[(k, l)]), default=0)
     print(f"\nnoise: worst observed run-to-run spread was {worst:.0f}% of the min sample.")
     print("Verdicts are min-based; anything inside the tie band is reported as a tie.")
-    print("All kernels verified to print identical results across the three languages.")
+    print("All kernels verified to print identical results across the languages.")
     if missing:
         print(f"missing binaries (run ./run.sh first): {sorted(missing)}")
 
