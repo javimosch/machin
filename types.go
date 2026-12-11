@@ -193,6 +193,9 @@ type rangeUse struct {
 	key    int
 	val    int
 	hasVal bool
+	// src is the ranged expression — kept so a deferred union failure can name
+	// what supplied the conflicting type (issue #811).
+	src Expr
 	// in names the source function — see fieldUse.in.
 	in string
 }
@@ -203,6 +206,10 @@ type indexUse struct {
 	base   int
 	idx    int
 	result int
+	// src is the value expression (result mismatches); idxSrc the index
+	// expression (index mismatches) — see rangeUse.src.
+	src    Expr
+	idxSrc Expr
 	// in names the source function, so a deferred-resolution failure can say
 	// where — same role as fieldUse.in.
 	in string
@@ -1267,7 +1274,7 @@ func (c *Checker) tryRange(ru rangeUse) (bool, error) {
 	switch c.kindOf(ru.base) {
 	case KSlice:
 		if _, err := c.union(ru.key, c.cInt); err != nil {
-			return false, err
+			return false, c.annotateMismatch(err, ru.key, c.cInt, ru.src, ru.in)
 		}
 		if ru.hasVal {
 			e, err := c.sliceElem(ru.base)
@@ -1275,17 +1282,17 @@ func (c *Checker) tryRange(ru rangeUse) (bool, error) {
 				return false, err
 			}
 			if _, err := c.union(ru.val, e); err != nil {
-				return false, err
+				return false, c.annotateMismatch(err, ru.val, e, ru.src, ru.in)
 			}
 		}
 		return true, nil
 	case KString:
 		if _, err := c.union(ru.key, c.cInt); err != nil {
-			return false, err
+			return false, c.annotateMismatch(err, ru.key, c.cInt, ru.src, ru.in)
 		}
 		if ru.hasVal {
 			if _, err := c.union(ru.val, c.cString); err != nil {
-				return false, err
+				return false, c.annotateMismatch(err, ru.val, c.cString, ru.src, ru.in)
 			}
 		}
 		return true, nil
@@ -1295,11 +1302,11 @@ func (c *Checker) tryRange(ru rangeUse) (bool, error) {
 			return false, err
 		}
 		if _, err := c.union(ru.key, ks); err != nil {
-			return false, err
+			return false, c.annotateMismatch(err, ru.key, ks, ru.src, ru.in)
 		}
 		if ru.hasVal {
 			if _, err := c.union(ru.val, vs); err != nil {
-				return false, err
+				return false, c.annotateMismatch(err, ru.val, vs, ru.src, ru.in)
 			}
 		}
 		return true, nil
@@ -1307,14 +1314,14 @@ func (c *Checker) tryRange(ru rangeUse) (bool, error) {
 		// for v := range ch — the single variable is the received element; the
 		// loop ends when the channel is closed and drained.
 		if ru.hasVal {
-			return false, fmt.Errorf("range over a channel takes a single variable")
+			return false, fmt.Errorf("range over a channel takes a single variable%s", whereIn(ru.in))
 		}
 		e, err := c.chanElem(ru.base)
 		if err != nil {
 			return false, err
 		}
 		if _, err := c.union(ru.key, e); err != nil {
-			return false, err
+			return false, c.annotateMismatch(err, ru.key, e, ru.src, ru.in)
 		}
 		return true, nil
 	}
@@ -1331,10 +1338,10 @@ func (c *Checker) tryIndex(iu indexUse) (bool, error) {
 			return false, err
 		}
 		if _, err := c.union(iu.idx, c.cInt); err != nil {
-			return false, err
+			return false, c.annotateMismatch(err, iu.idx, c.cInt, iu.idxSrc, iu.in)
 		}
 		if _, err := c.union(iu.result, e); err != nil {
-			return false, err
+			return false, c.annotateMismatch(err, iu.result, e, iu.src, iu.in)
 		}
 		return true, nil
 	case KMap:
@@ -1343,10 +1350,10 @@ func (c *Checker) tryIndex(iu indexUse) (bool, error) {
 			return false, err
 		}
 		if _, err := c.union(iu.idx, ks); err != nil {
-			return false, err
+			return false, c.annotateMismatch(err, iu.idx, ks, iu.idxSrc, iu.in)
 		}
 		if _, err := c.union(iu.result, vs); err != nil {
-			return false, err
+			return false, c.annotateMismatch(err, iu.result, vs, iu.src, iu.in)
 		}
 		return true, nil
 	}
@@ -1673,7 +1680,7 @@ func (c *Checker) genStmt(fn *FuncDecl, s Stmt) error {
 		if err != nil {
 			return err
 		}
-		c.indexUses = append(c.indexUses, indexUse{base: xs, idx: is, result: vs, in: srcFnName(fn.Name)})
+		c.indexUses = append(c.indexUses, indexUse{base: xs, idx: is, result: vs, src: st.Val, idxSrc: st.Target.Idx, in: srcFnName(fn.Name)})
 		return nil
 	case *FieldAssign:
 		xs, err := c.genExpr(fn, st.Target.X)
@@ -1766,13 +1773,16 @@ func (c *Checker) genStmt(fn *FuncDecl, s Stmt) error {
 				return newSlot(c, KVar) // throwaway, not bound to a name
 			}
 			if slot, ok := env[name]; ok {
-				return slot // reuse an existing local (flat function scope)
+				// := reuses the function-scoped binding rather than shadowing
+				// (issue #507); mark it so a later mismatch can say so.
+				c.redeclared = append(c.redeclared, slot)
+				return slot
 			}
 			return c.newLocal(fn.Name, name)
 		}
 		keySlot := bind(st.Key)
 		valSlot := bind(st.Val)
-		c.rangeUses = append(c.rangeUses, rangeUse{base: xs, key: keySlot, val: valSlot, hasVal: st.Val != "", in: srcFnName(fn.Name)})
+		c.rangeUses = append(c.rangeUses, rangeUse{base: xs, key: keySlot, val: valSlot, hasVal: st.Val != "", src: st.X, in: srcFnName(fn.Name)})
 		for _, s := range st.Body {
 			if err := c.genStmt(fn, s); err != nil {
 				return err
@@ -1903,7 +1913,7 @@ func (c *Checker) genExprInner(fn *FuncDecl, e Expr) (int, error) {
 			return 0, err
 		}
 		res := newSlot(c, KVar)
-		c.indexUses = append(c.indexUses, indexUse{base: xs, idx: is, result: res, in: srcFnName(fn.Name)})
+		c.indexUses = append(c.indexUses, indexUse{base: xs, idx: is, result: res, src: ex, idxSrc: ex.Idx, in: srcFnName(fn.Name)})
 		return res, nil
 	case *SliceExpr:
 		xs, err := c.genExpr(fn, ex.X)

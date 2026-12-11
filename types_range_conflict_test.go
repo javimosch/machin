@@ -82,3 +82,49 @@ func TestRangeMapValueTypeConflict(t *testing.T) {
 		t.Fatalf("expected type mismatch error, got %v", err)
 	}
 }
+
+// Issue #811: two range loops reusing `n` with different element types is a
+// type error (variables are function-scoped — issue #507), but the deferred
+// range resolution used to return union()'s bare "type mismatch: A vs B" with
+// no variable, function, or cause. The error must now name all three.
+func TestRangeReuseDifferentTypeNamesVariable(t *testing.T) {
+	prog := progFromSrc(t, `
+type P struct {
+	name string
+}
+func f() (r) {
+	for _, n := range []P{P{name: "x"}} {
+		println(n.name)
+	}
+	for _, n := range []string{"y"} {
+		println(n)
+	}
+	return 0
+}
+func main() { f() }
+`)
+	_, err := CompileToC(prog, false)
+	if err == nil {
+		t.Fatal("reusing a range variable with a different type typechecked")
+	}
+	msg := err.Error()
+	for _, want := range []string{"'n'", `"f"`, "does not shadow", "function-scoped"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("error %q missing %q", msg, want)
+		}
+	}
+}
+
+// The same reuse with the SAME element type stays legal — function scope means
+// one binding, not one binding per loop.
+func TestRangeReuseSameTypeCompiles(t *testing.T) {
+	prog := progFromSrc(t, `
+func main() {
+	for _, n := range []int{1, 2} { println(n) }
+	for _, n := range []int{3} { println(n + 1) }
+}
+`)
+	if _, err := CompileToC(prog, false); err != nil {
+		t.Fatalf("same-type range reuse should compile: %v", err)
+	}
+}
