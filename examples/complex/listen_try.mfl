@@ -1,0 +1,2 @@
+func main(){a,wa:=listen_on_try("127.0.0.1",19771)println("bind 1:",a>=0,"["+wa+"]")b,wb:=listen_on_try("127.0.0.1",19771)println("bind 2:",b,wb)c,wc:=listen_try(19772)println("wildcard:",c>=0,"["+wc+"]")d,wd:=listen_try(19772)println("wildcard again:",d,wd)e,we:=listen_on_try("no.such.host.invalid",0)println("bad host:",e,we)f,wf:=listen_try(70000)println("bad port:",f,wf)close(a)close(c)}
+

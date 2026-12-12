@@ -2092,6 +2092,10 @@ func (c *Checker) multiRetBuiltin(name string) (args []int, rets []int, ok bool)
 		return []int{c.cInt}, []int{c.cBytes, c.cString}, true
 	case "dial_timeout":
 		return []int{c.cString, c.cInt, c.cInt}, []int{c.cInt, c.cString}, true
+	case "listen_try":
+		return []int{c.cInt}, []int{c.cInt, c.cString}, true
+	case "listen_on_try":
+		return []int{c.cString, c.cInt}, []int{c.cInt, c.cString}, true
 	case "udp_recvfrom":
 		return []int{c.cInt}, []int{c.cBytes, c.cString, c.cInt}, true
 	case "rsa_generate":
@@ -3535,6 +3539,10 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		return 0, fmt.Errorf("sock_read returns 2 values; use: data, err := sock_read(fd)")
 	case "dial_timeout":
 		return 0, fmt.Errorf("dial_timeout returns 2 values; use: fd, err := dial_timeout(host, port, ms)")
+	case "listen_try":
+		return 0, fmt.Errorf("listen_try returns 2 values; use: fd, err := listen_try(port)")
+	case "listen_on_try":
+		return 0, fmt.Errorf("listen_on_try returns 2 values; use: fd, err := listen_on_try(host, port)")
 	case "udp_recvfrom":
 		return 0, fmt.Errorf("udp_recvfrom returns 3 values; use: data, addr, port := udp_recvfrom(fd)")
 	case "http_request":
