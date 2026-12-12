@@ -513,6 +513,8 @@ first := users[0]                                // value copy
 | `sleep(ms)`                 | suspend the current goroutine (milliseconds) |
 | `listen(port)`              | open a TCP listening socket                  |
 | `listen_on(host, port)` | bind a listening TCP socket to a **specific** address → fd (`-1` on error). `listen` hardcodes `INADDR_ANY`, so a server told to serve `127.0.0.1` is still reachable from the whole network; use this wherever the bind address is a security boundary. `""`/`"0.0.0.0"` = every interface |
+| `listen_err(port)` | `listen` with the failure reason **returned, nothing printed** → `(fd, "")`, or `-1` with `"inuse"`, `"unavailable"`, `"denied"` or `"error"`. Multi-assign only |
+| `listen_on_err(host, port)` | `listen_on` with the failure reason **returned, nothing printed** → `(fd, "")`, or `-1` with `"dns"`, `"inuse"`, `"unavailable"`, `"denied"` or `"error"`. Multi-assign only |
 | `accept(fd)`                | accept a connection, return its socket fd (accepted sockets get `TCP_NODELAY`) |
 | `dial(host, port)`          | open an outbound TCP connection, return its socket fd |
 | `dial_timeout(host, port, ms)` | connect within `ms` milliseconds → `(fd, "")`, or `-1` with `"refused"`, `"timeout"`, `"unreachable"`, `"dns"` or `"error"`. Bounds the connect, not name resolution. Multi-assign only |
@@ -578,7 +580,10 @@ first := users[0]                                // value copy
 **`listen(port)` returns `-1` when the port cannot be bound** — taken by another
 process, or privileged and you are not root. It prints the reason to stderr and
 returns, like `dial` does; it does not kill the process, so the caller decides
-whether to report, retry on another port, or fall back:
+whether to report, retry on another port, or fall back. When the caller emits
+its own structured error (e.g. one JSON line on stderr), that perror line would
+corrupt it — use `listen_err(port)` / `listen_on_err(host, port)` instead: same
+bind, `(fd, err)` out, nothing printed (`fd, err := listen_on_err("127.0.0.1", 8080)`):
 
 ```mfl
 srv := listen(port)

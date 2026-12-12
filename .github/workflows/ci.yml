@@ -322,7 +322,7 @@ jobs:
           fi
           echo "regex works on Windows: vendored TRE, output matches native"
 
-      - name: run the cross-compiled socket binary (sock_read, sock_shutdown, dial_timeout)
+      - name: run the cross-compiled socket binary (sock_read, sock_shutdown, dial_timeout, listen_*_err)
         shell: bash
         run: |
           set -euo pipefail
@@ -331,12 +331,12 @@ jobs:
           # the last line (does shutdown("read") wake a blocked read) is reported,
           # not asserted: that is only promised on Linux (it did not wake here)
           got=$(tr -d '\r' < /tmp/sock_out.txt | sed '$d')
-          expected=$(printf 'dial true []\nabc []\neof\ndial true []\nbad -1\nshut 0\ngot 4 eof []\ndial true []\ntimeout\n-1 refused\ndial true []\nshut 0')
+          expected=$(printf 'dial true []\nabc []\neof\ndial true []\nbad -1\nshut 0\ngot 4 eof []\ndial true []\ntimeout\n-1 refused\nwild true []\nbad -1 [dns]\nnope -1 [unavailable]\ndial true []\nshut 0')
           if [ "$got" != "$expected" ]; then
             echo "::error::windows socket binary produced [$got], expected [$expected]"
             exit 1
           fi
-          echo "sock_read, sock_shutdown and dial_timeout work on Windows"
+          echo "sock_read, sock_shutdown, dial_timeout and listen_*_err work on Windows"
 
 
   # The required status check. always() matters: a job skipped because a
