@@ -327,6 +327,22 @@ static int mfl_win_fsync(int fd) { return _commit(fd); }
 #define fsync mfl_win_fsync
 #endif
 
+/* #823: every fd the runtime opens is close-on-exec, like Go's os defaults —
+   a child spawned by system()/exec() must not inherit an open file either.
+   Windows handles are non-inheritable already; wasi has no exec. */
+#if defined(FD_CLOEXEC) && !defined(_WIN32)
+#define MFL_O_CLOEXEC O_CLOEXEC
+#else
+#define MFL_O_CLOEXEC 0
+#endif
+static FILE* mfl_fopen(const char* path, const char* mode) {
+    FILE* f = fopen(path, mode);
+#if defined(FD_CLOEXEC) && !defined(_WIN32)
+    if (f) fcntl(fileno(f), F_SETFD, FD_CLOEXEC);
+#endif
+    return f;
+}
+
 /* slices: a Go-style header over an unboxed backing array */
 typedef struct { void* data; int64_t len; int64_t cap; } mfl_slice;
 
@@ -1120,7 +1136,7 @@ static void mfl_rr_init(void) {
     const char* rec = getenv("MFL_RR_RECORD");
     const char* rep = getenv("MFL_RR_REPLAY");
     if (rec) {
-        mfl_rr_mode = 1; mfl_rr_out = fopen(rec, "w");
+        mfl_rr_mode = 1; mfl_rr_out = mfl_fopen(rec, "w");
         /* honest header: a boundary-unsafe program can't be faithfully replayed.
            The program path lets machin replay <trace> re-run without re-naming it. */
         if (mfl_rr_out) {
@@ -1132,7 +1148,7 @@ static void mfl_rr_init(void) {
         }
     } else if (rep) {
         mfl_rr_mode = 2;
-        FILE* f = fopen(rep, "r");
+        FILE* f = mfl_fopen(rep, "r");
         if (f) {
             int cap = 64; mfl_rr_trace = malloc(cap * sizeof(char*));
             char line[16384];
@@ -1908,7 +1924,7 @@ static void mfl_madvise_free(int64_t ptr, int64_t len) {
 typedef struct { int64_t ptr; int64_t len; } mfl_mmap_result;
 static mfl_mmap_result mfl_mmap_file(const char* path) {
     mfl_mmap_result R; R.ptr = 0; R.len = 0;
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | MFL_O_CLOEXEC);
     if (fd < 0) return R;
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return R; }
@@ -4825,7 +4841,7 @@ static char* mfl_read_file(const char* path) {
        it reproduces even after the original files are gone (the "mailable crash"). */
     if (mfl_rr_mode == 2) { size_t L; char* s = mfl_hexdec(mfl_io_pop(), &L); char* a = mfl_dup_arena(s, L); free(s); return a; }
     if (mfl_is_dir(path)) { if (mfl_rr_mode == 1) mfl_rr_io_log_bytes("", 0); return mfl_dup(""); }
-    FILE* f = fopen(path, "rb");
+    FILE* f = mfl_fopen(path, "rb");
     if (!f) { if (mfl_rr_mode == 1) mfl_rr_io_log_bytes("", 0); return mfl_dup(""); }
     /* #668: procfs/sysfs report st_size 0 but yield bytes on read, so ftell is
        only a capacity hint — read to EOF in a growable buffer (also safe when a
@@ -4847,7 +4863,7 @@ static char* mfl_read_file(const char* path) {
     return buf;
 }
 static int64_t mfl_write_file(const char* path, const char* content) {
-    FILE* f = fopen(path, "wb");
+    FILE* f = mfl_fopen(path, "wb");
     if (!f) return -1;
     size_t len = strlen(content);
     size_t w = fwrite(content, 1, len, f);
@@ -4855,7 +4871,7 @@ static int64_t mfl_write_file(const char* path, const char* content) {
 }
 /* write raw bytes to a file, NUL-safe (length-driven) — for binary uploads/assets. */
 static int64_t mfl_write_file_bytes(const char* path, mfl_bytes b) {
-    FILE* f = fopen(path, "wb");
+    FILE* f = mfl_fopen(path, "wb");
     if (!f) return -1;
     size_t w = b.len ? fwrite(b.data, 1, (size_t)b.len, f) : 0;
     fclose(f); return (int64_t)w;
@@ -4864,7 +4880,7 @@ static int64_t mfl_write_file_bytes(const char* path, mfl_bytes b) {
    with a single fwrite/fread. For large buffers that a bytes value cannot hold
    cheaply (e.g. a serialized KV cache). Returns bytes transferred, -1 on open. */
 static int64_t mfl_write_file_raw(const char* path, int64_t ptr, int64_t nbytes) {
-    FILE* f = fopen(path, "wb");
+    FILE* f = mfl_fopen(path, "wb");
     if (!f) return -1;
     size_t w = nbytes > 0 ? fwrite((const void*)(intptr_t)ptr, 1, (size_t)nbytes, f) : 0;
     fclose(f);
@@ -4888,8 +4904,8 @@ static int64_t mfl_write_file_raw(const char* path, int64_t ptr, int64_t nbytes)
 #ifdef _WIN32
 static int64_t mfl_write_file_at(const char* path, int64_t off, mfl_bytes b) {
     if (off < 0) return -1;
-    FILE* f = fopen(path, "r+b");
-    if (!f) f = fopen(path, "w+b"); /* not atomic: two first writers can race here (#816) */
+    FILE* f = mfl_fopen(path, "r+b");
+    if (!f) f = mfl_fopen(path, "w+b"); /* not atomic: two first writers can race here (#816) */
     if (!f) return -1;
     if (MFL_FSEEK(f, (MFL_OFF_T)off, SEEK_SET) != 0) { fclose(f); return -1; }
     size_t w = b.len ? fwrite(b.data, 1, (size_t)b.len, f) : 0;
@@ -4903,7 +4919,7 @@ static int64_t mfl_write_file_at(const char* path, int64_t off, mfl_bytes b) {
    there). pwrite also carries its own offset, so distinct-offset writers need no lock. */
 static int64_t mfl_write_file_at(const char* path, int64_t off, mfl_bytes b) {
     if (off < 0) return -1;
-    int fd = open(path, O_RDWR | O_CREAT, 0666);
+    int fd = open(path, O_RDWR | O_CREAT | MFL_O_CLOEXEC, 0666);
     if (fd < 0) return -1;
     int64_t done = 0;
     while (done < (int64_t)b.len) {
@@ -4917,7 +4933,7 @@ static int64_t mfl_write_file_at(const char* path, int64_t off, mfl_bytes b) {
 }
 #endif
 static int64_t mfl_read_file_raw(const char* path, int64_t ptr, int64_t nbytes) {
-    FILE* f = fopen(path, "rb");
+    FILE* f = mfl_fopen(path, "rb");
     if (!f) return -1;
     size_t r = nbytes > 0 ? fread((void*)(intptr_t)ptr, 1, (size_t)nbytes, f) : 0;
     fclose(f);
@@ -4952,7 +4968,7 @@ static int64_t mfl_rename_file(const char* from, const char* to) {
    filesystems reject fsync on a directory fd, and there the directory entry is
    not the thing at risk. */
 static int64_t mfl_fsync(const char* path) {
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | MFL_O_CLOEXEC);
     if (fd < 0) return -1;
     int r = fsync(fd);
     int e = errno;
@@ -4972,7 +4988,7 @@ static mfl_bytes mfl_read_file_bytes(const char* path) {
         if (L) memcpy(b.data, s, L); free(s); return b;
     }
     if (mfl_is_dir(path)) { if (mfl_rr_mode == 1) mfl_rr_io_log_bytes("", 0); return b; }
-    FILE* f = fopen(path, "rb");
+    FILE* f = mfl_fopen(path, "rb");
     if (!f) { if (mfl_rr_mode == 1) mfl_rr_io_log_bytes("", 0); return b; }
     /* #668: same read-to-EOF loop as mfl_read_file — procfs/sysfs files report
        size 0 but yield bytes on read. */
@@ -5009,7 +5025,7 @@ static mfl_bytes mfl_read_file_at(const char* path, int64_t off, int64_t nbytes)
         if (L) memcpy(b.data, s, L); free(s); return b;
     }
     if (off < 0 || nbytes <= 0 || mfl_is_dir(path)) { if (mfl_rr_mode == 1) mfl_rr_io_log_bytes("", 0); return b; }
-    FILE* f = fopen(path, "rb");
+    FILE* f = mfl_fopen(path, "rb");
     if (!f) { if (mfl_rr_mode == 1) mfl_rr_io_log_bytes("", 0); return b; }
     if (MFL_FSEEK(f, (MFL_OFF_T)off, SEEK_SET) != 0) { fclose(f); if (mfl_rr_mode == 1) mfl_rr_io_log_bytes("", 0); return b; }
     b.data = (uint8_t*)mfl_alloc((size_t)nbytes);
@@ -5022,6 +5038,9 @@ static mfl_slice mfl_list_dir(const char* path) {
     mfl_slice out = {0};
     DIR* d = opendir(path);
     if (!d) return out;
+#if defined(FD_CLOEXEC) && !defined(_WIN32) && !defined(__wasm__)
+    fcntl(dirfd(d), F_SETFD, FD_CLOEXEC);
+#endif
     struct dirent* e;
     while ((e = readdir(d))) {
         if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
@@ -5390,11 +5409,36 @@ static void mfl_net_init(void) { static int mfl_ws = 0; if (!mfl_ws) { WSADATA w
 #define MFL_CLOSESOCK(fd)      closesocket((SOCKET)(fd))
 #define MFL_SOCK_READ(fd,b,n)  recv((SOCKET)(fd), (char*)(b), (int)(n), 0)
 #define MFL_SOCK_WRITE(fd,b,n) send((SOCKET)(fd), (const char*)(b), (int)(n), 0)
+#define MFL_SOCK_CLOEXEC       0
+#define MFL_ACCEPT(fd)         accept((SOCKET)(fd), NULL, NULL)
 #else
 static void mfl_net_init(void) {}
 #define MFL_CLOSESOCK(fd)      close((int)(fd))
 #define MFL_SOCK_READ(fd,b,n)  read((int)(fd), (b), (n))
 #define MFL_SOCK_WRITE(fd,b,n) write((int)(fd), (b), (n))
+/* #823: every fd the runtime hands out is close-on-exec, like Go's net/os
+   defaults — a system()/exec() child must not inherit a listening socket (a
+   jailed child kept the port bound after its parent died). Winsock handles
+   are non-inheritable already, so the flag is POSIX-only. */
+#if defined(SOCK_CLOEXEC)
+#define MFL_SOCK_CLOEXEC       SOCK_CLOEXEC
+#else
+#define MFL_SOCK_CLOEXEC       0
+#endif
+#if defined(__linux__) || defined(__ANDROID__)
+#define MFL_ACCEPT(fd)         accept4((int)(fd), NULL, NULL, SOCK_CLOEXEC)
+#else
+/* no accept4 (macOS, the BSDs): the accepted fd is inheritable only for the
+   few instructions before fcntl lands */
+static int mfl_accept_cloexec(int fd) {
+    int r = accept(fd, NULL, NULL);
+#ifdef FD_CLOEXEC
+    if (r >= 0) fcntl(r, F_SETFD, FD_CLOEXEC);
+#endif
+    return r;
+}
+#define MFL_ACCEPT(fd)         mfl_accept_cloexec(fd)
+#endif
 #endif
 `
 
@@ -5461,7 +5505,7 @@ static const char* mfl_resolv_path(void) {
    families are collected so a later DNS pass never fights a hosts hit. */
 static int mfl_hosts_lookup(const char* node, int want4, int want6,
                             mfl_raddr* out, int max) {
-    FILE* f = fopen(mfl_hosts_path(), "r");
+    FILE* f = mfl_fopen(mfl_hosts_path(), "r");
     if (!f) return 0;
     char line[512];
     int n = 0;
@@ -5503,7 +5547,7 @@ static void mfl_resolv_load(mfl_rns* nss, int maxns,
                             char search[][256], int maxcand,
                             int* nns, int* nsearch, int* ndots) {
     *nns = 0; *nsearch = 0; *ndots = 1;
-    FILE* f = fopen(mfl_resolv_path(), "r");
+    FILE* f = mfl_fopen(mfl_resolv_path(), "r");
     if (!f) return;
     char line[512];
     while (fgets(line, sizeof(line), f)) {
@@ -5759,7 +5803,7 @@ static int mfl_dns_open(const mfl_rns* ns) {
         memcpy(&s->sin6_addr, &ns->a6, 16);
         sl = sizeof(*s);
     }
-    int fd = socket(ns->family, SOCK_DGRAM, 0);
+    int fd = socket(ns->family, SOCK_DGRAM | MFL_SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     if (connect(fd, (struct sockaddr*)&sa, sl) != 0) { close(fd); return -1; }
     return fd;
@@ -6046,7 +6090,7 @@ static int64_t mfl_listen_on(const char* host, int64_t port) {
     }
     int fd = -1;
     for (rp = res; rp; rp = rp->ai_next) {
-        fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        fd = socket(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
         if (fd < 0) continue;
         int opt = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
         if (bind(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0 && listen(fd, SOMAXCONN) == 0) break;
@@ -6062,7 +6106,7 @@ static int64_t mfl_listen(int64_t port) {
     /* replay: return the recorded fd without binding a real port (it may be taken, and
        no bytes flow through it on replay anyway — reads are served from the I/O log). */
     if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = socket(AF_INET, SOCK_STREAM | MFL_SOCK_CLOEXEC, 0);
     if (fd < 0) { perror("listen: socket"); if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
     int opt = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
     struct sockaddr_in a; memset(&a, 0, sizeof(a));
@@ -6091,7 +6135,7 @@ static int64_t mfl_accept(int64_t fd) {
         fprintf(stderr, "accept: not a listening socket (fd %lld) -- listen() returns -1 when the port cannot be bound; check it\n", (long long)fd);
         exit(1);
     }
-    int64_t r = accept((int)fd, NULL, NULL);
+    int64_t r = MFL_ACCEPT(fd);
     /* TCP_NODELAY on every accepted socket (#832): a response's small tail can
        otherwise stall up to a delayed-ACK timeout behind Nagle once a conn is
        kept alive. Unconditional like SO_REUSEADDR on listen — a server socket
@@ -6154,7 +6198,7 @@ static int64_t mfl_dial(const char* host, int64_t port) {
     if (mfl_getaddrinfo(host, ps, &hints, &res) != 0) { if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
     int fd = -1;
     for (rp = res; rp; rp = rp->ai_next) {
-        fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        fd = socket(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
         if (fd < 0) continue;
         if (connect(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0) break;
         MFL_CLOSESOCK(fd); fd = -1;
@@ -6352,7 +6396,7 @@ static mfl_dial_timeout_result mfl_dial_timeout(const char* host, int64_t port, 
         if (ms > 0) deadline = mfl_mono_ms() + (ms > 1000000000000LL ? 1000000000000LL : ms);
         for (rp = res; rp; rp = rp->ai_next) {
             if (deadline >= 0 && mfl_mono_ms() >= deadline) { err = "timeout"; break; }
-            fd = (int)socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+            fd = (int)socket(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
             if (fd < 0) { fd = -1; continue; }
             if (mfl_sock_blocking(fd, 0) != 0) {
                 err = "error";
@@ -6558,7 +6602,7 @@ static void mfl_close(int64_t fd) { mfl_wlock_close(fd); }
 static int64_t mfl_udp_socket(int64_t port) {
     if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
     mfl_net_init();
-    int fd = (int)socket(AF_INET, SOCK_DGRAM, 0);
+    int fd = (int)socket(AF_INET, SOCK_DGRAM | MFL_SOCK_CLOEXEC, 0);
     if (fd < 0) { if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
     struct sockaddr_in a; memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -7075,7 +7119,7 @@ static SSL* mfl_tls_dial_e(const char* host, int port, const char** stage) {
     if (mfl_getaddrinfo(host, ports, &hints, &res) != 0) { if (stage) *stage = "dns"; return NULL; }
     int fd = -1;
     for (struct addrinfo* a = res; a; a = a->ai_next) {
-        fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        fd = socket(a->ai_family, a->ai_socktype | MFL_SOCK_CLOEXEC, a->ai_protocol);
         if (fd < 0) continue;
         if (connect(fd, a->ai_addr, (int)a->ai_addrlen) == 0) break;
         MFL_CLOSESOCK(fd);
@@ -7347,7 +7391,7 @@ static int mfl_tcp_dial_e(const char* host, int port, const char** stage, long l
     if (mfl_getaddrinfo(host, ps, &hints, &res) != 0) { if (stage) *stage = "dns"; return -1; }
     int fd = -1, timedout = 0;
     for (rp = res; rp; rp = rp->ai_next) {
-        fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        fd = socket(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
         if (fd < 0) continue;
         mfl_http_set_timeout(fd, ms);
         if (connect(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0) break;
@@ -8092,7 +8136,7 @@ static void mfl_wst_rand(unsigned char* buf, int n) {
 #ifdef _WIN32
     for (int i = 0; i < n; i++) { unsigned int r = 0; rand_s(&r); buf[i] = (unsigned char)r; }
 #else
-    FILE* f = fopen("/dev/urandom", "rb");
+    FILE* f = mfl_fopen("/dev/urandom", "rb");
     if (f) {
         size_t got = fread(buf, 1, (size_t)n, f);
         fclose(f);
@@ -8681,7 +8725,7 @@ static char* mfl_crypto_file_digest(const char* path, const EVP_MD* md) {
     if (mfl_rr_mode == 2) { size_t L; char* s = mfl_hexdec(mfl_io_pop(), &L); char* a = mfl_dup_arena(s, L); free(s); return a; }
     char hex[2 * EVP_MAX_MD_SIZE + 1];
     hex[0] = 0;
-    FILE* f = fopen(path, "rb");
+    FILE* f = mfl_fopen(path, "rb");
     if (f) {
         EVP_MD_CTX* c = EVP_MD_CTX_new();
         int ok = c != NULL && EVP_DigestInit_ex(c, md, NULL) == 1;
@@ -9972,7 +10016,7 @@ func (g *cgen) program(p *Program) (string, error) {
 		out.WriteString(`static void mfl_cov_dump(void) {
     const char* p = getenv("MFL_COVER_OUT");
     if (!p) return;
-    FILE* f = fopen(p, "w");
+    FILE* f = mfl_fopen(p, "w");
     if (!f) return;
     for (int i = 0; i < ` + fmt.Sprint(len(g.covNames)) + `; i++)
         fprintf(f, "%s %s\n", mfl_cov[i] ? "hit" : "miss", mfl_cov_names[i]);
