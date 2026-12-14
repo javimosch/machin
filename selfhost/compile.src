@@ -137,7 +137,7 @@ func compile_to_c(path, full) {
     g_glob_ln = cur_litnodes
     g_glob_li = cur_litinsts
     if has_main == 1 { instantiate("main") }
-    for _, en := range exported { instantiate(en) }
+    for _, en := range exported { instantiate_export(en) }
     if g_unsupported == 1 { g_compile_rc = 3  return }
     solve()
     resolve_deferred()

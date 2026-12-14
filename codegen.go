@@ -28,6 +28,23 @@ func CompileToCTarget(p *Program, safe bool, target string) (string, []string, e
 	if err != nil {
 		return "", nil, err
 	}
+	if target == targetWasm {
+		// An `export func` is one host-callable symbol, but monomorphization can
+		// give it several concrete signatures (internal calls at different
+		// types). Only the export root's instance carries the export name
+		// (#841), so extra instances no longer collide — but the host still
+		// gets whichever signature the root defaulted to, silently. Reject the
+		// ambiguity the same way wasm-freestanding and android-lib do.
+		seen := map[string]int{}
+		for _, inst := range c.Reps() {
+			if src := c.SrcFunc(inst); c.exportSrc[src.Name] {
+				seen[src.Name]++
+				if seen[src.Name] > 1 {
+					return "", nil, fmt.Errorf("wasm target: export %q is used with more than one set of types; an export needs exactly one — pin the parameter types at the internal call sites or split the function", src.Name)
+				}
+			}
+		}
+	}
 	if target == targetWasmFreestanding {
 		if safe {
 			return "", nil, fmt.Errorf("wasm-freestanding: --safe %s (it reports through libc)", freestandingWhy)
@@ -10072,8 +10089,11 @@ func (g *cgen) program(p *Program) (string, error) {
 		// Under wasm, an `export func` is exported to the host under its clean source
 		// name (so JS calls instance.exports.render, not the mangled C symbol). The
 		// attribute on the prototype also forces the export — no linker flag needed.
+		// Only the instance chosen as the export root carries it (#841): other
+		// monomorphizations of the same source function must not duplicate the
+		// export name.
 		if g.wasm() && !g.freestanding() {
-			if src := g.c.SrcFunc(inst); g.c.exportSrc[src.Name] {
+			if src := g.c.SrcFunc(inst); g.c.exportSrc[src.Name] && g.c.CName(inst) == g.c.ExportCName(src.Name) {
 				fmt.Fprintf(&out, "__attribute__((export_name(%q))) ", src.Name)
 			}
 		}

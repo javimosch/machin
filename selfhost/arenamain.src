@@ -85,7 +85,7 @@ func main() {
         gi = gi + 1
     }
     if has_main == 1 { instantiate("main") }
-    for _, en := range exported { instantiate(en) }
+    for _, en := range exported { instantiate_export(en) }
     if g_unsupported == 1 { write(1, "(unsupported)\n")  return }
     solve()
     resolve_deferred()

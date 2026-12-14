@@ -109,27 +109,30 @@ type Checker struct {
 	curExpr Expr       // expression being constraint-generated; recorded by addPair
 	plus    []plusCons // overloaded '+' constraints, resolved by fixpoint
 
-	lenArgs    []int      // slots passed to len(); must resolve to string/slice/map
-	strArgs    []int      // slots passed to str(); must resolve to a number, bool, or string
-	fieldUses  []fieldUse // struct field access/assign, resolved after solve
-	indexUses  []indexUse // x[i] access/assign, resolved after solve (slice or map)
-	rangeUses  []rangeUse // for-range loops, resolved after solve
-	sliceUses  []sliceUse // x[lo:hi] slice-range, resolved after solve (slice, string, or bytes)
+	lenArgs   []int      // slots passed to len(); must resolve to string/slice/map
+	strArgs   []int      // slots passed to str(); must resolve to a number, bool, or string
+	fieldUses []fieldUse // struct field access/assign, resolved after solve
+	indexUses []indexUse // x[i] access/assign, resolved after solve (slice or map)
+	rangeUses []rangeUse // for-range loops, resolved after solve
+	sliceUses []sliceUse // x[lo:hi] slice-range, resolved after solve (slice, string, or bytes)
 
 	// monomorphization: each call instantiates a fresh copy of the callee, so a
 	// function is specialized per concrete call-site type (deduped at codegen).
-	instFn      map[string]*FuncDecl               // instance name -> source function
-	instStack   map[string]string                  // source name -> instance being generated (recursion)
-	instOrder   []string                           // instances in creation order
-	instCounter int                                // unique instance ids
-	callInst    map[string]map[*Call]string        // enclosing instance -> call node -> callee instance
-	closureInst map[string]map[*MakeClosure]string // enclosing instance -> closure node -> lambda instance
-	cnameOf     map[string]string                  // instance -> C function name (deduped)
-	reps        []string                           // representative instances (one C function each)
-	exportSrc   map[string]bool                    // source names declared `export func`
-	hasMainFn   bool                               // program defines a main function
-	globalSlot  map[string]int                     // package-global name -> type slot
-	globalOrder []string                           // package globals in declaration order
+	instFn       map[string]*FuncDecl               // instance name -> source function
+	instStack    map[string]string                  // source name -> instance being generated (recursion)
+	instOrder    []string                           // instances in creation order
+	instCounter  int                                // unique instance ids
+	callInst     map[string]map[*Call]string        // enclosing instance -> call node -> callee instance
+	closureInst  map[string]map[*MakeClosure]string // enclosing instance -> closure node -> lambda instance
+	cnameOf      map[string]string                  // instance -> C function name (deduped)
+	reps         []string                           // representative instances (one C function each)
+	exportSrc    map[string]bool                    // source names declared `export func`
+	exportInst   map[string]string                  // export src name -> the instance the host calls (#841)
+	floatArgs    []int                              // slots passed to float(); lets a warning spot int-defaulted export params
+	numDefaulted map[int]bool                       // slot roots defaulted KNum->KInt (never concretely int)
+	hasMainFn    bool                               // program defines a main function
+	globalSlot   map[string]int                     // package-global name -> type slot
+	globalOrder  []string                           // package globals in declaration order
 
 	// diagnostic provenance (issue #551): tracks which slots a `:=` actually
 	// redeclared, so a mismatch error only appends the "does not shadow" hint
@@ -184,6 +187,19 @@ func (c *Checker) ExportNames() []string {
 		}
 	}
 	return out
+}
+
+// ExportCName returns the C name of the single instance exported to the host
+// under src — the export root's instance, which may be a reused internal
+// instantiation (#841). Empty when src is not an export. Call after
+// finalizeMono: deduplicated instances share the representative's C name, so
+// comparing CName(inst) picks the rep that carries the export_name attribute.
+func (c *Checker) ExportCName(src string) string {
+	inst, ok := c.exportInst[src]
+	if !ok {
+		return ""
+	}
+	return c.cnameOf[inst]
 }
 
 // rangeUse defers a for-range: once base resolves, key/val are bound to the
@@ -657,6 +673,29 @@ func pluralVals(n int) string {
 	return fmt.Sprintf("%d values", n)
 }
 
+// instantiateExport roots an `export func` (#841). When the function already
+// has exactly one instance — created as a callee while main (or an earlier
+// export) was checked — that instance IS the export: reusing it keeps the
+// host-facing signature identical to the internal call site's instead of
+// adding a second, default-int-typed instance that would also carry the
+// export name. With zero or several instances there is no unique internal
+// signature to reuse, so a fresh root instance is made (its unconstrained
+// parameters default to int, as before).
+func (c *Checker) instantiateExport(name string) (string, error) {
+	var sole string
+	n := 0
+	for _, inst := range c.instOrder {
+		if c.instFn[inst].Name == name {
+			sole = inst
+			n++
+		}
+	}
+	if n == 1 {
+		return sole, nil
+	}
+	return c.instantiate(name)
+}
+
 // instantiate creates a fresh specialization of a function (new parameter,
 // return, and local slots) and generates its body's constraints. A recursive
 // call reuses the in-progress instance (monomorphic recursion). The caller
@@ -743,19 +782,21 @@ func checkSurface(p *Program) (*Checker, error) {
 
 func checkMode(p *Program, allRoots, surface bool) (*Checker, error) {
 	c := &Checker{
-		free:        map[int]bool{},
-		funcs:       map[string]*FuncDecl{},
-		funcParam:   map[string][]int{},
-		funcRets:    map[string][]int{},
-		vars:        map[string]map[string]int{},
-		localOrder:  map[string][]string{},
-		nodeSlot:    map[string]map[Node]int{},
-		structs:     map[string]*TypeDecl{},
-		instFn:      map[string]*FuncDecl{},
-		instStack:   map[string]string{},
-		callInst:    map[string]map[*Call]string{},
-		closureInst: map[string]map[*MakeClosure]string{},
-		externs:     map[string]*ExternFunc{},
+		free:         map[int]bool{},
+		funcs:        map[string]*FuncDecl{},
+		funcParam:    map[string][]int{},
+		funcRets:     map[string][]int{},
+		vars:         map[string]map[string]int{},
+		localOrder:   map[string][]string{},
+		nodeSlot:     map[string]map[Node]int{},
+		structs:      map[string]*TypeDecl{},
+		instFn:       map[string]*FuncDecl{},
+		instStack:    map[string]string{},
+		callInst:     map[string]map[*Call]string{},
+		closureInst:  map[string]map[*MakeClosure]string{},
+		externs:      map[string]*ExternFunc{},
+		exportInst:   map[string]string{},
+		numDefaulted: map[int]bool{},
 	}
 	c.cBool = newSlot(c, KBool)
 	c.cString = newSlot(c, KString)
@@ -925,9 +966,11 @@ func checkMode(p *Program, allRoots, surface bool) (*Checker, error) {
 		}
 	}
 	for _, name := range exported {
-		if _, err := c.instantiate(name); err != nil {
+		inst, err := c.instantiateExport(name)
+		if err != nil {
 			return nil, err
 		}
+		c.exportInst[name] = inst
 	}
 	// --all (#645): every declaration with NO instance yet is also a root, so
 	// unreachable library functions get typechecked too. Functions already
@@ -968,6 +1011,9 @@ func checkMode(p *Program, allRoots, surface bool) (*Checker, error) {
 		r := c.find(i)
 		if c.kind[r] == KVar {
 			c.free[r] = true // unconstrained; only surfaceType tells it from a real int
+		}
+		if c.kind[r] == KNum {
+			c.numDefaulted[r] = true // flexible numeric that was never concretely int
 		}
 		if c.kind[r] == KVar || c.kind[r] == KNum {
 			c.kind[r] = KInt
@@ -2777,6 +2823,7 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 			return 0, fmt.Errorf("float: 1 arg")
 		}
 		c.addPair(argSlots[0], newSlot(c, KNum))
+		c.floatArgs = append(c.floatArgs, argSlots[0])
 		return c.cFloat, nil
 	case "f64_bits":
 		// reinterpret a double's IEEE-754 bits as an int64 (for byte serialization)

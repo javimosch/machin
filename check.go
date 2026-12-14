@@ -216,6 +216,13 @@ func analyzeSourceSpan(combined string, srcNames []string, files []DiagFile, all
 					d.Line = declLine[af.Decl]
 					warns = append(warns, d)
 				}
+
+				// export phase: an `export func` parameter that defaults to int while
+				// its only numeric use is float() — the host must then pass an i64
+				// (BigInt) and any fraction is silently truncated (#841). Advisory.
+				for _, d := range exportFloatWarnings(c) {
+					warns = append(warns, d)
+				}
 			}
 		}
 	}
@@ -456,6 +463,44 @@ func diagContext(p *Program, err error) error {
 		}
 	}
 	return err
+}
+
+// exportFloatWarnings flags `export func` parameters that defaulted to int even
+// though their type class reaches a float() call — i.e. every constraint on the
+// parameter was numeric-flexible and at least one consumer converts it with
+// float(). The host then sees an i64 parameter and a fractional argument is
+// silently truncated or rejected (#841). Advisory: the int default is a valid
+// typing, just usually not the one the author meant at the host boundary.
+func exportFloatWarnings(c *Checker) []Diagnostic {
+	if len(c.exportInst) == 0 || len(c.floatArgs) == 0 {
+		return nil
+	}
+	floatRoots := map[int]bool{}
+	for _, s := range c.floatArgs {
+		floatRoots[c.find(s)] = true
+	}
+	var out []Diagnostic
+	for _, inst := range c.exportInst {
+		fn := c.SrcFunc(inst)
+		for i, p := range c.funcParam[inst] {
+			if i >= len(fn.Params) {
+				continue // leading captured params (lambdas are never exported, but stay safe)
+			}
+			r := c.find(p)
+			if c.numDefaulted[r] && floatRoots[r] {
+				name := fn.Params[i]
+				out = append(out, Diagnostic{
+					Severity: "warning",
+					Phase:    "typecheck",
+					Code:     "EXP001",
+					Message: fmt.Sprintf("export func %q parameter %q defaults to int — it is only ever passed to float(), so a host must send an i64 (BigInt); to take a float instead, constrain it (e.g. `%s = %s + 0.0`)",
+						fn.Name, name, name, name),
+					Decl: fn.Name,
+				})
+			}
+		}
+	}
+	return out
 }
 
 func classifyParse(msg string) string {

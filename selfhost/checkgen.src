@@ -286,6 +286,23 @@ func instantiate(name) (id) {
     istack_pop()
 }
 
+// instantiate_export roots an `export func` (#841): when the function already
+// has exactly one instance — created as a callee while main (or an earlier
+// export) was checked — that instance IS the export; reuse it rather than add
+// a second, default-typed instance that would carry the same export name.
+// With zero or several instances a fresh root is made, as before.
+func instantiate_export(name) {
+    n := 0
+    sole := -1
+    i := 0
+    for i < len(g_insts) {
+        if g_insts[i].src == name { n = n + 1  sole = i }
+        i = i + 1
+    }
+    if n == 1 { return }
+    instantiate(name)
+}
+
 // ---- constraint stores ----
 var g_pa = []int{}       // pair lhs
 var g_pb = []int{}       // pair rhs
