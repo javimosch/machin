@@ -695,7 +695,11 @@ id(42); id("hi"); id(3.14)   // → three native functions
   "<mod>"` becomes a wasm import the host supplies (`import_module`/`import_name`);
   and the POSIX socket/tty runtime is emitted only when used (so a frontend module
   references no `socket()`/`termios`). machin ints are i64 (`BigInt` across the JS
-  boundary); strings are pointers into the exported `memory`.
+  boundary); strings are pointers into the exported `memory`. An `export func`
+  the program already calls exports that call's instance signature; one used at
+  more than one set of types is rejected (the host could not pick a signature),
+  and one never called internally gets a root instantiation whose unconstrained
+  parameters default to int like any other slot.
   `machin build --target windows` cross-compiles to a Windows x86-64 `.exe` via
   `zig cc -target x86_64-windows-gnu` (also single-binary; `ZIG=` overrides). The
   Windows port (issue #517) covers the POSIX-independent core under mingw-w64 —
