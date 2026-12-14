@@ -681,7 +681,12 @@ id(42); id("hi"); id(3.14)   // → three native functions
   via `zig cc` — zig bundles clang + a wasi-libc, so it is a single-binary C→wasm
   toolchain (override with `ZIG=`). For the wasm target: each `export func`
   becomes a wasm export (under its source name, via an `export_name` attribute)
-  and a reachability root, so a module needs no `main`; a headerless `extern
+  and a reachability root, so a module needs no `main`. An export is ONE
+  host-callable symbol: when the function is also called internally, the
+  export reuses that call site's instantiation (so the host sees the same
+  signature internal callers get), and an export used at more than one set of
+  types is rejected — constrain the parameter types or split the function.
+  A headerless `extern
   "<mod>"` becomes a wasm import the host supplies (`import_module`/`import_name`);
   and the POSIX socket/tty runtime is emitted only when used (so a frontend module
   references no `socket()`/`termios`). machin ints are i64 (`BigInt` across the JS
