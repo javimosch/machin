@@ -474,7 +474,7 @@ func machinGuide() guideCatalog {
 			// websocket
 			{"wss_open", "(string[, []string]) -> int", "open a wss:// WebSocket -> handle (0 on fail). Optional header lines like \"Authorization: Bearer x\" are sent on the upgrade request; a line containing CR/LF is refused (0)", "ws"},
 			{"wss_send", "(int, string) -> int", "send a text message", "ws"},
-			{"wss_recv", "(int) -> string", "next message (blocks; \"\" on close; auto ping/pong)", "ws"},
+			{"wss_recv", "(int) -> string", "next message (blocks; \"\" on close; auto ping/pong). A handle is safe to share across goroutines — one may block here while another wss_sends (one reader per handle)", "ws"},
 			{"wss_send_bin", "(int, bytes) -> int", "send a binary message (opcode 0x2) — NUL-safe, for binary protocols", "ws"},
 			{"wss_recv_bin", "(int) -> bytes", "next message as bytes (blocks; empty bytes on close; NUL-safe)", "ws"},
 			{"wss_close", "(int) -> int", "send close and tear down", "ws"},
