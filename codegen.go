@@ -7877,15 +7877,41 @@ static mfl_http_result mfl_http_request(const char* method, const char* url, mfl
 // and automatic ping->pong / close handling. The connection is held as an int64
 // handle (a pointer), matching how machin carries opaque FFI handles.
 const wssRuntime = `
-typedef struct { SSL* ssl; } mfl_ws;
+#ifndef _WIN32
+#include <poll.h>
+#endif
+/* One SSL object must never be used by two threads at once, so mu guards every
+   SSL call. That lets one goroutine block in wss_recv while another wss_sends:
+   the receiver waits for data in poll(), WITHOUT the lock, and takes it only to
+   read. wss_close still belongs to one goroutine, after the receiver is done. */
+typedef struct { SSL* ssl; pthread_mutex_t mu; } mfl_ws;
 
 /* read exactly n bytes from the TLS stream; 0 ok, -1 on EOF/error */
-static int mfl_ssl_read_n(SSL* ssl, unsigned char* buf, size_t n) {
+static void mfl_ws_wait(int fd) {
+#ifdef _WIN32
+    WSAPOLLFD p; p.fd = (SOCKET)fd; p.events = POLLRDNORM; p.revents = 0;
+    WSAPoll(&p, 1, -1);
+#else
+    struct pollfd p; p.fd = fd; p.events = POLLIN; p.revents = 0;
+    poll(&p, 1, -1);
+#endif
+}
+
+static int mfl_ssl_read_n(mfl_ws* w, unsigned char* buf, size_t n) {
     size_t got = 0;
     while (got < n) {
-        int r = SSL_read(ssl, buf + got, (int)(n - got));
-        if (r <= 0) return -1;
-        got += (size_t)r;
+        pthread_mutex_lock(&w->mu);
+        int pending = SSL_pending(w->ssl);
+        int fd = SSL_get_fd(w->ssl);
+        pthread_mutex_unlock(&w->mu);
+        if (!pending) mfl_ws_wait(fd);
+        pthread_mutex_lock(&w->mu);
+        ERR_clear_error();
+        int r = SSL_read(w->ssl, buf + got, (int)(n - got));
+        int e = r > 0 ? 0 : SSL_get_error(w->ssl, r);
+        pthread_mutex_unlock(&w->mu);
+        if (r > 0) got += (size_t)r;
+        else if (e != SSL_ERROR_WANT_READ) return -1;
     }
     return 0;
 }
@@ -7927,7 +7953,9 @@ static void mfl_ws_frame(mfl_ws* w, int opcode, const unsigned char* payload, si
     unsigned char* buf = (unsigned char*)malloc(h + len);
     memcpy(buf, hdr, h);
     for (size_t k = 0; k < len; k++) buf[h + k] = payload[k] ^ mask[k & 3];
+    pthread_mutex_lock(&w->mu);
     SSL_write(w->ssl, buf, (int)(h + len));
+    pthread_mutex_unlock(&w->mu);
     free(buf);
 }
 
@@ -7985,6 +8013,10 @@ static int64_t mfl_wss_open_real(const char* url, const char* extra) {
 
     mfl_ws* w = (mfl_ws*)malloc(sizeof(mfl_ws));
     w->ssl = ssl;
+    pthread_mutex_init(&w->mu, NULL);
+    /* a non-data record (TLS 1.3 session ticket) must hand control back instead
+       of blocking inside SSL_read while the lock is held */
+    SSL_clear_mode(ssl, SSL_MODE_AUTO_RETRY);
     return (int64_t)(intptr_t)w;
 }
 /* record/replay: the handshake is external I/O — replay returns the recorded handle
@@ -8051,23 +8083,23 @@ static unsigned char* mfl_ws_recv_raw(mfl_ws* w, size_t* outlen) {
     size_t mlen = 0;
     for (;;) {
         unsigned char hd[2];
-        if (mfl_ssl_read_n(w->ssl, hd, 2) < 0) { free(msg); return NULL; }
+        if (mfl_ssl_read_n(w, hd, 2) < 0) { free(msg); return NULL; }
         int fin = hd[0] & 0x80;
         int opcode = hd[0] & 0x0f;
         int masked = hd[1] & 0x80;
         uint64_t len = hd[1] & 0x7f;
         if (len == 126) {
             unsigned char e[2];
-            if (mfl_ssl_read_n(w->ssl, e, 2) < 0) { free(msg); return NULL; }
+            if (mfl_ssl_read_n(w, e, 2) < 0) { free(msg); return NULL; }
             len = ((uint64_t)e[0] << 8) | e[1];
         } else if (len == 127) {
             unsigned char e[8];
-            if (mfl_ssl_read_n(w->ssl, e, 8) < 0) { free(msg); return NULL; }
+            if (mfl_ssl_read_n(w, e, 8) < 0) { free(msg); return NULL; }
             len = 0;
             for (int s = 0; s < 8; s++) len = (len << 8) | e[s];
         }
         unsigned char mk[4] = {0,0,0,0};
-        if (masked && mfl_ssl_read_n(w->ssl, mk, 4) < 0) { free(msg); return NULL; }
+        if (masked && mfl_ssl_read_n(w, mk, 4) < 0) { free(msg); return NULL; }
         /* only continuation, text, binary, close, ping and pong exist: anything
            else must not reach the reassembly below */
         if (opcode > 0xA || (opcode > 0x2 && opcode < 0x8)) { free(msg); return NULL; }
@@ -8078,7 +8110,7 @@ static unsigned char* mfl_ws_recv_raw(mfl_ws* w, size_t* outlen) {
         }
         unsigned char* pl = (unsigned char*)malloc(len ? len : 1);
         if (!pl) { free(msg); return NULL; }
-        if (len && mfl_ssl_read_n(w->ssl, pl, len) < 0) { free(pl); free(msg); return NULL; }
+        if (len && mfl_ssl_read_n(w, pl, len) < 0) { free(pl); free(msg); return NULL; }
         if (masked) for (uint64_t k = 0; k < len; k++) pl[k] ^= mk[k & 3];
 
         if (opcode == 0x9) { mfl_ws_frame(w, 0xA, pl, len); free(pl); continue; } /* ping -> pong */
@@ -8139,6 +8171,7 @@ static int64_t mfl_wss_close(int64_t h) {
     if (!w) return -1;
     mfl_ws_frame(w, 0x8, NULL, 0);
     mfl_tls_hangup(w->ssl);
+    pthread_mutex_destroy(&w->mu);
     free(w);
     return 0;
 }
