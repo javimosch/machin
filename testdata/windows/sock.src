@@ -65,6 +65,18 @@ func main() {
     gone, refused := dial_timeout("127.0.0.1", 39762, 8000)
     println(str(gone) + " " + refused)
 
+    // listen_try/listen_on_try: the quiet variants report instead of perror'ing.
+    // Only cases every platform answers the same: a dns failure, an out-of-range
+    // port, and a successful ephemeral bind (in_use is NOT asserted — Windows
+    // SO_REUSEADDR allows a second bind where Linux refuses it).
+    lq, lqe := listen_on_try("no-such-host.invalid", 0)
+    println("lt " + str(lq) + " " + lqe)
+    lr, lre := listen_try(70000)
+    println("lt " + str(lr) + " " + lre)
+    ls, lse := listen_on_try("127.0.0.1", 0)
+    println("lt " + str(ls >= 0) + " [" + lse + "]")
+    close(ls)
+
     // informational: does shutting down reading wake a blocked read here?
     fd = open("s")
     done := make(chan string)
