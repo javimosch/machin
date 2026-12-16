@@ -362,6 +362,42 @@ func TestWindowsTLSCompiles(t *testing.T) {
 	}
 }
 
+// A program that uses only wss_* or https_* (no socket builtin) still needs the
+// socket runtime the TLS code calls into (#847).
+func TestWindowsTLSOnlyPullsSocketRuntime(t *testing.T) {
+	for name, src := range map[string]string{
+		"wss": `func main() {
+	ws := wss_open("wss://example.com", []string{})
+	wss_close(ws)
+}`,
+		"https": `func main() {
+	code, body, err := http_get("https://example.com")
+	println(str(code) + body + err)
+}`,
+	} {
+		prog, err := ParseProgram([]string{normalize(src)})
+		if err != nil {
+			t.Fatalf("%s: parse: %v", name, err)
+		}
+		winC, _, err := CompileToCTarget(prog, false, targetWindows)
+		if err != nil {
+			t.Fatalf("%s: compile: %v", name, err)
+		}
+		if !strings.Contains(winC, "static mfl_conn_tls_io mfl_conn_tls;") {
+			t.Fatalf("%s: windows C lacks the socket runtime", name)
+		}
+
+		sslDir := os.Getenv("MACHIN_WIN_OPENSSL_TEST")
+		if sslDir == "" || exec.Command(zigPath(), "version").Run() != nil {
+			continue // link check needs zig and a mingw OpenSSL
+		}
+		t.Setenv("MACHIN_WIN_OPENSSL", sslDir)
+		if err := BuildWindows(prog, t.TempDir()+"/a.exe", false); err != nil {
+			t.Fatalf("%s: BuildWindows: %v", name, err)
+		}
+	}
+}
+
 // windowsLinkLibs picks the -L/-l tail for a windows build. -lssl only when
 // TLS is used (crypto/XEdDSA need libcrypto alone); XEdDSA additionally needs
 // libsodium's -L/-l; system libs follow whichever subsystems are present.

@@ -5428,6 +5428,9 @@ static void mfl_net_init(void) { static int mfl_ws = 0; if (!mfl_ws) { WSADATA w
 #define MFL_SOCK_WRITE(fd,b,n) send((SOCKET)(fd), (const char*)(b), (int)(n), 0)
 #define MFL_SOCK_CLOEXEC       0
 #define MFL_ACCEPT(fd)         accept((SOCKET)(fd), NULL, NULL)
+#ifndef SHUT_RDWR
+#define SHUT_RDWR SD_BOTH      /* winsock names it differently (#847) */
+#endif
 #else
 static void mfl_net_init(void) {}
 #define MFL_CLOSESOCK(fd)      close((int)(fd))
@@ -10017,7 +10020,9 @@ func (g *cgen) program(p *Program) (string, error) {
 			out.WriteString(resolverRuntime)
 			out.WriteByte('\n')
 		}
-		if portableBase || g.usesNet || g.usesWS {
+		// The TLS core and the https/wss runtimes call into it too (mfl_conn_tls,
+		// socket timeouts, the write lock), so wss alone must pull it in (#847).
+		if portableBase || g.usesNet || g.usesWS || g.usesTLS || g.usesWSS {
 			out.WriteString(netRuntime)
 			out.WriteByte('\n')
 		}
