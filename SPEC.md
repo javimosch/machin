@@ -472,6 +472,11 @@ another host, except from `https` to `http`, where the 3xx is returned instead.
 `ws_open`/`wss_open` return 0 for a URL with spaces or control characters, or
 one of 2048 bytes or more.
 
+A `wss_*` handle is safe to share across goroutines: `wss_send`/`wss_send_bin`
+may run on one goroutine while another blocks in `wss_recv`/`wss_recv_bin` —
+concurrent sends are serialized so frames never interleave. `ws_*` handles have
+the same guarantee. Use one reader per handle.
+
 ---
 
 ## 9. Multiple return values

@@ -7875,17 +7875,112 @@ static mfl_http_result mfl_http_request(const char* method, const char* url, mfl
 // Emitted only when a program calls wss_*. wss_open performs the HTTP/1.1 Upgrade
 // handshake; send/recv implement client frame masking, fragmentation reassembly,
 // and automatic ping->pong / close handling. The connection is held as an int64
-// handle (a pointer), matching how machin carries opaque FFI handles.
+// handle (a slot index), matching how machin carries opaque FFI handles.
+//
+// Thread safety (#844): one handle is ONE SSL*, and OpenSSL does not allow a
+// single SSL* to be inside two threads at once — not even SSL_read on one
+// thread while another is in SSL_write. So every SSL_* call runs under w->mu,
+// and the socket is switched to non-blocking right after the handshake: an SSL
+// call then returns WANT_READ/WANT_WRITE instead of parking inside OpenSSL,
+// and the wait happens in poll() OUTSIDE the lock. That is what lets one
+// goroutine sit blocked in wss_recv while another wss_send's on the same
+// handle — the full-duplex case realtime clients need. w->wmu additionally
+// serializes whole frame writes so two senders cannot interleave bytes.
+// Handles are slot indices into mfl_wss_slots (not raw pointers) so a handle
+// stays dereferenceable while any goroutine holds it: wss_close detaches the
+// SSL* and frees the mfl_ws only after the last in-flight op releases its ref.
 const wssRuntime = `
-typedef struct { SSL* ssl; } mfl_ws;
+#ifndef _WIN32
+#include <poll.h>
+#endif
 
-/* read exactly n bytes from the TLS stream; 0 ok, -1 on EOF/error */
-static int mfl_ssl_read_n(SSL* ssl, unsigned char* buf, size_t n) {
+typedef struct {
+    SSL* ssl;
+    int fd;               /* cached at open: the poll waits need it after ssl detaches */
+    int slot;             /* index into mfl_wss_slots */
+    int closed;           /* under mu */
+    int dead;             /* under mfl_wss_slots_mu: close ran — free at refs == 0 */
+    int refs;             /* under mfl_wss_slots_mu: ops in flight */
+    pthread_mutex_t mu;   /* EVERY SSL_* call on ssl runs under this */
+    pthread_mutex_t wmu;  /* held across a whole frame write */
+} mfl_ws;
+#define MFL_WSS_MAX 4096
+typedef struct { mfl_ws* ws; int state; } mfl_wss_slot;   /* state: 0 free, 1 live, 2 closing */
+static mfl_wss_slot mfl_wss_slots[MFL_WSS_MAX];
+static pthread_mutex_t mfl_wss_slots_mu = PTHREAD_MUTEX_INITIALIZER;
+#define MFL_WSS_HANDLE(i) ((int64_t)(i) + 1)
+
+/* caller holds mfl_wss_slots_mu */
+static void mfl_wss_maybe_free(mfl_ws* w) {
+    if (w->dead && w->refs == 0) {
+        mfl_wss_slots[w->slot].ws = NULL;
+        mfl_wss_slots[w->slot].state = 0;
+        pthread_mutex_destroy(&w->mu);
+        pthread_mutex_destroy(&w->wmu);
+        free(w);
+    }
+}
+/* one in-flight op on the handle; NULL when the handle is unknown or closing */
+static mfl_ws* mfl_wss_retain(int64_t h) {
+    int idx = (int)h - 1;
+    if (idx < 0 || idx >= MFL_WSS_MAX) return NULL;
+    pthread_mutex_lock(&mfl_wss_slots_mu);
+    mfl_wss_slot* s = &mfl_wss_slots[idx];
+    if (s->state != 1 || !s->ws) { pthread_mutex_unlock(&mfl_wss_slots_mu); return NULL; }
+    s->ws->refs++;
+    pthread_mutex_unlock(&mfl_wss_slots_mu);
+    return s->ws;
+}
+static void mfl_wss_release(mfl_ws* w) {
+    pthread_mutex_lock(&mfl_wss_slots_mu);
+    w->refs--;
+    mfl_wss_maybe_free(w);
+    pthread_mutex_unlock(&mfl_wss_slots_mu);
+}
+
+/* park until the socket is readable and/or writable — or it dies: poll reports
+   POLLERR/POLLHUP/POLLNVAL once the closer's shutdown()/close() lands, which
+   wakes this so the caller re-checks w->closed under mu. Runs outside every
+   lock; this is where a blocked wss_recv spends its time. */
+static void mfl_ws_wait(int fd, int rd, int wr) {
+    for (;;) {
+#ifdef _WIN32
+        fd_set r, w, e;
+        FD_ZERO(&r); FD_ZERO(&w); FD_ZERO(&e);
+        if (rd) FD_SET((SOCKET)fd, &r);
+        if (wr) FD_SET((SOCKET)fd, &w);
+        FD_SET((SOCKET)fd, &e);
+        struct timeval tv; tv.tv_sec = 30; tv.tv_usec = 0;
+        select(0, rd ? &r : NULL, wr ? &w : NULL, &e, &tv);
+        return;
+#else
+        struct pollfd p; p.fd = fd; p.events = 0; p.revents = 0;
+        if (rd) p.events |= POLLIN;
+        if (wr) p.events |= POLLOUT;
+        int n = poll(&p, 1, -1);
+        if (n < 0 && errno == EINTR) continue;
+        return;
+#endif
+    }
+}
+
+/* read exactly n bytes from the TLS stream; 0 ok, -1 on EOF/error/close.
+   Every SSL_read runs under w->mu and, the fd being non-blocking, returns
+   WANT_* instead of parking — the poll wait happens after mu is released, so
+   the lock is never held across a wait and a concurrent wss_send proceeds. */
+static int mfl_ssl_read_n(mfl_ws* w, unsigned char* buf, size_t n) {
     size_t got = 0;
     while (got < n) {
-        int r = SSL_read(ssl, buf + got, (int)(n - got));
-        if (r <= 0) return -1;
-        got += (size_t)r;
+        int r, err;
+        pthread_mutex_lock(&w->mu);
+        if (w->closed || !w->ssl) { pthread_mutex_unlock(&w->mu); return -1; }
+        r = SSL_read(w->ssl, buf + got, (int)(n - got));
+        err = r <= 0 ? SSL_get_error(w->ssl, r) : 0;
+        pthread_mutex_unlock(&w->mu);
+        if (r > 0) { got += (size_t)r; continue; }
+        if (err == SSL_ERROR_WANT_READ) { mfl_dl_io_park(1); mfl_ws_wait(w->fd, 1, 0); mfl_dl_io_park(0); continue; }
+        if (err == SSL_ERROR_WANT_WRITE) { mfl_dl_io_park(1); mfl_ws_wait(w->fd, 0, 1); mfl_dl_io_park(0); continue; }
+        return -1;
     }
     return 0;
 }
@@ -7927,7 +8022,28 @@ static void mfl_ws_frame(mfl_ws* w, int opcode, const unsigned char* payload, si
     unsigned char* buf = (unsigned char*)malloc(h + len);
     memcpy(buf, hdr, h);
     for (size_t k = 0; k < len; k++) buf[h + k] = payload[k] ^ mask[k & 3];
-    SSL_write(w->ssl, buf, (int)(h + len));
+    /* the frame goes out as one uninterrupted run AND the SSL* is shared:
+       wmu serializes whole frames between senders (two wss_send calls cannot
+       interleave bytes), mu serializes each SSL_write against a concurrent
+       SSL_read. Non-blocking: WANT_WRITE/WANT_READ wait on the socket OUTSIDE
+       mu, so a stalled send never parks the reader — and vice versa. */
+    size_t total = (size_t)h + len, off = 0;
+    pthread_mutex_lock(&w->wmu);
+    while (off < total) {
+        int wr, err;
+        pthread_mutex_lock(&w->mu);
+        if (w->closed || !w->ssl) { pthread_mutex_unlock(&w->mu); pthread_mutex_unlock(&w->wmu); free(buf); return; }
+        wr = SSL_write(w->ssl, buf + off, (int)(total - off));
+        err = wr <= 0 ? SSL_get_error(w->ssl, wr) : 0;
+        pthread_mutex_unlock(&w->mu);
+        if (wr > 0) { off += (size_t)wr; continue; }
+        if (err == SSL_ERROR_WANT_WRITE) { mfl_dl_io_park(1); mfl_ws_wait(w->fd, 0, 1); mfl_dl_io_park(0); continue; }
+        if (err == SSL_ERROR_WANT_READ) { mfl_dl_io_park(1); mfl_ws_wait(w->fd, 1, 0); mfl_dl_io_park(0); continue; }
+        pthread_mutex_unlock(&w->wmu);
+        free(buf);
+        return;
+    }
+    pthread_mutex_unlock(&w->wmu);
     free(buf);
 }
 
@@ -7984,8 +8100,39 @@ static int64_t mfl_wss_open_real(const char* url, const char* extra) {
     if (!strstr(resp, " 101")) { mfl_tls_hangup(ssl); return 0; }
 
     mfl_ws* w = (mfl_ws*)malloc(sizeof(mfl_ws));
+    if (!w) { mfl_tls_hangup(ssl); return 0; }
     w->ssl = ssl;
-    return (int64_t)(intptr_t)w;
+    w->fd = SSL_get_fd(ssl);
+    w->slot = -1; w->closed = 0; w->dead = 0; w->refs = 0;
+    pthread_mutex_init(&w->mu, NULL);
+    pthread_mutex_init(&w->wmu, NULL);
+    /* non-blocking BEFORE the handle escapes: SSL_read/SSL_write then return
+       WANT_* instead of parking inside OpenSSL, which is what lets the locks
+       above stay held only for the duration of a call. Fails closed — a
+       blocking fd would silently reintroduce the two-threads-one-SSL* bug. */
+    if (mfl_sock_blocking(w->fd, 0) != 0) {
+        mfl_tls_hangup(ssl);
+        pthread_mutex_destroy(&w->mu);
+        pthread_mutex_destroy(&w->wmu);
+        free(w);
+        return 0;
+    }
+    pthread_mutex_lock(&mfl_wss_slots_mu);
+    for (int i = 0; i < MFL_WSS_MAX; i++) {
+        if (mfl_wss_slots[i].state == 0) {
+            w->slot = i;
+            mfl_wss_slots[i].ws = w;
+            mfl_wss_slots[i].state = 1;
+            pthread_mutex_unlock(&mfl_wss_slots_mu);
+            return MFL_WSS_HANDLE(i);
+        }
+    }
+    pthread_mutex_unlock(&mfl_wss_slots_mu);
+    mfl_tls_hangup(ssl);   /* pool exhausted: same teardown as a failed open */
+    pthread_mutex_destroy(&w->mu);
+    pthread_mutex_destroy(&w->wmu);
+    free(w);
+    return 0;
 }
 /* record/replay: the handshake is external I/O — replay returns the recorded handle
    sentinel (no real connect); record logs whatever the real open returned. */
@@ -8024,9 +8171,12 @@ static int64_t mfl_wss_open_h(const char* url, mfl_slice headers) {
 
 static int64_t mfl_wss_send(int64_t h, const char* msg) {
     if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
-    mfl_ws* w = (mfl_ws*)(intptr_t)h;
+    mfl_ws* w = mfl_wss_retain(h);
     int64_t r = w ? 0 : -1;
-    if (w) mfl_ws_frame(w, 0x1, (const unsigned char*)msg, strlen(msg));
+    if (w) {
+        mfl_ws_frame(w, 0x1, (const unsigned char*)msg, strlen(msg));
+        mfl_wss_release(w);
+    }
     if (mfl_rr_mode == 1) mfl_rr_io_log_i64(r);
     return r;
 }
@@ -8051,23 +8201,23 @@ static unsigned char* mfl_ws_recv_raw(mfl_ws* w, size_t* outlen) {
     size_t mlen = 0;
     for (;;) {
         unsigned char hd[2];
-        if (mfl_ssl_read_n(w->ssl, hd, 2) < 0) { free(msg); return NULL; }
+        if (mfl_ssl_read_n(w, hd, 2) < 0) { free(msg); return NULL; }
         int fin = hd[0] & 0x80;
         int opcode = hd[0] & 0x0f;
         int masked = hd[1] & 0x80;
         uint64_t len = hd[1] & 0x7f;
         if (len == 126) {
             unsigned char e[2];
-            if (mfl_ssl_read_n(w->ssl, e, 2) < 0) { free(msg); return NULL; }
+            if (mfl_ssl_read_n(w, e, 2) < 0) { free(msg); return NULL; }
             len = ((uint64_t)e[0] << 8) | e[1];
         } else if (len == 127) {
             unsigned char e[8];
-            if (mfl_ssl_read_n(w->ssl, e, 8) < 0) { free(msg); return NULL; }
+            if (mfl_ssl_read_n(w, e, 8) < 0) { free(msg); return NULL; }
             len = 0;
             for (int s = 0; s < 8; s++) len = (len << 8) | e[s];
         }
         unsigned char mk[4] = {0,0,0,0};
-        if (masked && mfl_ssl_read_n(w->ssl, mk, 4) < 0) { free(msg); return NULL; }
+        if (masked && mfl_ssl_read_n(w, mk, 4) < 0) { free(msg); return NULL; }
         /* only continuation, text, binary, close, ping and pong exist: anything
            else must not reach the reassembly below */
         if (opcode > 0xA || (opcode > 0x2 && opcode < 0x8)) { free(msg); return NULL; }
@@ -8078,7 +8228,7 @@ static unsigned char* mfl_ws_recv_raw(mfl_ws* w, size_t* outlen) {
         }
         unsigned char* pl = (unsigned char*)malloc(len ? len : 1);
         if (!pl) { free(msg); return NULL; }
-        if (len && mfl_ssl_read_n(w->ssl, pl, len) < 0) { free(pl); free(msg); return NULL; }
+        if (len && mfl_ssl_read_n(w, pl, len) < 0) { free(pl); free(msg); return NULL; }
         if (masked) for (uint64_t k = 0; k < len; k++) pl[k] ^= mk[k & 3];
 
         if (opcode == 0x9) { mfl_ws_frame(w, 0xA, pl, len); free(pl); continue; } /* ping -> pong */
@@ -8098,11 +8248,13 @@ static unsigned char* mfl_ws_recv_raw(mfl_ws* w, size_t* outlen) {
 /* text recv: "" on close/error (truncates at an embedded NUL — for binary use wss_recv_bin) */
 static char* mfl_wss_recv(int64_t h) {
     if (mfl_rr_mode == 2) { size_t L; char* s = mfl_hexdec(mfl_io_pop(), &L); char* a = mfl_dup_arena(s, L); free(s); return a; }
-    size_t n;
-    unsigned char* m = mfl_ws_recv_raw((mfl_ws*)(intptr_t)h, &n);
+    mfl_ws* w = mfl_wss_retain(h);
+    size_t n = 0;
+    unsigned char* m = w ? mfl_ws_recv_raw(w, &n) : NULL;
     char* r = m ? mfl_dup_arena((char*)m, n) : mfl_dup_arena("", 0);
     if (mfl_rr_mode == 1) mfl_rr_io_log_bytes(m ? (char*)m : "", m ? n : 0);
     free(m);
+    if (w) mfl_wss_release(w);
     return r;
 }
 
@@ -8113,20 +8265,25 @@ static mfl_bytes mfl_wss_recv_bin(int64_t h) {
         mfl_bytes b; b.data = (uint8_t*)mfl_alloc(L ? L : 1); b.len = (int64_t)L;
         if (L) memcpy(b.data, s, L); free(s); return b;
     }
+    mfl_ws* w = mfl_wss_retain(h);
     size_t n = 0;
-    unsigned char* m = mfl_ws_recv_raw((mfl_ws*)(intptr_t)h, &n);
+    unsigned char* m = w ? mfl_ws_recv_raw(w, &n) : NULL;
     mfl_bytes b; b.len = m ? (int64_t)n : 0; b.data = (uint8_t*)mfl_alloc(b.len ? b.len : 1);
     if (m) { memcpy(b.data, m, n); free(m); }
     if (mfl_rr_mode == 1) mfl_rr_io_log_bytes((char*)b.data, (size_t)b.len);
+    if (w) mfl_wss_release(w);
     return b;
 }
 
 /* binary send: one masked binary frame (opcode 0x2) carrying the bytes payload */
 static int64_t mfl_wss_send_bin(int64_t h, mfl_bytes b) {
     if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
-    mfl_ws* w = (mfl_ws*)(intptr_t)h;
+    mfl_ws* w = mfl_wss_retain(h);
     int64_t r = w ? 0 : -1;
-    if (w) mfl_ws_frame(w, 0x2, b.data, (size_t)b.len);
+    if (w) {
+        mfl_ws_frame(w, 0x2, b.data, (size_t)b.len);
+        mfl_wss_release(w);
+    }
     if (mfl_rr_mode == 1) mfl_rr_io_log_i64(r);
     return r;
 }
@@ -8135,11 +8292,37 @@ static int64_t mfl_wss_send_bin(int64_t h, mfl_bytes b) {
    handle). No I/O-queue entry either way, so the queue stays balanced. */
 static int64_t mfl_wss_close(int64_t h) {
     if (mfl_rr_mode == 2) return 0;
-    mfl_ws* w = (mfl_ws*)(intptr_t)h;
-    if (!w) return -1;
-    mfl_ws_frame(w, 0x8, NULL, 0);
-    mfl_tls_hangup(w->ssl);
-    free(w);
+    int idx = (int)h - 1;
+    if (idx < 0 || idx >= MFL_WSS_MAX) return -1;
+    pthread_mutex_lock(&mfl_wss_slots_mu);
+    mfl_wss_slot* s = &mfl_wss_slots[idx];
+    if (s->state != 1 || !s->ws) {
+        int st = s->state;
+        pthread_mutex_unlock(&mfl_wss_slots_mu);
+        return st == 2 ? 0 : -1;   /* second close on a closing handle is a no-op */
+    }
+    s->state = 2;                    /* no new retains from here on */
+    mfl_ws* w = s->ws;
+    w->refs++;                       /* close's own ref keeps w alive through teardown */
+    pthread_mutex_unlock(&mfl_wss_slots_mu);
+    /* mark closed + detach the SSL under mu: an in-flight SSL call finishes
+       first, and every later op sees closed/NULL and fails fast. SSL_shutdown
+       still gets the fd (still open) for the close_notify. */
+    pthread_mutex_lock(&w->mu);
+    w->closed = 1;
+    SSL* ssl = w->ssl;
+    w->ssl = NULL;
+    if (ssl) { SSL_shutdown(ssl); SSL_free(ssl); }
+    pthread_mutex_unlock(&w->mu);
+    /* SHUT_RDWR before close(): close(2) alone does NOT wake a thread parked in
+       poll() on this fd (the socket stays alive on poll's file ref) — shutdown
+       sends FIN and reports POLLIN/POLLHUP so the recv loop sees closed. */
+    if (w->fd >= 0) { shutdown(w->fd, SHUT_RDWR); MFL_CLOSESOCK(w->fd); }
+    pthread_mutex_lock(&mfl_wss_slots_mu);
+    w->dead = 1;
+    w->refs--;
+    mfl_wss_maybe_free(w);
+    pthread_mutex_unlock(&mfl_wss_slots_mu);
     return 0;
 }
 `

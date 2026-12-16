@@ -532,7 +532,7 @@ first := users[0]                                // value copy
 | `http_get(url)`             | GET → `(status int, body string, err string)` — **multi-assign only** |
 | `http_request(method, url, headers, body)` | authenticated HTTP(S): headers are `[]string` of `"Key: Value"` lines; caller owns `Content-Type` → `(status int, body string, err string)`; a header holding CR/LF is refused (`err == "header"`, nothing sent) — **multi-assign only** |
 | `wss_open(url[, headers])`  | open a `wss://` WebSocket → handle (`0` on fail); optional `[]string` of `"Key: Value"` lines sent on the upgrade request (e.g. `"Authorization: Bearer …"`) — a line containing CR/LF is refused |
-| `wss_send(h, msg)` / `wss_recv(h)` | send/receive a text message (`wss_recv` blocks; `""` on close; auto ping/pong) |
+| `wss_send(h, msg)` / `wss_recv(h)` | send/receive a text message (`wss_recv` blocks; `""` on close; auto ping/pong). A handle is goroutine-safe: one goroutine may block in `wss_recv` while another `wss_send`s — concurrent sends never interleave frames (one reader per handle) |
 | `wss_send_bin(h, b)` / `wss_recv_bin(h)` | send/receive a binary message, NUL-safe |
 | `wss_close(h)`              | send close and tear down a WebSocket handle  |
 | `ws_open(url[, headers])`   | open a `ws://` WebSocket (cleartext — the `wss_*` sibling) → handle (`0` on fail); same optional `"Key: Value"` header lines + CR/LF refusal as `wss_open` |
