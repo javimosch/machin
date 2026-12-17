@@ -5797,7 +5797,11 @@ static int mfl_dns_ask(int fd, const char* name, uint16_t qtype,
         int64_t left = deadline - mfl_dns_now_ms();
         if (left <= 0 || ++tries > 8) return -1;
         struct pollfd pfd;
-        pfd.fd = fd; pfd.events = POLLIN; pfd.revents = 0;
+        /* POLLHUP|POLLERR ride along everywhere below: POSIX reports them
+           regardless of the events mask, but macOS delivers them only when
+           named (rdar://37537852) — unnamed, a dead socket sleeps out the
+           whole query timeout instead of failing fast. */
+        pfd.fd = fd; pfd.events = POLLIN | POLLHUP | POLLERR; pfd.revents = 0;
         int pr = poll(&pfd, 1, left > MFL_DNS_QUERY_MS ? MFL_DNS_QUERY_MS : (int)left);
         if (pr <= 0) return -1;
         if (!(pfd.revents & POLLIN)) return -1;
@@ -6390,8 +6394,15 @@ static const char* mfl_connect_wait(int fd, int64_t deadline) {
         int n = select(0, NULL, &wr, &ex, left < 0 ? NULL : &tv);
         if (n < 0) return "error";
 #else
-        struct pollfd p; p.fd = fd; p.events = POLLOUT; p.revents = 0;
-        int n = poll(&p, 1, (int)left);
+        /* same macOS caveats as the wss poll wait: a refused/reset connect
+           reports POLLERR/POLLHUP, which poll only delivers when requested —
+           with a -1 deadline (plain dial) an unnamed mask would wait forever —
+           and XNU can lose the wakeup outright, so the wait is bounded at 1s
+           like that one; the loop re-derives left each pass, so a spurious
+           timeout just re-polls and deadline semantics are unchanged. */
+        struct pollfd p; p.fd = fd; p.events = POLLOUT | POLLHUP | POLLERR; p.revents = 0;
+        int tmo = left < 0 || left > 1000 ? 1000 : (int)left;
+        int n = poll(&p, 1, tmo);
         if (n < 0 && errno == EINTR) continue; /* the deadline still stands */
         if (n < 0) return "error";
 #endif
