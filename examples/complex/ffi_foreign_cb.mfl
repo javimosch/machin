@@ -1,0 +1,3 @@
+extern "cb"{cflags "-Iexamples/complex" header "ffi_foreign_cb.h" fn invoke_cb_foreign(cb(int)int,int)int}
+
+func main(){r:=invoke_cb_foreign(func(n){println("foreign thread got",n)return n*21},2)println("result",r)}

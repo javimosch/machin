@@ -950,6 +950,9 @@ func main() {
   (`link "raylib" link "GL" link "m"`); they are emitted in order.
 - `cflags "..."` — passes extra flags (`-I`/`-L` paths, etc.) to the C compiler.
 - `fn Name(t, …) ret` — a foreign function. A missing return type means `void`.
+  A parameter type of `cb(t,…)ret` declares a C **callback**: the MFL argument
+  must be a captureless function literal, passed to C as a raw function
+  pointer (see [Callbacks](#callbacks-into-mfl-cb-parameters) below).
 - A block must declare at least one `fn` or `cstruct`; `header`/`link`/`cflags`
   alone are modifiers. A **types-only** block (cstructs, no fns) is allowed —
   it shares C layouts across modules, or declares types whose functions are
@@ -1045,29 +1048,88 @@ extern "raylib" {
 Libraries are linked in declaration order; `cflags` entries are passed directly
 to the C compiler. See `examples/gui/` for a working raylib desktop application.
 
-### Recipe: macOS frameworks via a C-ABI shim
+### Callbacks into MFL (`cb` parameters)
 
-Objective-C/Swift APIs (ScreenCaptureKit, Accessibility, AVFoundation) are not
-callable from `extern` directly. Wrap them in a small shim that exposes plain C
-functions (`extern "C"` in Swift via `@_cdecl`, or `.m`/`.mm` with C
-prototypes), build it into a static library or object, and link it with
-`cflags` plus `-framework` flags:
+An extern `fn` parameter of type `cb(t,…)ret` is a C function pointer. The MFL
+side passes a **captureless function literal**; machin emits a small C
+trampoline with exactly the declared signature and hands that to the foreign
+function:
 
 ```go
-extern "shim" {
-    cflags "-I./shim -L./shim -framework ScreenCaptureKit -framework Foundation"
-    link "shim"
-    header "shim.h"
-    fn shim_capture_png(string) i32
+extern "c" {
+    header "cb.h"
+    fn invoke_cb(cb(int)int, int) int
+}
+
+func main() {
+    r := invoke_cb(func(n) { return n * 21 }, 2)
+    println("result", r)   // 42
 }
 ```
 
-Keep the shim's surface C-only (ints, doubles, `const char*`, pointers):
-no ObjC objects cross the boundary. Hand results back through return values or
-out-parameters, not callbacks, when you can. If a framework delivers results on
-its own thread, have the shim queue them and expose a polling function that
-machin calls from its own goroutine, rather than calling into machin from a
-foreign thread. This recipe is untested on a macOS runner so far (see #852).
+- The literal **cannot capture** — a raw C fn pointer has no slot for a
+  closure environment, so `func(n){ println(x, n) }` over a local `x` is a
+  compile error ("only captureless functions can be passed as a C callback").
+- Params and return are FFI scalar types only (`cb(int)`, `cb(ptr)int`, …); a
+  missing return type means `void`.
+- The callback runs **wherever C calls it** — see the thread rules below.
+
+### Libraries without a C ABI: the shim recipe (macOS frameworks)
+
+Objective-C frameworks — ScreenCaptureKit, AVFoundation, the Accessibility
+API — expose Objective-C classes and delegate protocols, not C symbols, so
+they cannot be `extern`'d directly. The recipe is a thin **C-ABI shim**: a
+small C or Objective-C file that wraps the framework in plain C functions,
+compiled into the same binary as the generated C.
+
+```sh
+# shim.m — compiled by clang as Objective-C because of the .m extension
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+int64_t sc_display_count(void) { /* ... */ }
+```
+
+```go
+extern "sck" {
+    cflags "-I. -framework ScreenCaptureKit"
+    header "shim.h"
+    fn sc_display_count() int
+}
+```
+
+Two mechanics make this work with no new machinery:
+
+- `cflags` entries are passed **verbatim** to `cc` before the generated C
+  file, so they can carry `-framework Name` (the `link` directive only emits
+  `-l<name>`), `-I`/`-L` paths, and even extra **source files** — a `.m` path
+  in `cflags` is compiled by clang as Objective-C and linked in. On the
+  command line the same flags go through `machin build --cflags "..."`.
+- `header "shim.h"` still supplies the C prototypes; keep the shim's public
+  surface pure C (`int64_t`, pointers-as-`ptr`, `cb(...)` callbacks) so the
+  `.m` side and the MFL side agree on the ABI.
+
+For callbacks the other direction — the framework calling *into* MFL (a
+`SCStreamOutput` delegate, an `AVCaptureVideoDataOutputSampleBufferDelegate`)
+— declare the parameter as `cb(...)`, pass a captureless MFL function, and let
+the shim adapt it: wrap the raw fn pointer in an ObjC block or a delegate
+object that forwards to it.
+
+**Thread rules for foreign-thread callbacks.** Frameworks deliver events on
+their own queues — threads machin did not create (verified by
+`TestFFICallbackForeignThread` and `examples/complex/ffi_foreign_cb.mfl`).
+Inside such a callback:
+
+- It must still be **captureless** — the trampoline is a bare C fn pointer.
+- Keep it **allocation-free and non-blocking**. `_Thread_local` runtime state
+  is fresh on a foreign thread, so the first `mfl_alloc` there falls back to
+  the **shared, unsynchronized main arena** — concurrent allocation with the
+  main goroutine is a data race. Scalar work, `fprintf`-style `println` of
+  scalars, and sends on a `chan` of scalars (malloc + mutex, no arena) are
+  safe; string building, slices, and maps are not.
+- A **panic on a foreign thread has no MFL trap to land in** — it prints
+  `panic: …` and exits the process. Validate on the C side or bounce work back
+  to an MFL goroutine before touching MFL state.
+- The robust pattern for real work: the callback only records scalars or
+  sends on a channel; an MFL goroutine does the allocating.
 
 ---
 
