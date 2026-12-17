@@ -115,6 +115,54 @@ func hasStaticLib(name string) bool {
 	return p != "" && p != "lib"+name+".a" && strings.Contains(p, string(os.PathSeparator))
 }
 
+// darwinBrewPrefixes are the standard Homebrew opt dirs: brew on Apple
+// Silicon lives in /opt/homebrew, on Intel Macs (and older brew layouts) in
+// /usr/local.
+var darwinBrewPrefixes = []string{"/opt/homebrew/opt", "/usr/local/opt"}
+
+// homebrewLibArgs returns the -I/-L/-Wl,-rpath flags for each keg-only
+// Homebrew package that is actually installed — a prefix counts only when it
+// holds both include/ and lib/, so a package the user never installed stays
+// invisible and the build fails on the missing header exactly like a Linux
+// host without the -dev package. The rpath covers layouts whose dylib
+// install_name is @rpath-relative (Homebrew's own are absolute, so this is
+// belt-and-braces).
+func homebrewLibArgs(bases []string, pkgs ...string) []string {
+	var args []string
+	seen := map[string]bool{}
+	for _, base := range bases {
+		for _, pkg := range pkgs {
+			p := filepath.Join(base, pkg)
+			if seen[p] {
+				continue
+			}
+			inc, lib := filepath.Join(p, "include"), filepath.Join(p, "lib")
+			if isDir(inc) && isDir(lib) {
+				seen[p] = true
+				args = append(args, "-I"+inc, "-L"+lib, "-Wl,-rpath,"+lib)
+			}
+		}
+	}
+	return args
+}
+
+func isDir(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
+}
+
+// darwinHomebrewLibArgs is homebrewLibArgs restricted to macOS: only there
+// does cc's default search path miss Homebrew's keg-only packages (macOS
+// ships no OpenSSL headers at all, so a TLS/crypto build REQUIRES one —
+// #852). Everywhere else the distro packages already land in the default
+// search path and this stays out of the way.
+func darwinHomebrewLibArgs(pkgs ...string) []string {
+	if runtime.GOOS != "darwin" {
+		return nil
+	}
+	return homebrewLibArgs(darwinBrewPrefixes, pkgs...)
+}
+
 // unpackZlibSources extracts the vendored zlib subset into a fresh temp dir and
 // returns (dir, the .c files to compile). The caller removes dir.
 //
@@ -329,6 +377,12 @@ func staticLinkArgs(libs, flags, names []string) ([]string, error) {
 
 // BuildBinaryLinked is BuildBinaryStatic plus per-machine compile and link inputs.
 func BuildBinaryLinked(prog *Program, outPath string, safe, static bool, link LinkOptions) error {
+	// macOS cannot produce a fully-static executable — ld64 has no static
+	// libSystem to link against — so --static fails here with a reason
+	// instead of a cryptic linker error (#852).
+	if static && runtime.GOOS == "darwin" {
+		return fmt.Errorf("build: --static is not supported on darwin (macOS has no static libSystem to link against); drop --static")
+	}
 	csrc, err := CompileToC(prog, safe)
 	if err != nil {
 		return err
@@ -489,6 +543,20 @@ func BuildBinaryLinked(prog *Program, outPath string, safe, static bool, link Li
 		if libs, err = staticLinkArgs(libs, search, link.StaticLinks); err != nil {
 			return err
 		}
+	}
+	// macOS ships no OpenSSL headers and Homebrew's openssl@3/libsodium are
+	// keg-only — invisible to cc's default search — so a TLS/crypto program
+	// needs their include/lib dirs spelled out (#852). --cflags/--ldflags
+	// remain the override for non-Homebrew installs.
+	if runtime.GOOS == "darwin" {
+		var pkgs []string
+		if usesTLS || usesCrypto || usesSodium {
+			pkgs = append(pkgs, "openssl@3", "openssl")
+		}
+		if usesSodium {
+			pkgs = append(pkgs, "libsodium")
+		}
+		args = append(args, darwinHomebrewLibArgs(pkgs...)...)
 	}
 	args = append(args, "-o", outPath, tmp.Name())
 	args = append(args, srcs...)

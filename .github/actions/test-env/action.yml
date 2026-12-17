@@ -8,19 +8,29 @@ runs:
         go-version-file: go.mod
         cache: false # there is no go.sum to key a cache on
 
-    # zlib1g-dev + libzstd-dev + libjitterentropy3-dev: static OpenSSL links
-    # need libz.a/libzstd.a/libjitterentropy.a — distro libcrypto.a references
-    # their symbols (see build.go's static-crypto libs note; OpenSSL 3.5+ uses
-    # jitterentropy for the RNG; Ubuntu names the -dev package
-    # libjitterentropy3-dev).
-    # TestAndroidLibIgnoresHostLocale proves nothing in a C-only environment, so
-    # install locales that change regex ranges and the decimal point.
+    # Linux: zlib1g-dev + libzstd-dev + libjitterentropy3-dev — static OpenSSL
+    # links need libz.a/libzstd.a/libjitterentropy.a; distro libcrypto.a
+    # references their symbols (see build.go's static-crypto libs note;
+    # OpenSSL 3.5+ uses jitterentropy for the RNG; Ubuntu names the -dev
+    # package libjitterentropy3-dev). libssl-dev provides the OpenSSL headers
+    # and dylibs the TLS/crypto tests compile against.
+    # TestAndroidLibIgnoresHostLocale proves nothing in a C-only environment,
+    # so install locales that change regex ranges and the decimal point.
+    # macOS: no OpenSSL ships with the OS and Homebrew's openssl@3 is keg-only
+    # — build.go's darwin discovery adds its include/lib dirs itself (#852).
+    # coreutils' gnubin puts GNU `timeout` on PATH for the deadlock/chan_free
+    # tests, which shell out to it.
     - name: Install system deps and non-C locales
       shell: bash
       run: |
-        sudo apt-get update
-        sudo apt-get install -y libssl-dev libsqlite3-dev zlib1g-dev libzstd-dev libjitterentropy3-dev locales
-        sudo locale-gen en_US.UTF-8 fr_FR.UTF-8
+        if [ "$RUNNER_OS" = "Linux" ]; then
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev libsqlite3-dev zlib1g-dev libzstd-dev libjitterentropy3-dev locales
+          sudo locale-gen en_US.UTF-8 fr_FR.UTF-8
+        else
+          brew install openssl@3 coreutils
+          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+        fi
 
     # Straight from ziglang.org, not mlugg/setup-zig: that action fetches only
     # from community mirrors, which lag the canonical site and were 404/503-ing
@@ -31,6 +41,12 @@ runs:
       shell: bash
       run: |
         ZIG_VER=0.15.2
-        curl -fsSL --retry 3 "https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz" -o /tmp/zig.tar.xz
+        case "$RUNNER_OS/$(uname -m)" in
+          Linux/x86_64)  zig_asset="zig-x86_64-linux" ;;
+          macOS/arm64)   zig_asset="zig-aarch64-macos" ;;
+          macOS/x86_64)  zig_asset="zig-x86_64-macos" ;;
+          *) echo "no zig build pinned for $RUNNER_OS/$(uname -m)" >&2; exit 1 ;;
+        esac
+        curl -fsSL --retry 3 "https://ziglang.org/download/${ZIG_VER}/${zig_asset}-${ZIG_VER}.tar.xz" -o /tmp/zig.tar.xz
         mkdir -p /tmp/zig && tar -xf /tmp/zig.tar.xz -C /tmp/zig --strip-components=1
         echo "/tmp/zig" >> "$GITHUB_PATH"
