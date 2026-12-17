@@ -91,6 +91,49 @@ export func ping() { fd := dial("host", 80)  log_i(int(fd)) }
 	}
 }
 
+// #841: an `export func` the program already calls exports THAT instance's
+// signature — not a second, unconstrained root instantiation that defaults to
+// int and is emitted under the same export_name.
+func TestWasmExportReusesInternalInstance(t *testing.T) {
+	csrc, exports := compileWasm(t, `
+export func half(x) (r) { r = float(x) * 0.5 }
+export func twice(x) (r) { r = float(x) * 2.0 }
+func main() { println(str(twice(1.5))) }
+`)
+	if len(exports) != 2 {
+		t.Fatalf("exports = %v, want [half twice]", exports)
+	}
+	// twice is called with a float internally: exactly one instance, one
+	// export_name, and it takes a double — not a second int64_t twin.
+	if n := strings.Count(csrc, `export_name("twice")`); n != 1 {
+		t.Fatalf("export_name(\"twice\") emitted %d times, want 1", n)
+	}
+	if !strings.Contains(csrc, `export_name("twice"))) double mfl_twice_`) {
+		t.Fatal("twice export does not take a double parameter")
+	}
+	if n := strings.Count(csrc, `export_name("half")`); n != 1 {
+		t.Fatalf("export_name(\"half\") emitted %d times, want 1", n)
+	}
+}
+
+// #841: an `export func` used at two different type sets cannot pick one
+// signature for the host — the wasm build rejects it instead of emitting two
+// functions under one export name. Native is unaffected (no export_name is
+// emitted there).
+func TestWasmExportRejectsMultipleInstantiations(t *testing.T) {
+	prog := progFromSrc(t, `
+export func f(x) (r) { r = x + 1 }
+func main() { println(str(f(1)))  println(str(f(1.5))) }
+`)
+	if _, _, err := CompileToCTarget(prog, false, targetWasm); err == nil ||
+		!strings.Contains(err.Error(), `export "f" is used with more than one set of types`) {
+		t.Fatalf("wasm compile err = %v, want the multi-instantiation export error", err)
+	}
+	if _, _, err := CompileToCTarget(prog, false, targetNative); err != nil {
+		t.Fatalf("native compile should still accept it: %v", err)
+	}
+}
+
 // The native target is unchanged: it always carries the POSIX runtime and emits
 // the int main entry point, and FFI externs stay plain (no wasm attributes).
 func TestNativeTargetUnchanged(t *testing.T) {
