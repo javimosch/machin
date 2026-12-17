@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -76,6 +79,38 @@ func TestZigPath(t *testing.T) {
 	os.Setenv("ZIG", "/opt/zig/zig")
 	if got := zigPath(); got != "/opt/zig/zig" {
 		t.Fatalf("zigPath with ZIG=/opt/zig/zig: got %q, want %q", got, "/opt/zig/zig")
+	}
+}
+
+// TestHomebrewLibArgs covers the keg-only Homebrew discovery behind the
+// darwin OpenSSL fix (#852): a prefix counts only with BOTH include/ and
+// lib/, missing packages stay invisible, and each hit yields -I/-L/-rpath.
+func TestHomebrewLibArgs(t *testing.T) {
+	base := t.TempDir()
+	mk := func(rel string) {
+		if err := os.MkdirAll(filepath.Join(base, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("openssl@3/include")
+	mk("openssl@3/lib")
+	mk("libsodium/include") // lib/ deliberately missing: not a usable prefix
+
+	got := homebrewLibArgs([]string{base}, "openssl@3", "openssl", "libsodium")
+	want := []string{
+		"-I" + filepath.Join(base, "openssl@3", "include"),
+		"-L" + filepath.Join(base, "openssl@3", "lib"),
+		"-Wl,-rpath," + filepath.Join(base, "openssl@3", "lib"),
+	}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if got := homebrewLibArgs([]string{filepath.Join(base, "nope")}, "openssl@3"); len(got) != 0 {
+		t.Fatalf("missing base must yield no flags, got %v", got)
+	}
+	// darwinHomebrewLibArgs is GOOS-gated: nil everywhere but darwin.
+	if runtime.GOOS != "darwin" && darwinHomebrewLibArgs("openssl@3") != nil {
+		t.Fatal("darwinHomebrewLibArgs must return nil off darwin")
 	}
 }
 
