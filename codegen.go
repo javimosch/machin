@@ -8386,10 +8386,17 @@ static void mfl_ws_wait(int fd, int rd, int wr) {
         select(0, rd ? &r : NULL, wr ? &w : NULL, &e, &tv);
         return;
 #else
-        struct pollfd p; p.fd = fd; p.events = 0; p.revents = 0;
+        /* bounded wait, never -1: XNU can lose the wakeup when another thread
+           shutdown()s the fd — poll() is not guaranteed to report it there
+           (the same non-portable assumption MariaDB MDEV-33075 fixed with a
+           self-pipe) — so a parked wss_recv must re-check w->closed under mu
+           periodically rather than trusting the hangup to arrive. 1s bounds
+           the close latency on such a platform; everywhere else shutdown()
+           still wakes poll instantly. */
+        struct pollfd p; p.fd = fd; p.events = POLLERR | POLLHUP; p.revents = 0;
         if (rd) p.events |= POLLIN;
         if (wr) p.events |= POLLOUT;
-        int n = poll(&p, 1, -1);
+        int n = poll(&p, 1, 1000);
         if (n < 0 && errno == EINTR) continue;
         return;
 #endif
