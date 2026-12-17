@@ -367,6 +367,13 @@ startup (before `main`; at `_initialize` for a wasm reactor).
 | `deflate_compress` | `(bytes, int) -> bytes` | raw-deflate compress (zip method 8 — no zlib header/Adler trailer) at the given level; the payload a zip entry stores |
 | `deflate_decompress` | `(bytes[, int]) -> bytes` | raw-deflate decompress (zip/xlsx/ods/docx entries); the optional second arg bounds the output size in bytes — pass the uncompressed size from the zip directory for untrusted archives; empty `bytes` on an invalid stream or if a given bound is exceeded (unbounded without it — trusted input only) |
 | `crc32` | `(bytes) -> int` | CRC-32 (IEEE — the zip/gzip entry checksum) of `bytes` as an `int` in `0`–`4294967295` |
+| `image_decode` | `(bytes) -> int` | decode an encoded image (PNG/JPEG/TGA/BMP/GIF/…) to an image handle (`0` on failure) |
+| `image_free` | `(int)` | release an image handle's pixels |
+| `image_width` / `image_height` / `image_channels` | `(int) -> int` | image geometry; channels is the sample layout `image_pixels` returns (1 gray, 2 gray+alpha, 3 RGB, 4 RGBA) |
+| `image_pixels` | `(int) -> bytes` | raw interleaved samples, `w*h*channels` bytes row-major |
+| `image_resize` | `(int, int, int) -> int` | scale an image to `w`×`h` → new handle (`0` on failure) |
+| `image_encode` | `(int, string, int) -> bytes` | encode an image as `"png"`, `"jpg"`/`"jpeg"`, `"bmp"` or `"tga"` bytes; the int is JPEG quality (ignored by lossless formats) |
+| `image_diff` | `(int, int) -> int` | mean absolute per-sample difference of two same-size images, `0`–`255` (`-1` on bad handle or size mismatch) — the change-gate metric |
 | `rand_bytes` | `(int) -> bytes` | `n` cryptographically-random bytes (CSPRNG) |
 | `sha256_bytes` | `(bytes) -> bytes` | SHA-256 of binary → 32-byte digest (binary-safe) |
 | `hmac_sha256_bytes` | `(bytes, bytes) -> bytes` | HMAC-SHA256(key, msg) → 32 bytes |

@@ -2495,6 +2495,53 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		}
 		c.addPair(argSlots[0], c.cBytes)
 		return c.cInt, nil
+	case "image_decode":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("image_decode: 1 arg (encoded image bytes)")
+		}
+		c.addPair(argSlots[0], c.cBytes)
+		return c.cInt, nil
+	case "image_free":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("image_free: 1 arg (image handle)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cVoid, nil
+	case "image_width", "image_height", "image_channels":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("%s: 1 arg (image handle)", ex.Callee)
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cInt, nil
+	case "image_pixels":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("image_pixels: 1 arg (image handle)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cBytes, nil
+	case "image_resize":
+		if len(argSlots) != 3 {
+			return 0, fmt.Errorf("image_resize: 3 args (image handle, width, height)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		c.addPair(argSlots[1], c.cInt)
+		c.addPair(argSlots[2], c.cInt)
+		return c.cInt, nil
+	case "image_encode":
+		if len(argSlots) != 3 {
+			return 0, fmt.Errorf("image_encode: 3 args (image handle, format string, jpeg quality int)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		c.addPair(argSlots[1], c.cString)
+		c.addPair(argSlots[2], c.cInt)
+		return c.cBytes, nil
+	case "image_diff":
+		if len(argSlots) != 2 {
+			return 0, fmt.Errorf("image_diff: 2 args (image handle, image handle)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		c.addPair(argSlots[1], c.cInt)
+		return c.cInt, nil
 	case "rand_bytes":
 		if len(argSlots) != 1 {
 			return 0, fmt.Errorf("rand_bytes: 1 arg (count)")

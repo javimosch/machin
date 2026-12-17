@@ -50,6 +50,21 @@ var zlibSrcTarGz []byte
 //go:embed vendor/tre/tre-src.tar.gz
 var treSrcTarGz []byte
 
+// The stb single-header image library (public domain), gzipped and embedded so
+// `image_*` programs compile it straight into the emitted C — stb is portable
+// C with no external deps, so no system image library or -l flags are needed on
+// any target (native, windows, wasm). Emitted only when image_* is used. See
+// vendor/stb/README.md and issue #854.
+//
+//go:embed vendor/stb/stb_image.h.gz
+var stbImageGH []byte
+
+//go:embed vendor/stb/stb_image_write.h.gz
+var stbImageWriteGH []byte
+
+//go:embed vendor/stb/stb_image_resize.h.gz
+var stbImageResizeGH []byte
+
 func gunzip(b []byte) ([]byte, error) {
 	r, err := gzip.NewReader(bytes.NewReader(b))
 	if err != nil {
@@ -419,8 +434,9 @@ func BuildBinaryLinked(prog *Program, outPath string, safe, static bool, link Li
 	if usesSqlite && !bundleSqlite {
 		libs = append(libs, "-lsqlite3")
 	}
-	// native math (sin/cos/sqrt/...) and Perlin noise both link libm — only when used.
-	if strings.Contains(csrc, "mfl_math_") || strings.Contains(csrc, "mfl_noise") {
+	// native math (sin/cos/sqrt/...), Perlin noise and the stb image runtime
+	// (stbir's resampling filter) all link libm — only when used.
+	if strings.Contains(csrc, "mfl_math_") || strings.Contains(csrc, "mfl_noise") || strings.Contains(csrc, "mfl_image_") {
 		libs = append(libs, "-lm")
 	}
 	// crypto builtins (rand/sha/hmac/hkdf/x25519/ed25519/aes) link OpenSSL
