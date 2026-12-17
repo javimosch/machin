@@ -462,6 +462,10 @@ first := users[0]                                // value copy
 | `exit(code)`                | terminate the process with a status code     |
 | `system(cmd)`               | run a shell command, return its exit code (`-1` if unlaunchable) |
 | `exec(cmd)`                 | run a shell command and capture output → `(exit_code int, stdout string, stderr string)` — **multi-assign only** |
+| `spawn(argv)`               | spawn a process with streaming pipes (no shell — argv is literal) → `(pid, stdin_fd, stdout_fd, stderr_fd)` — **multi-assign only**; `pid` `-1` on failure. `write(in, s)` feeds stdin, `read_line(out)`/`read_line(err)` or `read_bytes(out)` pull output, `close(in)` gives EOF. POSIX only (Linux/macOS); Windows/wasm return `-1`s |
+| `read_line(fd)`             | one line from an fd (pipe or socket), `\n` stripped; `""` at EOF/error — byte-at-a-time so it never over-consumes; for bulk output prefer `read_bytes` |
+| `proc_wait(pid)`            | wait for a spawned pid → exit code (`128`+signal if killed), `-1` on error; blocks, reaps the zombie — call once per `spawn` |
+| `proc_kill(pid, sig)`       | send a signal to a pid → `0` ok / `-1` error (`15` SIGTERM, `9` SIGKILL) |
 | `now()`                     | wall-clock Unix seconds                      |
 | `now_ms()`                  | wall-clock milliseconds                      |
 | `mono_ns()`                 | monotonic nanoseconds, for durations         |

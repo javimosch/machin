@@ -2144,6 +2144,8 @@ func (c *Checker) multiRetBuiltin(name string) (args []int, rets []int, ok bool)
 		return []int{c.cInt}, []int{c.cBytes, c.cBytes}, true
 	case "x509_pubkey":
 		return []int{c.cBytes}, []int{c.cBytes, c.cBytes}, true
+	case "spawn":
+		return []int{newSliceSlot(c, c.cString)}, []int{c.cInt, c.cInt, c.cInt, c.cInt}, true
 	}
 	return nil, nil, false
 }
@@ -3510,6 +3512,27 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 			return 0, fmt.Errorf("system: 1 arg (command string)")
 		}
 		c.addPair(argSlots[0], c.cString)
+		return c.cInt, nil
+	case "spawn":
+		return 0, fmt.Errorf("spawn returns 4 values; use: pid, in, out, err := spawn(argv)")
+	case "read_line":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("read_line: 1 arg (fd)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cString, nil
+	case "proc_wait":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("proc_wait: 1 arg (pid)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cInt, nil
+	case "proc_kill":
+		if len(argSlots) != 2 {
+			return 0, fmt.Errorf("proc_kill: 2 args (pid, signal)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		c.addPair(argSlots[1], c.cInt)
 		return c.cInt, nil
 	case "https_get":
 		if len(argSlots) != 1 {

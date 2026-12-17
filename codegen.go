@@ -225,6 +225,7 @@ type cgen struct {
 	usesTTY      bool            // program calls raw_mode/read_key -> emit termios/select runtime
 	usesZlib     bool            // program calls zlib_* -> emit zlib runtime + link -lz
 	usesImage    bool            // program calls image_* -> emit stb image runtime (self-contained, no -l)
+	usesProc     bool            // program calls spawn/read_line/proc_wait/proc_kill -> emit subprocess-pipe runtime
 	target       string          // "" or "native" (default) -> cc; "wasm" -> zig cc, lean runtime, FFI as imports, exports
 	globals      map[string]bool // package-global names (emitted as C statics, mfl_g_<name>)
 	bodyOnly     bool            // oracle mode: emit only the program-specific C (skip the static runtime blocks)
@@ -7168,6 +7169,140 @@ static int64_t mfl_image_diff(int64_t ha, int64_t hb) {
 }
 `
 
+// procRuntime implements the streaming-subprocess builtins (#856): spawn runs
+// argv[0] via posix_spawnp with stdin/stdout/stderr wired to fresh pipes — no
+// shell, so every argument is literal (no quoting surface like system()/exec()).
+// The pipe ends return as ordinary fds: write(in, s) feeds the child's stdin,
+// read/read_bytes/read_line pull its stdout/stderr, close() shuts an end,
+// proc_wait reaps the exit status and proc_kill signals the pid. Emitted only
+// when a program calls one of them. POSIX-only (Linux/macOS); on Windows/wasm
+// the builtins still compile but fail (-1 / "") — system()/exec() are the
+// fallback there.
+const procRuntime = `
+typedef struct { int64_t pid; int64_t in; int64_t out; int64_t err; } mfl_spawn_result;
+#if !defined(__wasm__) && !defined(_WIN32)
+#include <spawn.h>
+#include <sys/wait.h>
+#include <signal.h>
+
+extern char** environ;
+
+/* pipe() with both ends close-on-exec: pipe2 where the libc has it (Linux),
+   pipe()+FD_CLOEXEC elsewhere (macOS/BSD). */
+static int mfl_pipe_cloexec(int fds[2]) {
+#if defined(__linux__) || defined(__ANDROID__)
+    return pipe2(fds, O_CLOEXEC);
+#else
+    if (pipe(fds) != 0) return -1;
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    return 0;
+#endif
+}
+
+static void mfl_pipes_close(int fds[6]) {
+    for (int i = 0; i < 6; i++) if (fds[i] >= 0) close(fds[i]);
+}
+
+/* spawn(argv []string) -> (pid, stdin_fd, stdout_fd, stderr_fd); pid -1 on
+   failure. stdin_fd is the parent's write end of the child's stdin;
+   stdout_fd/stderr_fd are the read ends. Multi-assign only:
+   pid, in, out, err := spawn(argv). */
+static mfl_spawn_result mfl_spawn(mfl_slice argv) {
+    mfl_spawn_result R; R.pid = -1; R.in = -1; R.out = -1; R.err = -1;
+    if (argv.len <= 0 || argv.data == NULL) return R;
+    int p[6] = {-1,-1,-1,-1,-1,-1};
+    if (mfl_pipe_cloexec(&p[0]) != 0) return R;
+    if (mfl_pipe_cloexec(&p[2]) != 0) { mfl_pipes_close(p); return R; }
+    if (mfl_pipe_cloexec(&p[4]) != 0) { mfl_pipes_close(p); return R; }
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    /* child side: 0<-p[0] stdin, 1<-p[3] stdout, 2<-p[5] stderr; every pipe fd
+       then closes before exec (the dup2 targets are not among them). */
+    posix_spawn_file_actions_adddup2(&fa, p[0], 0);
+    posix_spawn_file_actions_adddup2(&fa, p[3], 1);
+    posix_spawn_file_actions_adddup2(&fa, p[5], 2);
+    for (int i = 0; i < 6; i++) posix_spawn_file_actions_addclose(&fa, p[i]);
+    char** cargv = (char**)malloc(((size_t)argv.len + 1) * sizeof(char*));
+    if (cargv == NULL) {
+        posix_spawn_file_actions_destroy(&fa);
+        mfl_pipes_close(p);
+        return R;
+    }
+    for (int64_t i = 0; i < argv.len; i++) {
+        char* s = ((char**)argv.data)[i];
+        cargv[i] = s ? s : (char*)"";
+    }
+    cargv[argv.len] = NULL;
+    pid_t pid = 0;
+    int rc = posix_spawnp(&pid, cargv[0], &fa, NULL, cargv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    free(cargv);
+    if (rc != 0) { mfl_pipes_close(p); return R; }
+    /* parent keeps the other ends: write p[1] to the child's stdin, read p[2]/p[4] */
+    close(p[0]); close(p[3]); close(p[5]);
+    R.pid = (int64_t)pid; R.in = p[1]; R.out = p[2]; R.err = p[4];
+    return R;
+}
+
+/* read_line(fd) -> one line without the '\n'; "" at EOF or error. Reads a byte
+   at a time, so it stops exactly at the newline — bytes after it stay in the
+   fd for read()/read_bytes(). For bulk output prefer read_bytes: one read(2)
+   per byte is the price of never over-consuming the stream. */
+static char* mfl_read_line(int64_t fd) {
+    if (mfl_rr_mode == 2) { size_t L; char* s = mfl_hexdec(mfl_io_pop(), &L); char* a = mfl_dup_arena(s, L); free(s); return a; }
+    size_t cap = 256, len = 0;
+    char* buf = (char*)malloc(cap);
+    int got = 0;
+    for (;;) {
+        char c;
+        mfl_dl_io_park(1);
+        ssize_t n = read((int)fd, &c, 1);
+        mfl_dl_io_park(0);
+        if (n <= 0) break;
+        got = 1;
+        if (c == '\n') break;
+        if (len + 1 >= cap) { cap *= 2; buf = (char*)realloc(buf, cap); }
+        buf[len++] = c;
+    }
+    if (got) mfl_dl_note();
+    char* r = mfl_dup_arena(buf, len);
+    if (mfl_rr_mode == 1) mfl_rr_io_log_bytes(buf, len);
+    free(buf);
+    return r;
+}
+
+/* proc_wait(pid) -> the child's exit code (128+signal if it died on one);
+   -1 on error. Blocks until the child exits — proc_kill bounds the wait.
+   Reaps the zombie, so call it once per spawn. */
+static int64_t mfl_proc_wait(int64_t pid) {
+    int st;
+    pid_t r;
+    do { r = waitpid((pid_t)pid, &st, 0); } while (r < 0 && errno == EINTR);
+    if (r <= 0) return -1;
+    if (WIFEXITED(st)) return (int64_t)WEXITSTATUS(st);
+    if (WIFSIGNALED(st)) return (int64_t)(128 + WTERMSIG(st));
+    return -1;
+}
+
+/* proc_kill(pid, sig) -> 0 ok / -1 error. sig is the signal number:
+   15 SIGTERM asks politely, 9 SIGKILL cannot be caught. */
+static int64_t mfl_proc_kill(int64_t pid, int64_t sig) {
+    return kill((pid_t)pid, (int)sig) == 0 ? 0 : -1;
+}
+#else
+/* Windows/wasm have no posix_spawn: the builtins compile but fail at runtime. */
+static mfl_spawn_result mfl_spawn(mfl_slice argv) {
+    (void)argv;
+    mfl_spawn_result R; R.pid = -1; R.in = -1; R.out = -1; R.err = -1;
+    return R;
+}
+static char* mfl_read_line(int64_t fd) { (void)fd; return mfl_dup(""); }
+static int64_t mfl_proc_wait(int64_t pid) { (void)pid; return -1; }
+static int64_t mfl_proc_kill(int64_t pid, int64_t sig) { (void)pid; (void)sig; return -1; }
+#endif
+`
+
 // tlsCoreRuntime holds the shared OpenSSL plumbing (a verified TLS dial) used by
 // both the HTTPS client and the WebSocket client. Emitted whenever a program
 // uses native TLS (https_* or wss_*); linked against -lssl -lcrypto. A single
@@ -10243,6 +10378,10 @@ func (g *cgen) program(p *Program) (string, error) {
 			out.WriteString(imageRuntime)
 			out.WriteByte('\n')
 		}
+		if g.usesProc {
+			out.WriteString(procRuntime)
+			out.WriteByte('\n')
+		}
 	}
 	// foreign (extern) declarations. With a header, its prototypes + C structs are
 	// in scope. Without one, emit C struct typedefs and function prototypes from
@@ -10947,6 +11086,8 @@ func multiRetBuiltinC(name string) (cfn, ctype string, fields []string, needsTLS
 		return "mfl_crypto_rsa_generate", "mfl_crypto_rsa_keypair", []string{"priv", "pub"}, false, true
 	case "x509_pubkey":
 		return "mfl_crypto_x509_pubkey_ne", "mfl_crypto_x509_pubkey", []string{"n", "e"}, false, true
+	case "spawn":
+		return "mfl_spawn", "mfl_spawn_result", []string{"pid", "in", "out", "err"}, false, true
 	}
 	return "", "", nil, false, false
 }
@@ -11169,6 +11310,8 @@ func (g *cgen) multiAssign(st *MultiAssign, depth int) error {
 				switch call.Callee {
 				case "sock_read", "dial_timeout", "udp_recvfrom":
 					g.usesNet = true
+				case "spawn":
+					g.usesProc = true
 				}
 				args := make([]string, len(call.Args))
 				for i, a := range call.Args {
@@ -13519,6 +13662,15 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 		return fmt.Sprintf("mfl_list_dir(%s)", args[0]), nil
 	case "system":
 		return fmt.Sprintf("mfl_system(%s)", args[0]), nil
+	case "read_line":
+		g.usesProc = true
+		return fmt.Sprintf("mfl_read_line(%s)", args[0]), nil
+	case "proc_wait":
+		g.usesProc = true
+		return fmt.Sprintf("mfl_proc_wait(%s)", args[0]), nil
+	case "proc_kill":
+		g.usesProc = true
+		return fmt.Sprintf("mfl_proc_kill(%s, %s)", args[0], args[1]), nil
 	case "mkdir":
 		return fmt.Sprintf("mfl_mkdir(%s)", args[0]), nil
 	case "is_dir":

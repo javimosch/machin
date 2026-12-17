@@ -19,10 +19,11 @@ var g_uses_xeddsa = 0
 var g_uses_tls = 0
 var g_uses_wss = 0
 var g_uses_ws = 0
+var g_uses_proc = 0
 
 func reset_features() {
     g_uses_math = 0  g_uses_noise = 0  g_uses_regex = 0  g_uses_sqlite = 0
-    g_uses_crypto = 0  g_uses_xeddsa = 0  g_uses_tls = 0  g_uses_wss = 0  g_uses_ws = 0
+    g_uses_crypto = 0  g_uses_xeddsa = 0  g_uses_tls = 0  g_uses_wss = 0  g_uses_ws = 0  g_uses_proc = 0
 }
 
 func is_crypto_builtin(name) (b) {
@@ -45,6 +46,7 @@ func note_feature(name) {
     if name == "https_get" || name == "https_post" || name == "http_get" || name == "http_request" { g_uses_tls = 1 }
     if name == "wss_open" || name == "wss_send" || name == "wss_recv" || name == "wss_send_bin" || name == "wss_recv_bin" || name == "wss_close" { g_uses_wss = 1 }
     if name == "ws_open" || name == "ws_send" || name == "ws_recv" || name == "ws_send_bin" || name == "ws_recv_bin" || name == "ws_close" { g_uses_ws = 1 }
+    if name == "spawn" || name == "read_line" || name == "proc_wait" || name == "proc_kill" { g_uses_proc = 1 }
 }
 
 func is_math1(name) (b) {
@@ -167,6 +169,9 @@ func builtin_cfn(name) (s) {
     if name == "udp_socket" { s = "mfl_udp_socket"  return s }
     if name == "udp_sendto" { s = "mfl_udp_sendto"  return s }
     if name == "read" { s = "mfl_read"  return s }
+    if name == "read_line" { s = "mfl_read_line"  return s }
+    if name == "proc_wait" { s = "mfl_proc_wait"  return s }
+    if name == "proc_kill" { s = "mfl_proc_kill"  return s }
     if name == "read_bytes" { s = "mfl_read_bytes"  return s }
     if name == "read_bytes_exact" { s = "mfl_read_bytes_exact"  return s }
     if name == "write" { s = "mfl_write"  return s }
@@ -371,6 +376,7 @@ func mrb_info(name) (cfn, ctype, fields) {
     if name == "sock_read" { cfn = "mfl_sock_read"  ctype = "mfl_sock_read_result"  fields = "data,err"  return cfn, ctype, fields }
     if name == "dial_timeout" { cfn = "mfl_dial_timeout"  ctype = "mfl_dial_timeout_result"  fields = "fd,err"  return cfn, ctype, fields }
     if name == "udp_recvfrom" { cfn = "mfl_udp_recvfrom"  ctype = "mfl_udp_result"  fields = "data,addr,port"  return cfn, ctype, fields }
+    if name == "spawn" { cfn = "mfl_spawn"  ctype = "mfl_spawn_result"  fields = "pid,in,out,err"  return cfn, ctype, fields }
 }
 
 func callee_inst_of(iid, idx) (ci) {
