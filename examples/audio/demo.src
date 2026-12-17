@@ -1,0 +1,69 @@
+// demo.src — miniaudio playback + microphone capture (issue #855).
+//
+// Build (the vendored headers must be on the include path):
+//
+//   cd <machin repo root>
+//   go run . encode framework/audio.src examples/audio/demo.src > examples/audio/demo.mfl
+//   go run . build examples/audio/demo.mfl --cflags "-I$PWD/vendor/miniaudio" -o /tmp/audio_demo
+//   /tmp/audio_demo
+//
+// On a machine with no audio device every step reports failure and exits 0,
+// so the demo is safe to run anywhere.
+
+func main() {
+    // ---- playback ----
+    if !au_init() {
+        println("audio: no output device — playback disabled")
+    } else {
+        // a procedural beep needs no asset file
+        t := au_tone(660.0, 300, 0.6)
+        if t < 0 {
+            println("audio: tone failed")
+        } else {
+            au_play(t)
+            sleep(400)
+            println("tone playing:", au_playing(t))
+            au_stop(t)
+            au_unload(t)
+        }
+        // a file, if one is passed as an argument
+        a := args()
+        if len(a) > 1 {
+            h := au_load(a[1])
+            if h < 0 {
+                println("audio: could not load", a[1])
+            } else {
+                au_volume(h, 0.8)
+                au_play(h)
+                println("playing", a[1])
+            }
+        }
+        au_shutdown()
+    }
+
+    // ---- microphone ----
+    if au_mic_start(0, 1) {
+        println("mic: capturing at", au_mic_rate(), "Hz,", au_mic_channels(), "ch")
+        ch := au_mic_channels()
+        p := alloc(2048 * ch * 4)   // 2048 frames of interleaved f32
+        end := now_ms() + 2000
+        peak := 0.0
+        while now_ms() < end {
+            n := au_mic_read(p, 2048)
+            i := 0
+            while i < n {
+                v := peek_f32(p, i * ch * 4)   // channel 0 of frame i
+                if v < 0.0 { v = -v }
+                if v > peak { peak = v }
+                i = i + 1
+            }
+            sleep(50)
+        }
+        au_mic_stop()
+        free(p)
+        println("mic: peak |sample| =", peak)
+    } else {
+        println("mic: no capture device")
+    }
+    au_shutdown()
+}

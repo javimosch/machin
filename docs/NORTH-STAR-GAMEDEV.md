@@ -34,7 +34,10 @@ setup, the FFI surface, the **headerless-extern trick** (reach any scalar/`void`
 
 So today machin can do: real 2D games (input/sprites/audio), animated 3D scenes
 with cameras and per-object transforms, procedural 2D animation, and procedural
-meshes streamed each frame. That is already a real game-dev surface.
+meshes streamed each frame. That is already a real game-dev surface. Audio also
+works **without raylib**: `framework/audio.src` wraps vendored miniaudio
+(`vendor/miniaudio/`) for file/procedural playback and microphone capture —
+see `examples/audio/` (issue #855).
 
 ## The vision, in tiers (near → far)
 
