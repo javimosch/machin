@@ -4349,7 +4349,7 @@ static mfl_bytes mfl_bytes_unhex(const char* s) {   /* skips non-hex chars (spac
 }
 static int64_t mfl_byte_at(mfl_bytes b, int64_t i) { return (i < 0 || i >= b.len) ? -1 : (int64_t)b.data[i]; }
 /* copy a bytes value into raw memory at p + off (#850). A null pointer copies nothing. */
-static void mfl_poke_bytes(int64_t p, int64_t off, mfl_bytes b) {
+static void mfl_bytes_poke(int64_t p, int64_t off, mfl_bytes b) {
     if (!p || b.len <= 0) return;
     memcpy((char*)(intptr_t)p + off, b.data, (size_t)b.len);
 }
@@ -13217,7 +13217,7 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 	case "ocl_init":
 		return "mfl_ocl_init_wrapper()", nil
 	case "poke_bytes":
-		return fmt.Sprintf("mfl_poke_bytes(%s, %s, %s)", args[0], args[1], args[2]), nil
+		return fmt.Sprintf("mfl_bytes_poke(%s, %s, %s)", args[0], args[1], args[2]), nil
 	case "ptr_bytes":
 		return fmt.Sprintf("mfl_ptr_bytes(%s, %s)", args[0], args[1]), nil
 	case "ptr_str":
