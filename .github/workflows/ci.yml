@@ -344,12 +344,12 @@ jobs:
 
 
   # The whole Go suite on macOS arm64, sharded like `test` so the gate stays
-  # inside the 5-minute budget. macos-14 runners are Apple Silicon. This is
+  # inside the 5-minute budget. macos-15 runners are Apple Silicon. This is
   # the job that proves `machin build` works where clang is Apple's and
   # OpenSSL is a keg-only Homebrew install (#852).
   test-macos:
     name: test (macos ${{ matrix.shard }}/4)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -369,7 +369,7 @@ jobs:
   # keg-only Homebrew discovery links a real TLS/crypto binary (#852).
   macos-mfl:
     name: macos MFL suites + OpenSSL smoke
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
