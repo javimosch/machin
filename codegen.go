@@ -4348,6 +4348,11 @@ static mfl_bytes mfl_bytes_unhex(const char* s) {   /* skips non-hex chars (spac
     return b;
 }
 static int64_t mfl_byte_at(mfl_bytes b, int64_t i) { return (i < 0 || i >= b.len) ? -1 : (int64_t)b.data[i]; }
+/* copy a bytes value into raw memory at p + off (#850). A null pointer copies nothing. */
+static void mfl_bytes_poke(int64_t p, int64_t off, mfl_bytes b) {
+    if (!p || b.len <= 0) return;
+    memcpy((char*)(intptr_t)p + off, b.data, (size_t)b.len);
+}
 /* copy n bytes of raw memory, NULs included (#759). A null pointer or n <= 0 is empty. */
 static mfl_bytes mfl_ptr_bytes(int64_t p, int64_t n) {
     if (!p || n < 0) n = 0;
@@ -13211,6 +13216,8 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 		return fmt.Sprintf("mfl_silu_f32(%s, %s)", args[0], args[1]), nil
 	case "ocl_init":
 		return "mfl_ocl_init_wrapper()", nil
+	case "poke_bytes":
+		return fmt.Sprintf("mfl_bytes_poke(%s, %s, %s)", args[0], args[1], args[2]), nil
 	case "ptr_bytes":
 		return fmt.Sprintf("mfl_ptr_bytes(%s, %s)", args[0], args[1]), nil
 	case "ptr_str":

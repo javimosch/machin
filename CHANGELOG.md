@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.153.0
 
 Check before upgrading: `serve`, `serve_on` and `serve_tls` now keep HTTP/1.1
 connections open. A client that reads until EOF without sending
@@ -10,6 +10,16 @@ one request per connection.
 - machweb: HTTP keep-alive, with `set_keep_alive` and `set_keep_alive_max` (#830).
   HEAD, 204 and 304 send no body; a 304 or 412 keeps the connection open.
 - `listen` / `listen_on` use `SOMAXCONN` instead of a backlog of 64 (#831).
+- machweb: opt-in ETag/304 helpers and an in-memory response cache (#839); binary
+  responses go out in one gathered write and accepted sockets get `TCP_NODELAY` (#832).
+- Sockets and files are opened close-on-exec (#823).
+- Check errors for deferred range/index mismatches name the variable, function and cause (#811).
+- An `export func` reuses its only internal instantiation; wasm rejects exports that
+  would need several types (#841).
+- The wss handle is safe for `wss_send` while another goroutine is parked in `wss_recv`
+  (#844), and windows builds link the socket runtime for wss/https-only programs (#847).
+- New builtin `poke_bytes(p, byteOffset, b)`: copies a `bytes` value into raw memory in
+  one memcpy, instead of a `poke_u8` loop (#850).
 
 ## v0.152.0
 
