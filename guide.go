@@ -397,6 +397,16 @@ func machinGuide() guideCatalog {
 			{"deflate_compress", "(bytes, int) -> bytes", "raw-deflate compress (zip method 8 — no zlib header/Adler trailer) at level 0-9 (-1 default); the payload a zip entry stores", "bytes"},
 			{"deflate_decompress", "(bytes[, int]) -> bytes", "raw-deflate decompress (zip/xlsx/ods/docx entries); the optional 2nd arg bounds the output in bytes — pass the uncompressed size from the zip directory for untrusted archives, omit it only for trusted input; empty bytes on error or if a given bound is exceeded", "bytes"},
 			{"crc32", "(bytes) -> int", "CRC-32 (IEEE — the zip/gzip entry checksum) of bytes as an int 0..4294967295 — verify an archive entry or fill its zip directory field", "bytes"},
+			// images (stb decode/encode/resize/diff — self-contained, no system image lib)
+			{"image_decode", "(bytes) -> int", "decode an encoded image (PNG/JPEG/TGA/BMP/GIF/…) to an image handle, 0 on failure; pixels keep the file's channel count — image_channels says which", "image"},
+			{"image_free", "(int) ->", "release an image handle's pixels", "image"},
+			{"image_width", "(int) -> int", "image width in pixels (0 on a bad handle)", "image"},
+			{"image_height", "(int) -> int", "image height in pixels (0 on a bad handle)", "image"},
+			{"image_channels", "(int) -> int", "sample layout image_pixels returns: 1 gray, 2 gray+alpha, 3 RGB, 4 RGBA", "image"},
+			{"image_pixels", "(int) -> bytes", "raw interleaved samples — w*h*channels bytes, row-major", "image"},
+			{"image_resize", "(int, int, int) -> int", "scale an image to w×h → new handle (0 on failure); the source stays valid — screen-frame downscale", "image"},
+			{"image_encode", "(int, string, int) -> bytes", "encode an image as \"png\", \"jpg\"/\"jpeg\", \"bmp\" or \"tga\" bytes; the int is JPEG quality 1-100 (ignored by lossless formats)", "image"},
+			{"image_diff", "(int, int) -> int", "mean absolute per-sample difference of two same-size images, 0-255 (-1 on bad handle or size mismatch) — the change-gate metric for screen-frame loops", "image"},
 			// crypto over bytes (OpenSSL libcrypto, linked only when used)
 			{"rand_bytes", "(int) -> bytes", "n cryptographically-random bytes (CSPRNG)", "crypto"},
 			{"sha256_bytes", "(bytes) -> bytes", "SHA-256 of binary -> 32-byte digest (binary-safe, unlike sha256)", "crypto"},

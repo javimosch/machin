@@ -559,6 +559,13 @@ first := users[0]                                // value copy
 | `deflate_compress(b, level)` | raw-deflate compress (zip method 8 — no zlib header/Adler) → `bytes`; the payload a zip entry stores |
 | `deflate_decompress(b[, max])` | raw-deflate decompress (zip/xlsx/ods/docx entries) → `bytes`; the optional `max` bounds the output size — pass the uncompressed size from the zip directory for untrusted archives; empty on error or if a given bound is exceeded (unbounded without it — trusted input only) |
 | `crc32(b)`                  | CRC-32 (IEEE — the zip/gzip entry checksum) of `bytes` → `int` in 0–4294967295 |
+| `image_decode(b)`           | decode an encoded image (PNG/JPEG/TGA/BMP/GIF/…) → image handle (`0` on failure); pixels stay in the file's channel count — `image_channels` says which |
+| `image_free(h)`             | release an image handle |
+| `image_width(h)` / `image_height(h)` / `image_channels(h)` | image geometry (`0` on a bad handle) |
+| `image_pixels(h)`           | raw interleaved samples → `bytes` (`w*h*channels`, row-major) |
+| `image_resize(h, w, hh)`    | scale → new image handle (`0` on failure) |
+| `image_encode(h, fmt, q)`   | encode → `bytes` as `"png"`, `"jpg"`/`"jpeg"`, `"bmp"` or `"tga"`; `q` is JPEG quality (ignored by lossless formats) |
+| `image_diff(a, b)`          | mean absolute per-sample difference of two same-size images → `int` 0–255 (`-1` on bad handle/size mismatch) — the screen-frame change gate |
 | `bytes_index(b, needle, from)` | find `needle` in `b` at/after index `from`, NUL-safe (`-1` if absent); for binary protocols / multipart boundaries |
 | `alloc(n)` / `free(p)`      | allocate/free `n` zeroed raw bytes on the heap → pointer (an `int`); for building C buffers/structs to pass over FFI |
 | `poke_f32(p, off, v)` / `poke_f64(p, off, v)` / `peek_f32(p, off)` / `peek_f64(p, off)` | write/read a 4-byte / 8-byte float at byte offset `off` from pointer `p` |

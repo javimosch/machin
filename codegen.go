@@ -224,6 +224,7 @@ type cgen struct {
 	usesNet      bool            // program calls dial/listen/accept/read/write/close(fd) -> emit POSIX socket runtime
 	usesTTY      bool            // program calls raw_mode/read_key -> emit termios/select runtime
 	usesZlib     bool            // program calls zlib_* -> emit zlib runtime + link -lz
+	usesImage    bool            // program calls image_* -> emit stb image runtime (self-contained, no -l)
 	target       string          // "" or "native" (default) -> cc; "wasm" -> zig cc, lean runtime, FFI as imports, exports
 	globals      map[string]bool // package-global names (emitted as C statics, mfl_g_<name>)
 	bodyOnly     bool            // oracle mode: emit only the program-specific C (skip the static runtime blocks)
@@ -7013,6 +7014,160 @@ static int64_t mfl_zlib_crc32(mfl_bytes in) {
 }
 `
 
+// imageStbC returns the three vendored stb headers (vendor/stb, public domain)
+// as one C fragment: each is emitted under its *_IMPLEMENTATION define so the
+// generated program compiles the implementations inline — self-contained, no
+// system image library and no -l flags on any target. The headers are gzipped
+// in the binary and decompressed here; only image_* programs pay for it.
+func imageStbC() (string, error) {
+	var out strings.Builder
+	parts := []struct {
+		def string
+		gz  []byte
+	}{
+		{"STB_IMAGE_IMPLEMENTATION", stbImageGH},
+		{"STB_IMAGE_WRITE_IMPLEMENTATION", stbImageWriteGH},
+		{"STB_IMAGE_RESIZE_IMPLEMENTATION", stbImageResizeGH},
+	}
+	for _, p := range parts {
+		raw, err := gunzip(p.gz)
+		if err != nil {
+			return "", fmt.Errorf("stb header: %w", err)
+		}
+		fmt.Fprintf(&out, "#define %s\n", p.def)
+		out.Write(raw)
+		out.WriteByte('\n')
+	}
+	return out.String(), nil
+}
+
+// imageRuntime wraps the vendored stb headers (emitted just above it by
+// imageStbC) behind int image handles for the image_* builtins: decode any
+// stb-supported format (PNG/JPEG/TGA/BMP/GIF/...), query geometry, copy the
+// raw samples out as bytes, resize, re-encode to PNG/JPEG/BMP/TGA bytes, and
+// diff two same-size images. A handle is a pointer to an mfl_image — malloc'd,
+// like a sqlite handle, so image_free releases it independently of the arena.
+// Pixels keep the file's native channel count (1 gray, 2 gray+alpha, 3 RGB,
+// 4 RGBA); image_channels reports the layout image_pixels returns.
+const imageRuntime = `typedef struct { int w, h, c; unsigned char* px; } mfl_image;
+
+static mfl_image* mfl_image_ptr(int64_t h) { return (mfl_image*)(intptr_t)h; }
+
+/* decode an encoded image (PNG/JPEG/TGA/BMP/GIF/PSD/HDR/PIC/PNM — whatever
+   stb_image reads) to raw interleaved samples. Returns an image handle, or 0
+   on undecodable input. */
+static int64_t mfl_image_decode(mfl_bytes in) {
+    if (in.data == NULL || in.len <= 0) return 0;
+    int w = 0, h = 0, c = 0;
+    /* stbi_load_from_memory takes an int length; past 2 GiB the input cannot
+       be a real encoded image anyway. */
+    int ilen = in.len > 2147483647LL ? 2147483647 : (int)in.len;
+    unsigned char* px = stbi_load_from_memory(in.data, ilen, &w, &h, &c, 0);
+    if (px == NULL) return 0;
+    mfl_image* im = (mfl_image*)calloc(1, sizeof(mfl_image));
+    if (im == NULL) { stbi_image_free(px); return 0; }
+    im->w = w; im->h = h; im->c = c; im->px = px;
+    return (int64_t)(intptr_t)im;
+}
+static int64_t mfl_image_width(int64_t h)    { mfl_image* im = mfl_image_ptr(h); return im ? im->w : 0; }
+static int64_t mfl_image_height(int64_t h)   { mfl_image* im = mfl_image_ptr(h); return im ? im->h : 0; }
+static int64_t mfl_image_channels(int64_t h) { mfl_image* im = mfl_image_ptr(h); return im ? im->c : 0; }
+static void mfl_image_free(int64_t h) {
+    mfl_image* im = mfl_image_ptr(h);
+    if (im) { stbi_image_free(im->px); free(im); }
+}
+/* raw interleaved samples, w*h*channels bytes in row-major order. */
+static mfl_bytes mfl_image_pixels(int64_t h) {
+    mfl_bytes b; b.len = 0; b.data = (uint8_t*)mfl_alloc(1);
+    mfl_image* im = mfl_image_ptr(h);
+    if (im == NULL) return b;
+    size_t n = (size_t)im->w * (size_t)im->h * (size_t)im->c;
+    b.data = (uint8_t*)mfl_alloc(n ? n : 1);
+    if (n) memcpy(b.data, im->px, n);
+    b.len = (int64_t)n;
+    return b;
+}
+/* scale to nw x nh (sRGB-aware Mitchell/cubic filter) as a NEW image handle;
+   0 on bad args or alloc failure. The source handle stays valid. */
+static int64_t mfl_image_resize(int64_t h, int64_t nw, int64_t nh) {
+    mfl_image* im = mfl_image_ptr(h);
+    if (im == NULL || nw <= 0 || nh <= 0 || nw > 16777216 || nh > 16777216) return 0;
+    size_t n = (size_t)nw * (size_t)nh * (size_t)im->c;
+    unsigned char* out = (unsigned char*)malloc(n ? n : 1);
+    if (out == NULL) return 0;
+    int alpha = im->c == 2 ? 1 : im->c == 4 ? 3 : STBIR_ALPHA_CHANNEL_NONE;
+    int ok = stbir_resize_uint8_srgb(im->px, im->w, im->h, 0, out, (int)nw, (int)nh, 0,
+                                     im->c, alpha, 0);
+    if (!ok) { free(out); return 0; }
+    mfl_image* r = (mfl_image*)calloc(1, sizeof(mfl_image));
+    if (r == NULL) { free(out); return 0; }
+    r->w = (int)nw; r->h = (int)nh; r->c = im->c; r->px = out;
+    return (int64_t)(intptr_t)r;
+}
+/* stb_image_write callback target: a growable byte buffer. */
+typedef struct { unsigned char* data; size_t len, cap; int oom; } mfl_img_wbuf;
+static void mfl_img_write_cb(void* ctx, void* data, int size) {
+    mfl_img_wbuf* b = (mfl_img_wbuf*)ctx;
+    if (size <= 0) return;
+    if (b->len + (size_t)size > b->cap) {
+        size_t nc = b->cap ? b->cap : 8192;
+        while (nc < b->len + (size_t)size) nc *= 2;
+        unsigned char* nd = (unsigned char*)realloc(b->data, nc);
+        if (nd == NULL) { b->oom = 1; return; }
+        b->data = nd; b->cap = nc;
+    }
+    memcpy(b->data + b->len, data, (size_t)size);
+    b->len += (size_t)size;
+}
+/* encode an image to "png", "jpg"/"jpeg", "bmp" or "tga" bytes. quality is the
+   JPEG quality (1-100, <=0 for stb's default 90) and ignored by the lossless
+   formats. Empty bytes on a bad handle, unknown format, or encode failure. */
+static mfl_bytes mfl_image_encode(int64_t h, const char* fmt, int64_t quality) {
+    mfl_bytes b; b.len = 0; b.data = (uint8_t*)mfl_alloc(1);
+    mfl_image* im = mfl_image_ptr(h);
+    if (im == NULL || fmt == NULL) return b;
+    mfl_img_wbuf wb; wb.data = NULL; wb.len = 0; wb.cap = 0; wb.oom = 0;
+    int ok = 0;
+    if (strcmp(fmt, "png") == 0)
+        ok = stbi_write_png_to_func(mfl_img_write_cb, &wb, im->w, im->h, im->c, im->px, 0);
+    else if (strcmp(fmt, "bmp") == 0)
+        ok = stbi_write_bmp_to_func(mfl_img_write_cb, &wb, im->w, im->h, im->c, im->px);
+    else if (strcmp(fmt, "tga") == 0)
+        ok = stbi_write_tga_to_func(mfl_img_write_cb, &wb, im->w, im->h, im->c, im->px);
+    else if (strcmp(fmt, "jpg") == 0 || strcmp(fmt, "jpeg") == 0)
+        ok = stbi_write_jpg_to_func(mfl_img_write_cb, &wb, im->w, im->h, im->c, im->px, (int)quality);
+    if (!ok || wb.oom) { free(wb.data); return b; }
+    b.data = (uint8_t*)mfl_alloc(wb.len ? wb.len : 1);
+    if (wb.len) memcpy(b.data, wb.data, wb.len);
+    b.len = (int64_t)wb.len;
+    free(wb.data);
+    return b;
+}
+/* mean absolute per-sample difference between two images, 0-255 — the
+   change-gate metric for screen-frame loops. Images must share width and
+   height; when their channel counts differ the shared prefix channels are
+   compared. -1 on a bad handle or mismatched dimensions. */
+static int64_t mfl_image_diff(int64_t ha, int64_t hb) {
+    mfl_image* a = mfl_image_ptr(ha);
+    mfl_image* b = mfl_image_ptr(hb);
+    if (a == NULL || b == NULL) return -1;
+    if (a->w != b->w || a->h != b->h) return -1;
+    int c = a->c < b->c ? a->c : b->c;
+    if (c <= 0) return -1;
+    int64_t npx = (int64_t)a->w * (int64_t)a->h;
+    uint64_t sum = 0;
+    for (int64_t p = 0; p < npx; p++) {
+        const unsigned char* pa = a->px + (size_t)p * (size_t)a->c;
+        const unsigned char* pb = b->px + (size_t)p * (size_t)b->c;
+        for (int k = 0; k < c; k++) {
+            int d = (int)pa[k] - (int)pb[k];
+            sum += (uint64_t)(d < 0 ? -d : d);
+        }
+    }
+    return (int64_t)(sum / ((uint64_t)npx * (uint64_t)c));
+}
+`
+
 // tlsCoreRuntime holds the shared OpenSSL plumbing (a verified TLS dial) used by
 // both the HTTPS client and the WebSocket client. Emitted whenever a program
 // uses native TLS (https_* or wss_*); linked against -lssl -lcrypto. A single
@@ -10079,6 +10234,15 @@ func (g *cgen) program(p *Program) (string, error) {
 			out.WriteString(zlibRuntime)
 			out.WriteByte('\n')
 		}
+		if g.usesImage {
+			stb, err := imageStbC()
+			if err != nil {
+				return "", err
+			}
+			out.WriteString(stb)
+			out.WriteString(imageRuntime)
+			out.WriteByte('\n')
+		}
 	}
 	// foreign (extern) declarations. With a header, its prototypes + C structs are
 	// in scope. Without one, emit C struct typedefs and function prototypes from
@@ -12817,6 +12981,33 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 	case "crc32":
 		g.usesZlib = true
 		return fmt.Sprintf("mfl_zlib_crc32(%s)", args[0]), nil
+	case "image_decode":
+		g.usesImage = true
+		return fmt.Sprintf("mfl_image_decode(%s)", args[0]), nil
+	case "image_free":
+		g.usesImage = true
+		return fmt.Sprintf("mfl_image_free(%s)", args[0]), nil
+	case "image_width":
+		g.usesImage = true
+		return fmt.Sprintf("mfl_image_width(%s)", args[0]), nil
+	case "image_height":
+		g.usesImage = true
+		return fmt.Sprintf("mfl_image_height(%s)", args[0]), nil
+	case "image_channels":
+		g.usesImage = true
+		return fmt.Sprintf("mfl_image_channels(%s)", args[0]), nil
+	case "image_pixels":
+		g.usesImage = true
+		return fmt.Sprintf("mfl_image_pixels(%s)", args[0]), nil
+	case "image_resize":
+		g.usesImage = true
+		return fmt.Sprintf("mfl_image_resize(%s, %s, %s)", args[0], args[1], args[2]), nil
+	case "image_encode":
+		g.usesImage = true
+		return fmt.Sprintf("mfl_image_encode(%s, %s, %s)", args[0], args[1], args[2]), nil
+	case "image_diff":
+		g.usesImage = true
+		return fmt.Sprintf("mfl_image_diff(%s, %s)", args[0], args[1]), nil
 	case "rand_bytes":
 		g.usesCrypto = true
 		return fmt.Sprintf("mfl_crypto_rand(%s)", args[0]), nil
