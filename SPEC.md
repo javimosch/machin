@@ -820,14 +820,33 @@ extern "m" { header "math.h" link "m" fn sqrt(float) float fn pow(float, float) 
   which is a single pointer held as an `int`; an opaque `cstruct` is the whole
   by-value aggregate.)
 - `fn Name(t, ...) ret` — a foreign function. Parameter and return types are FFI
-  scalar types, or the name of a declared `cstruct` (numeric or opaque); a
-  missing return type means `void`. Two pointer param forms: **`*T`** (`T` a C
-  type from the header) — the MFL argument is a pointer (an `int`) and the call
+  scalar types, a `cb(...)` callback type (below), or the name of a declared
+  `cstruct` (numeric or opaque); a missing return type means `void`. Two pointer
+  param forms: **`*T`** (`T` a C type from the header) — the MFL argument is a
+  pointer (an `int`) and the call
   **dereferences it, passing the pointed-to `T` by value** (`fn LoadModelFromMesh(*Mesh)`);
   and **`T*`** (`T` a declared `cstruct`) — **inout**: the MFL argument is a
   cstruct *variable*, marshaled to a C temporary, passed **by pointer**, and the
   modified struct **written back** after the call (`fn UploadMesh(Mesh*, bool)`).
   (To pass a raw pointer itself, use `ptr`.)
+- `cb(t1, t2)ret` — a **callback parameter**: a C function pointer
+  `ret (*)(t1, t2)` (empty params mean `void`, missing `ret` means `void`).
+  The argument must be a **captureless** function literal or a top-level
+  function name — a raw C fn pointer has no slot for a captured environment,
+  so capturing a local is a compile error; shared state goes through package
+  globals. The C side may invoke it on **any thread**, including threads
+  machin did not create (e.g. a macOS framework's dispatch queue): allocations
+  inside the callback land in the shared main arena (`mfl_arena_cur` is
+  `_Thread_local` and unset on foreign threads), channel send/recv are
+  pthread-mutex protected so `ch <- v` is safe **provided sender and receiver
+  are different threads** — a callback invoked synchronously on the calling
+  thread that sends and is later received on that same thread deadlocks (a
+  receiver refuses its own nodes, §concurrency/#673), so synchronous delegates
+  should return values or write globals instead. A `string` param is valid for
+  the call's duration, and a panic on a foreign thread has no MFL trap — it
+  prints and `exit(1)`s. See `docs/FFI-SHIM.md` for the C-shim recipe used to
+  reach Objective-C/Swift frameworks (ScreenCaptureKit, Accessibility,
+  AVFoundation).
 - A `cstruct` **field** may also be **`ptr`** — a pointer, held as an `int` in MFL
   and cast through `void*` at the boundary (which C converts to the real field
   type, `float*` etc.). This lets MFL declare a struct like raylib's `Mesh`
@@ -870,9 +889,9 @@ marshaled into the C layout (struct returns are converted back, `string`
 results copied, `ptr` returns held as an `int`). The call
 is type-checked against the declared arity/types like any other.
 
-Phases 1–3 (scalars, **by-value structs**, **opaque handles/pointers**) are
-implemented. Callbacks (passing an MFL closure as a C function pointer) are a
-future phase. The FFI boundary is unchecked C: a value an MFL string passes to C
+Phases 1–4 (scalars, **by-value structs**, **opaque handles/pointers**,
+**callbacks**) are implemented. The FFI boundary is unchecked C: a value an MFL
+string passes to C
 is arena-allocated, so a C function that retains the pointer past the arena's
 lifetime would dangle — pass copies or keep it in scope.
 
@@ -883,9 +902,9 @@ lifetime would dangle — pass copies or keep it in scope.
 Implemented: the entire surface above, including arena memory management with
 scoped `arena { }` blocks (§12), named return values (§9), variadic parameters
 (§5.2), by-reference closure capture (§11.1), opt-in bounds/overflow checks
-(`--safe`), and C FFI scalars + by-value structs + opaque handles (§15). Not yet
-implemented: polymorphic recursion, an automatic tracing GC, and FFI callbacks
-(MFL closures as C function pointers). `nil` is reserved and parses as a
+(`--safe`), and C FFI scalars + by-value structs + opaque handles + callbacks
+(§15). Not yet implemented: polymorphic recursion and an automatic tracing GC.
+`nil` is reserved and parses as a
 literal (§6) but is **not implemented**: it is rejected at type-check, reserved
 for future slice/map/chan/func-optional support. These are refinements, not
 core gaps.
