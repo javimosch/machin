@@ -22,3 +22,24 @@ func main() {
 		t.Fatalf("got %q", out)
 	}
 }
+
+// poke_bytes copies a whole bytes value in at an offset, NULs included, and
+// leaves null pointers and empty values alone (#850).
+func TestPokeBytes(t *testing.T) {
+	out, err := RunCaptured(progFromSrc(t, `
+func main() {
+    p := alloc(8)
+    poke_u8(p, 0, 9)
+    poke_bytes(p, 2, from_hex("410042"))
+    poke_bytes(p, 6, bytes(""))
+    poke_bytes(0, 0, from_hex("01"))
+    println(to_hex(ptr_bytes(p, 8)))
+    free(p)
+}`))
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if out != "0900410042000000\n" {
+		t.Fatalf("got %q", out)
+	}
+}

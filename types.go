@@ -3171,6 +3171,14 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 			return 0, fmt.Errorf("ocl_init: 0 args")
 		}
 		return c.cInt, nil
+	case "poke_bytes":
+		if len(argSlots) != 3 {
+			return 0, fmt.Errorf("poke_bytes: 3 args (ptr, byte offset, bytes)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		c.addPair(argSlots[1], c.cInt)
+		c.addPair(argSlots[2], c.cBytes)
+		return c.cVoid, nil
 	case "ptr_bytes":
 		if len(argSlots) != 2 {
 			return 0, fmt.Errorf("ptr_bytes: 2 args (pointer, byte count)")
