@@ -1,0 +1,120 @@
+// mcp_test — exercises framework/mcp.src via `machin test`. From the repo root:
+//   machin test framework/json.src framework/mcp.src framework/tests/mcp_test.src
+//
+// mcp.src MUST be listed explicitly: `machin test` auto-composes only
+// framework/test.src (the assert helpers), never the module under test — and
+// mcp.src itself needs json.src's json_str/json_unquote composed ahead of it.
+//
+// mcp_handle() is the pure half of the server: one JSON-RPC line in, the
+// response line out ("" for a notification). These tests pin the wire format
+// exactly — an MCP host parses these bytes, so "close enough" is a bug.
+
+func mcp_test_handler(name, args) {
+    if name == "fail" {
+        mcp_failed = 1
+        return "it broke"
+    }
+    return "ok:" + name + ":" + args
+}
+
+func test_initialize() {
+    resp := mcp_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"0\"}}}", "srv", "2.0", mcp_test_handler)
+    assert_eq_str(resp, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"srv\",\"version\":\"2.0\"}}}", "initialize echoes the client's protocol version")
+}
+
+func test_initialize_defaults_version() {
+    resp := mcp_handle("{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"initialize\"}", "srv", "1.0", mcp_test_handler)
+    assert_eq_str(resp, "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"srv\",\"version\":\"1.0\"}}}", "missing protocolVersion falls back, string id echoes raw")
+}
+
+func test_ping() {
+    resp := mcp_handle("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}", "srv", "1.0", mcp_test_handler)
+    assert_eq_str(resp, "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}", "ping")
+}
+
+func test_notifications_get_no_reply() {
+    assert_eq_str(mcp_handle("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", "srv", "1.0", mcp_test_handler), "", "initialized notification")
+    assert_eq_str(mcp_handle("{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\"}", "srv", "1.0", mcp_test_handler), "", "a request shape without id is still a notification")
+    assert_eq_str(mcp_handle("{\"jsonrpc\":\"2.0\",\"method\":\"bogus/method\"}", "srv", "1.0", mcp_test_handler), "", "unknown notification stays silent")
+}
+
+func test_unknown_method() {
+    resp := mcp_handle("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"bogus/method\"}", "srv", "1.0", mcp_test_handler)
+    assert_eq_str(resp, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32601,\"message\":\"method not found: bogus/method\"}}", "method not found")
+}
+
+func test_invalid_messages() {
+    resp := mcp_handle("{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":", "srv", "1.0", mcp_test_handler)
+    assert_eq_str(resp, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}", "unparseable line")
+    assert_eq_str(mcp_handle("[1,2,3]", "srv", "1.0", mcp_test_handler), "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"invalid request\"}}", "a batch array is not a request we answer")
+    assert_eq_str(mcp_handle("{\"jsonrpc\":\"2.0\",\"id\":3}", "srv", "1.0", mcp_test_handler), "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32600,\"message\":\"invalid request\"}}", "object without method")
+}
+
+func test_crlf_line() {
+    resp := mcp_handle("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}\r", "srv", "1.0", mcp_test_handler)
+    assert_eq_str(resp, "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{}}", "trailing CR tolerated")
+}
+
+func test_tools_list() {
+    mcp_tool("add", "Add two numbers", "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"number\"}},\"required\":[\"a\"]}")
+    mcp_tool("bare", "", "")
+    resp := mcp_handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", "srv", "1.0", mcp_test_handler)
+    assert(index(resp, "\"name\":\"add\"") >= 0, "tools/list names the tool")
+    assert(index(resp, "\"description\":\"Add two numbers\"") >= 0, "tools/list carries the description")
+    assert(index(resp, "\"required\":[\"a\"]") >= 0, "tools/list embeds the schema verbatim")
+    assert(index(resp, "\"name\":\"bare\"") >= 0, "a tool with no description/schema still lists")
+    assert(index(resp, "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}") >= 0, "empty schema gets the default object")
+}
+
+func test_tool_registration_guards() {
+    before := len(mcp_tools)
+    mcp_tool("add", "duplicate", "{}")
+    assert_eq_int(len(mcp_tools), before, "a duplicate name is refused")
+    mcp_tool("bad_schema", "x", "not json")
+    i := index(mcp_tools_json(), "\"name\":\"bad_schema\",\"description\":\"x\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}")
+    assert(i >= 0, "an invalid schema falls back to the default")
+}
+
+func test_tools_call() {
+    resp := mcp_handle("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"add\",\"arguments\":{\"a\":1}}}", "srv", "1.0", mcp_test_handler)
+    assert(index(resp, "\"text\":\"ok:add:{\\\"a\\\":1}\"") >= 0, "handler gets the raw arguments JSON, result is a text content item")
+    assert(index(resp, "isError") < 0, "a clean call carries no isError")
+}
+
+func test_tools_call_no_arguments() {
+    resp := mcp_handle("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"add\"}}", "srv", "1.0", mcp_test_handler)
+    assert(index(resp, "ok:add:{}") >= 0, "missing arguments becomes {}")
+}
+
+func test_tools_call_errors() {
+    resp := mcp_handle("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"ghost\",\"arguments\":{}}}", "srv", "1.0", mcp_test_handler)
+    assert_eq_str(resp, "{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32602,\"message\":\"unknown tool: ghost\"}}", "unregistered tool")
+    resp = mcp_handle("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"arguments\":{}}}", "srv", "1.0", mcp_test_handler)
+    assert_eq_str(resp, "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32602,\"message\":\"tools/call needs params.name\"}}", "missing name")
+}
+
+func test_tools_call_iserror() {
+    mcp_tool("fail", "always fails", "")
+    resp := mcp_handle("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"fail\",\"arguments\":{}}}", "srv", "1.0", mcp_test_handler)
+    assert(index(resp, "\"isError\":true") >= 0, "mcp_failed marks the result isError")
+    assert(index(resp, "it broke") >= 0, "the handler's text still comes back")
+    resp = mcp_handle("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"add\",\"arguments\":{}}}", "srv", "1.0", mcp_test_handler)
+    assert(index(resp, "isError") < 0, "mcp_failed resets for the next call")
+}
+
+func main() {
+    test_initialize()
+    test_initialize_defaults_version()
+    test_ping()
+    test_notifications_get_no_reply()
+    test_unknown_method()
+    test_invalid_messages()
+    test_crlf_line()
+    test_tools_list()
+    test_tool_registration_guards()
+    test_tools_call()
+    test_tools_call_no_arguments()
+    test_tools_call_errors()
+    test_tools_call_iserror()
+    test_summary()
+}

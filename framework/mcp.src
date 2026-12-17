@@ -1,0 +1,209 @@
+// mcp.src — a Model Context Protocol server over stdio: newline-delimited
+// JSON-RPC 2.0, the transport every MCP host already speaks (Claude Desktop,
+// agent CLIs, `npx @modelcontextprotocol/inspector`). Compose json.src first —
+// string fields are read with json_str/json_unquote:
+//
+//   machin encode framework/json.src framework/mcp.src app.src > app.mfl
+//   ./app            # point an MCP client config's `command` at this binary
+//
+// Your app declares its tools and one dispatch function. `args` is the raw
+// JSON text of the call's `arguments` object — parse it with parse()/json_get:
+//
+//   func handle(name, args) {
+//       if name == "add" {
+//           a, _ := json_str(args, ".a")   // json_str is multi-return: (value, err)
+//           b, _ := json_str(args, ".b")
+//           return "sum: " + str(parse_int(a) + parse_int(b))
+//       }
+//       return "unknown tool: " + name
+//   }
+//
+//   func main() {
+//       mcp_tool("add", "Add two numbers",
+//           "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"number\"},\"b\":{\"type\":\"number\"}},\"required\":[\"a\",\"b\"]}")
+//       mcp_serve("calc", "1.0.0", handle)
+//   }
+//
+// What is implemented: `initialize` (protocol version echoed from the client,
+// "2025-11-25" when absent; capabilities advertise tools only), `ping`,
+// `tools/list`, `tools/call`, and every notification (a message with no `id`
+// is never answered). Everything else gets -32601 method-not-found; malformed
+// JSON gets -32700, a non-object gets -32600. There is no batching: one
+// message per line, one response per line, flushed immediately — stdout is
+// the protocol, so diagnostics belong on stderr (eprintln).
+//
+// A tool call's result is the handler's return value wrapped as a text
+// content item. To fail a call the MCP way, set `mcp_failed = 1` before
+// returning — the result then carries "isError":true. For structured output,
+// return JSON text; clients read it as text either way.
+//
+// `mcp_handle(line, name, version, handler)` is the same dispatch without the
+// stdin loop, returning the response line ("" for a notification) — that is
+// what framework/tests/mcp_test.src exercises.
+
+type MCPTool struct {
+    name        string
+    description string
+    schema      string
+}
+
+var mcp_tools   = []MCPTool{}
+var mcp_failed  = 0
+
+var mcp_default_schema = "{\"type\":\"object\",\"properties\":{}}"
+
+// mcp_tool registers a tool for tools/list. `schema` is a JSON Schema object
+// as raw JSON text; "" (or an invalid one — warned on stderr) means a plain
+// object with no declared properties. Names must be unique: a second
+// registration of the same name is refused.
+func mcp_tool(name, description, schema) {
+    if schema == "" {
+        schema = mcp_default_schema
+    } else {
+        t := trim(schema)
+        if !json_valid(t) || substr(t, 0, 1) != "{" {
+            eprintln("mcp: tool '" + name + "' has an invalid inputSchema; using the default")
+            schema = mcp_default_schema
+        }
+    }
+    i := 0
+    while i < len(mcp_tools) {
+        if mcp_tools[i].name == name {
+            eprintln("mcp: tool '" + name + "' registered twice; keeping the first")
+            return
+        }
+        i = i + 1
+    }
+    mcp_tools = append(mcp_tools, MCPTool{name: name, description: description, schema: schema})
+}
+
+// mcp_reply wraps a "result":... or "error":... body in the JSON-RPC envelope.
+func mcp_reply(id_raw, body) (line) {
+    line = "{\"jsonrpc\":\"2.0\",\"id\":" + id_raw + "," + body + "}"
+}
+
+func mcp_ok(id_raw, result) (line) {
+    line = mcp_reply(id_raw, "\"result\":" + result)
+}
+
+func mcp_err(id_raw, code, message) (line) {
+    line = mcp_reply(id_raw, "\"error\":{\"code\":" + str(code) + ",\"message\":" + json(message) + "}")
+}
+
+// mcp_tools_json renders the registered tools as the tools/list result.
+func mcp_tools_json() (out) {
+    parts := []string{}
+    for _, t := range mcp_tools {
+        d := ""
+        if t.description != "" {
+            d = ",\"description\":" + json(t.description)
+        }
+        parts = append(parts, "{\"name\":" + json(t.name) + d + ",\"inputSchema\":" + t.schema + "}")
+    }
+    out = "{\"tools\":[" + join(parts, ",") + "]}"
+}
+
+// mcp_call_tool answers one tools/call: look the name up, hand the raw
+// arguments JSON to the handler, wrap its text as a content item.
+func mcp_call_tool(msg, id_raw, handler) (out) {
+    tname, terr := json_str(msg, ".params.name")
+    if terr != "" || tname == "" {
+        out = mcp_err(id_raw, -32602, "tools/call needs params.name")
+        return
+    }
+    found := 0
+    i := 0
+    while i < len(mcp_tools) {
+        if mcp_tools[i].name == tname {
+            found = 1
+            break
+        }
+        i = i + 1
+    }
+    if found == 0 {
+        out = mcp_err(id_raw, -32602, "unknown tool: " + tname)
+        return
+    }
+    args, aerr := json_get(msg, ".params.arguments")
+    if aerr != "" {
+        args = "{}"
+    }
+    mcp_failed = 0
+    text := handler(tname, args)
+    res := "{\"content\":[{\"type\":\"text\",\"text\":" + json(text) + "}]}"
+    if mcp_failed == 1 {
+        res = "{\"content\":[{\"type\":\"text\",\"text\":" + json(text) + "}],\"isError\":true}"
+    }
+    out = mcp_ok(id_raw, res)
+}
+
+// mcp_handle answers one JSON-RPC message line and returns the response line,
+// or "" when the message is a notification (or a blank line). `id` is echoed
+// as the raw JSON token, so string and number ids both round-trip.
+func mcp_handle(line, server_name, server_version, handler) (out) {
+    out = ""
+    msg := trim(line)
+    if msg == "" {
+        return
+    }
+    // A CRLF-speaking peer leaves a trailing \r that strict JSON rejects.
+    if substr(msg, len(msg) - 1, len(msg)) == "\r" {
+        msg = substr(msg, 0, len(msg) - 1)
+    }
+    if !json_valid(msg) {
+        out = mcp_err("null", -32700, "parse error")
+        return
+    }
+    if substr(msg, 0, 1) != "{" {
+        out = mcp_err("null", -32600, "invalid request")
+        return
+    }
+    id_raw, id_err := json_get(msg, ".id")
+    if id_err != "" {
+        return  // a notification is never answered — not even with an error
+    }
+    method, merr := json_str(msg, ".method")
+    if merr != "" || method == "" {
+        out = mcp_err(id_raw, -32600, "invalid request")
+        return
+    }
+    if method == "initialize" {
+        pv, _ := json_str(msg, ".params.protocolVersion")
+        if pv == "" {
+            pv = "2025-11-25"
+        }
+        out = mcp_ok(id_raw, "{\"protocolVersion\":" + json(pv) +
+            ",\"capabilities\":{\"tools\":{\"listChanged\":false}}" +
+            ",\"serverInfo\":{\"name\":" + json(server_name) +
+            ",\"version\":" + json(server_version) + "}}")
+        return
+    }
+    if method == "ping" {
+        out = mcp_ok(id_raw, "{}")
+        return
+    }
+    if method == "tools/list" {
+        out = mcp_ok(id_raw, mcp_tools_json())
+        return
+    }
+    if method == "tools/call" {
+        out = mcp_call_tool(msg, id_raw, handler)
+        return
+    }
+    out = mcp_err(id_raw, -32601, "method not found: " + method)
+}
+
+// mcp_serve is the stdio loop: read one JSON-RPC message per stdin line,
+// write the response (when there is one) as one stdout line, flush, repeat.
+// EOF on stdin ends the server — that is how an MCP host stops it.
+func mcp_serve(server_name, server_version, handler) {
+    line := input()
+    while line != "" {
+        resp := mcp_handle(line, server_name, server_version, handler)
+        if resp != "" {
+            println(resp)
+            flush()
+        }
+        line = input()
+    }
+}

@@ -150,6 +150,32 @@ A backend tool is consumed by agents. Follow the contract (see
 - **Non-interactive**, deterministic, composable subcommands; a `help-json` for
   introspection. Parse args from `args()` (`args()[0]` is the program path).
 
+## MCP servers — `framework/mcp.src`
+
+Expose the service itself to agents as an MCP server over stdio (newline-delimited
+JSON-RPC 2.0 — what Claude Desktop / agent CLIs already speak). Compose
+`framework/json.src` first, then:
+
+```go
+func handle(name, args) {              // args = raw JSON text of arguments
+    if name == "count" {
+        return sqlite_query(db, "SELECT count(*) FROM notes")   // JSON rows as text
+    }
+    mcp_failed = 1                     // marks the result "isError":true
+    return "unknown tool: " + name
+}
+
+func main() {
+    mcp_tool("count", "count rows", "{\"type\":\"object\",\"properties\":{}}")
+    mcp_serve("notes", "1.0", handle)  // stdin lines in, stdout lines out
+}
+```
+
+`initialize`/`ping`/`tools/list`/`tools/call` are answered; notifications (no
+`id`) never get a reply. stdout is the protocol — keep logs on stderr. The same
+dispatch is testable without a host via `mcp_handle(line, name, version, handler)`
+(see `framework/tests/mcp_test.src`).
+
 ## Daemons (start/stop without PIDs)
 
 `system(cmd) -> int` runs a shell command (`-1` if unlaunchable). `daemon start` spawns a

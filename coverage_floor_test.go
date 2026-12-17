@@ -46,7 +46,8 @@ const coverageSkip = "TestStaticBuildBundlesSqlite|" +
 	"TestDeadlockStrictIO|" +
 	"TestReadBytesLoopReassemblesLargePayload|" +
 	"TestScopedArenaReclaimsInlineAllocations|" +
-	"TestScopedArenaBoundsMemory"
+	"TestScopedArenaBoundsMemory|" +
+	"TestMCPStdioServer"
 
 // TestTypesCoverageFloor is the regression guard for the Phase 1-6
 // coverage push. It spawns `go test -short -skip=<slow-integration>
