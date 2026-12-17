@@ -634,7 +634,8 @@ in-memory database.
 ### Crypto (over `bytes`)
 
 These builtins require OpenSSL libcrypto; the linker flag is added automatically
-when any crypto builtin is used.
+when any crypto builtin is used. On macOS install `brew install openssl@3` —
+machin adds the keg-only prefix's include/lib dirs itself.
 
 > **Safety rules:**
 > - `aes_gcm_encrypt` returns `ct||tag` (ciphertext concatenated with a 16-byte
