@@ -266,6 +266,12 @@ func machinGuide() guideCatalog {
 			{"exit", "(int) ->", "terminate the process with a status code", "cli"},
 			{"system", "(string) -> int", "run a shell command, return its exit code (-1 if unlaunchable). For process orchestration, e.g. spawning a detached daemon: system(\"./app serve >log 2>&1 &\")", "cli"},
 			{"exec", "(string) -> (int, string, string)", "run a shell command and CAPTURE its output (via temp files in $TMPDIR, default /tmp; Windows ignores TMPDIR) -> (exit_code, stdout, stderr). MULTI-ASSIGN ONLY: code, out, err := exec(\"ssh host mongodump ...\"). Captured text is NUL-terminated (redirect binary output to a file in the command). For SSH/mongodump/gzip pipelines and any tool whose output you need", "cli"},
+			{"proc_spawn", "(string) -> int", "spawn a shell command with PIPED stdin/stdout (POSIX only — 0 on failure or off-POSIX) -> a process handle for proc_write/proc_read_line/proc_wait/proc_kill/proc_close. stderr is merged into the stdout stream. The streaming counterpart of buffered exec(): drive an interactive tool (REPL, ffmpeg, a coprocess) line by line. Example: h := proc_spawn(\"cat\")", "cli"},
+			{"proc_write", "(int, string) -> int", "write a whole string to a spawned process's stdin (all bytes or -1 on error/bad handle); the child's stdin stays open — send another proc_write, or proc_kill/proc_close to end it", "cli"},
+			{"proc_read_line", "(int) -> (string, int)", "next line from a spawned process's stdout, newline stripped (a trailing \\r is too) -> (line, ok); ok is 0 at EOF (the child closed stdout/exited) and 1 otherwise — an empty line reads (\"\", 1), distinct from EOF. MULTI-ASSIGN ONLY: line, ok := proc_read_line(h). Blocks until a line arrives or EOF", "cli"},
+			{"proc_wait", "(int) -> int", "block until a spawned process exits and reap it -> its exit code (-1 if killed by a signal, or bad handle). Call after the read side hits EOF or after proc_kill", "cli"},
+			{"proc_kill", "(int) -> int", "SIGKILL a spawned process (0 ok; -1 bad handle/already gone). Does not reap — follow with proc_wait, then proc_close", "cli"},
+			{"proc_close", "(int) -> int", "release a spawned process's handle: a still-running child is SIGKILLed and reaped first (no zombie), then the pipe ends close and the handle frees (0 ok; -1 bad handle). Using the handle afterwards is use-after-free, like image_free/sqlite_close", "cli"},
 			// time
 			{"now", "() -> int", "wall-clock Unix seconds", "time"},
 			{"now_ms", "() -> int", "wall-clock milliseconds", "time"},

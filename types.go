@@ -2144,6 +2144,8 @@ func (c *Checker) multiRetBuiltin(name string) (args []int, rets []int, ok bool)
 		return []int{c.cInt}, []int{c.cBytes, c.cBytes}, true
 	case "x509_pubkey":
 		return []int{c.cBytes}, []int{c.cBytes, c.cBytes}, true
+	case "proc_read_line":
+		return []int{c.cInt}, []int{c.cString, c.cInt}, true
 	}
 	return nil, nil, false
 }
@@ -3511,6 +3513,27 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		}
 		c.addPair(argSlots[0], c.cString)
 		return c.cInt, nil
+	case "proc_spawn":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("proc_spawn: 1 arg (command string)")
+		}
+		c.addPair(argSlots[0], c.cString)
+		return c.cInt, nil
+	case "proc_write":
+		if len(argSlots) != 2 {
+			return 0, fmt.Errorf("proc_write: 2 args (process handle int, data string)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		c.addPair(argSlots[1], c.cString)
+		return c.cInt, nil
+	case "proc_wait", "proc_kill", "proc_close":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("%s: 1 arg (process handle int)", ex.Callee)
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cInt, nil
+	case "proc_read_line":
+		return 0, fmt.Errorf("proc_read_line returns 2 values; use: line, ok := proc_read_line(handle)")
 	case "https_get":
 		if len(argSlots) != 1 {
 			return 0, fmt.Errorf("https_get: 1 arg (url string)")

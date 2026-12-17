@@ -404,6 +404,12 @@ startup (before `main`; at `_initialize` for a wasm reactor).
 | `sqlite_query` | `(int, string[, []string]) -> string` | run a SELECT → JSON array of row objects; an optional `[]string` binds the `?` placeholders; `""` on failure (`"[]"` is a valid empty result), `sqlite_errmsg` says why; composes with `json_get` |
 | `sqlite_errmsg` | `(int) -> string` | the db handle's most recent error message (`""` for a bad handle) |
 | `sqlite_close` | `(int) -> int` | close the database |
+| `proc_spawn` | `(string) -> int` | spawn a shell command (`sh -c`) with piped stdin/stdout → process handle (`0` on failure; POSIX only — `0` on wasm/Windows). stderr merges into the stdout stream |
+| `proc_write` | `(int, string) -> int` | write a whole string to a spawned process's stdin → bytes written (`-1` on error/bad handle); the child's stdin stays open |
+| `proc_read_line` | `(int) -> (string, int)` | next stdout line of a spawned process, newline (and `\r`) stripped → `(line, ok)`; `ok` is `0` at EOF, `1` otherwise — an empty line reads `("", 1)`, distinct from EOF. Blocks until a line, EOF, or error; a final unterminated line returns once with `ok=1`. Multi-assign only |
+| `proc_wait` | `(int) -> int` | block until a spawned process exits and reap it → exit code (`-1` on signal/error/bad handle) |
+| `proc_kill` | `(int) -> int` | SIGKILL a spawned process (`0` ok; `-1` bad handle/already reaped); does not reap — `proc_wait` collects it |
+| `proc_close` | `(int) -> int` | release a process handle: a still-running child is killed and reaped first (no zombie), then the pipe ends close and the handle frees (`0` ok; `-1` bad handle). Use-after-close is undefined, like `image_free`/`sqlite_close` |
 | `regex_match` | `(string, string) -> bool` | does a POSIX ERE pattern match anywhere in s |
 | `regex_find` | `(string, string) -> string` | first ERE match in s (`""` if none) |
 | `regex_groups` | `(string, string) -> []string` | first match's groups: `[0]` whole, `[1..]` captures (`[]` if none) |
