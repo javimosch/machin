@@ -81,6 +81,7 @@ machin build examples/complex/primes.mfl --emit-c   # see the generated C
 | `ffi_ptr`         | C FFI — opaque `ptr` handles |
 | `ffi_struct`      | C FFI — by-value `cstruct` |
 | `game_menu`       | `input()` + interactive menu |
+| `freefall_brain`  | clean-room voice+screen-agent brain spike (#861): line-command parser, 3-tier safety gate, agent loop over `http_request` chat completions — scripted offline demo, `FF_*` env for a live model |
 
 `run.sh` skips any file matching `*server*` or `*_api*`: `http_server`,
 `json_api`, `json_echo_api`, and `router_api` are servers that run forever (or
