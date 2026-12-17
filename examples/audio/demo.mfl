@@ -1,0 +1,34 @@
+extern "miniaudio"{header "machin_audio.h" link "dl"  link "pthread"  link "m" fn mfl_ma_init()i32 fn mfl_ma_shutdown()fn mfl_ma_load(string)i32 fn mfl_ma_play(i32)i32 fn mfl_ma_stop(i32)i32 fn mfl_ma_playing(i32)i32 fn mfl_ma_volume(i32,float)i32 fn mfl_ma_unload(i32)i32 fn mfl_ma_tone(float,i32,float)i32 fn mfl_ma_mic_start(i32,i32)i32 fn mfl_ma_mic_stop()fn mfl_ma_mic_frames()i32 fn mfl_ma_mic_channels()i32 fn mfl_ma_mic_rate()i32 fn mfl_ma_mic_read(ptr,i32)i32}
+
+func au_init()(ok){ok=mfl_ma_init()==0}
+
+func au_shutdown(){mfl_ma_shutdown()}
+
+func au_load(path)(h){h=mfl_ma_load(path)}
+
+func au_play(h)(r){r=mfl_ma_play(h)}
+
+func au_stop(h)(r){r=mfl_ma_stop(h)}
+
+func au_playing(h)(p){p=mfl_ma_playing(h)!=0}
+
+func au_volume(h,v)(r){r=mfl_ma_volume(h,v)}
+
+func au_unload(h)(r){r=mfl_ma_unload(h)}
+
+func au_tone(freq,ms,vol)(h){h=mfl_ma_tone(freq,ms,vol)}
+
+func au_mic_start(rate,channels)(ok){ok=mfl_ma_mic_start(rate,channels)!=0}
+
+func au_mic_stop(){mfl_ma_mic_stop()}
+
+func au_mic_frames()(n){n=mfl_ma_mic_frames()}
+
+func au_mic_channels()(n){n=mfl_ma_mic_channels()}
+
+func au_mic_rate()(n){n=mfl_ma_mic_rate()}
+
+func au_mic_read(ptr,max_frames)(n){n=mfl_ma_mic_read(ptr,max_frames)}
+
+func main(){if!au_init(){println("audio: no output device — playback disabled")}else{t:=au_tone(660.0,300,0.6)if t<0{println("audio: tone failed")}else{au_play(t)sleep(400)println("tone playing:",au_playing(t))au_stop(t)au_unload(t)}a:=args()if len(a)>1{h:=au_load(a[1])if h<0{println("audio: could not load",a[1])}else{au_volume(h,0.8)au_play(h)println("playing",a[1])}}au_shutdown()}if au_mic_start(0,1){println("mic: capturing at",au_mic_rate(),"Hz,",au_mic_channels(),"ch")ch:=au_mic_channels()p:=alloc(2048*ch*4)end:=now_ms()+2000 peak:=0.0 while now_ms()<end{n:=au_mic_read(p,2048)i:=0 while i<n{v:=peek_f32(p,i*ch*4)if v<0.0{v=-v}if v>peak{peak=v}i=i+1}sleep(50)}au_mic_stop()free(p)println("mic: peak |sample| =",peak)}else{println("mic: no capture device")}au_shutdown()}
+

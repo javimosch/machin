@@ -1,0 +1,104 @@
+// audio.src — microphone capture and audio playback for MFL, wrapping
+// miniaudio (vendor/miniaudio/, public domain / MIT-0) through the C FFI.
+// Playback uses ma_engine + ma_sound; capture uses a ma_device feeding a
+// lock-protected ring buffer of interleaved f32 frames. No raylib, no window.
+//
+// Build: the vendored headers must be on the C include path —
+//
+//   machin encode framework/audio.src yourapp.src > app.mfl
+//   machin build app.mfl --cflags "-I<path-to>/vendor/miniaudio"
+//
+// (miniaudio compiles its implementation into the generated C — expect a
+// slower build while it does. On macOS add the CoreAudio frameworks via
+// --ldflags "-framework CoreAudio -framework AudioToolbox -framework
+// CoreFoundation"; on Windows (zig/mingw) you may need --ldflags "-lole32".)
+//
+// Playback — up to 16 simultaneous sounds:
+//
+//   if !au_init() { println("no audio device")  return }
+//   h := au_load("beep.wav")          // -1 on failure (missing file, etc.)
+//   au_play(h)                        // restarts from the beginning
+//   au_volume(h, 0.5)                 // 0..1
+//   ... au_playing(h) / au_stop(h) / au_unload(h) ...
+//   t := au_tone(440.0, 250, 0.8)     // procedural sine, no file needed
+//   au_play(t)
+//   au_shutdown()
+//
+// Microphone — capture lands in a ring buffer; read it as raw f32:
+//
+//   if au_mic_start(0, 1) {           // rate 0 = device default, 1 channel
+//       p := alloc(4096 * 4)          // 4096 mono f32 frames
+//       n := au_mic_read(p, 4096)     // frames copied (0 if none yet)
+//       v := peek_f32(p, 0)           // first sample, -1..1
+//       au_mic_stop()
+//   }
+//   au_mic_frames()   // frames currently buffered (drain with au_mic_read)
+//   au_mic_rate()     // actual capture sample rate (device may differ)
+//   au_mic_channels() // actual channel count
+//
+// The mic ring is ~5.5 s at 48 kHz stereo; on overflow the OLDEST frames
+// are dropped, so au_mic_read always sees recent audio. au_shutdown() stops
+// the mic device too; au_mic_stop() stops just capture.
+
+extern "miniaudio" {
+    header "machin_audio.h"
+    link "dl"  link "pthread"  link "m"
+    fn mfl_ma_init() i32
+    fn mfl_ma_shutdown()
+    fn mfl_ma_load(string) i32
+    fn mfl_ma_play(i32) i32
+    fn mfl_ma_stop(i32) i32
+    fn mfl_ma_playing(i32) i32
+    fn mfl_ma_volume(i32, float) i32
+    fn mfl_ma_unload(i32) i32
+    fn mfl_ma_tone(float, i32, float) i32
+    fn mfl_ma_mic_start(i32, i32) i32
+    fn mfl_ma_mic_stop()
+    fn mfl_ma_mic_frames() i32
+    fn mfl_ma_mic_channels() i32
+    fn mfl_ma_mic_rate() i32
+    fn mfl_ma_mic_read(ptr, i32) i32
+}
+
+func au_init() (ok) { ok = mfl_ma_init() == 0 }
+
+func au_shutdown() { mfl_ma_shutdown() }
+
+// au_load opens an audio file (wav/flac/mp3/ogg — whatever miniaudio decodes)
+// into a sound slot; returns the handle or -1.
+func au_load(path) (h) { h = mfl_ma_load(path) }
+
+// au_play (re)starts a sound from the beginning; 0 ok, -1 bad handle.
+func au_play(h) (r) { r = mfl_ma_play(h) }
+
+func au_stop(h) (r) { r = mfl_ma_stop(h) }
+
+func au_playing(h) (p) { p = mfl_ma_playing(h) != 0 }
+
+// au_volume sets linear gain 0..1 (values clamp inside miniaudio).
+func au_volume(h, v) (r) { r = mfl_ma_volume(h, v) }
+
+func au_unload(h) (r) { r = mfl_ma_unload(h) }
+
+// au_tone synthesizes a sine at freq Hz for ms milliseconds at volume 0..1
+// and loads it as a sound; returns the handle or -1. Play it with au_play.
+func au_tone(freq, ms, vol) (h) { h = mfl_ma_tone(freq, ms, vol) }
+
+// au_mic_start opens the default capture device: rate <= 0 picks the device
+// default, channels is a hint (the device may grant a different count — read
+// au_mic_channels()). Returns 1 on success, 0 when no capture device exists.
+func au_mic_start(rate, channels) (ok) { ok = mfl_ma_mic_start(rate, channels) != 0 }
+
+func au_mic_stop() { mfl_ma_mic_stop() }
+
+// au_mic_frames reports how many interleaved frames are buffered right now.
+func au_mic_frames() (n) { n = mfl_ma_mic_frames() }
+
+func au_mic_channels() (n) { n = mfl_ma_mic_channels() }
+
+func au_mic_rate() (n) { n = mfl_ma_mic_rate() }
+
+// au_mic_read copies up to max_frames interleaved f32 frames into the raw
+// buffer at ptr (alloc(max_frames * au_mic_channels() * 4) first). Returns
+// the number of frames copied; peek_f32(ptr, frame*channels + ch) reads them.
+func au_mic_read(ptr, max_frames) (n) { n = mfl_ma_mic_read(ptr, max_frames) }

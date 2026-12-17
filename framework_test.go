@@ -199,3 +199,33 @@ func TestCmdFrameworkVendor(t *testing.T) {
 		t.Fatal("--vendor should write machweb.src")
 	}
 }
+
+// The miniaudio wrapper module (issue #855) must compose and typecheck ahead
+// of an app that exercises its whole surface. The C side is not compiled here —
+// that needs vendor/miniaudio on the include path (see examples/audio/).
+func TestAudioFrameworkComposes(t *testing.T) {
+	app := `func main() {
+		if au_init() {
+			h := au_load("beep.wav")
+			if h >= 0 { au_volume(h, 0.5) au_play(h) au_stop(h) au_unload(h) }
+			t := au_tone(440.0, 200, 0.7)
+			if t >= 0 { au_play(t) println(au_playing(t)) au_unload(t) }
+			au_shutdown()
+		}
+		if au_mic_start(0, 1) {
+			p := alloc(au_mic_channels() * 512 * 4)
+			n := au_mic_read(p, 512)
+			println(au_mic_frames(), au_mic_rate(), au_mic_channels(), n, peek_f32(p, 0))
+			free(p)
+			au_mic_stop()
+		}
+	}`
+	dir := t.TempDir()
+	appPath := filepath.Join(dir, "app.src")
+	if err := os.WriteFile(appPath, []byte(app), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := composeSources([]string{"framework/audio.src", appPath}); err != nil {
+		t.Fatalf("audio.src + app should typecheck, got: %v", err)
+	}
+}
