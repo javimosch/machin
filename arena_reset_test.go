@@ -67,11 +67,16 @@ func TestArenaResetPreservesResult(t *testing.T) {
 
 // A string allocated AFTER a reset must be fully usable (the reset only reclaims
 // what was live before it, and the arena keeps allocating from a fresh chain).
+// The pre-reset length is captured into a scalar first: arena_reset's contract
+// is that arena values still reachable afterwards DANGLE (ARENA003), so reading
+// `a` itself post-reset is documented garbage — glibc happens to preserve the
+// bytes, macOS's allocator does not (#852).
 func TestArenaResetFreshAllocUsable(t *testing.T) {
 	prog := `func main() {
 	a := "before-" + str(len("seed"))
+	n := len(a)
 	arena_reset()
-	b := "after-" + str(len(a))
+	b := "after-" + str(n)
 	println(b)
 }`
 	out := strings.TrimSpace(buildRunResetProg(t, prog))
