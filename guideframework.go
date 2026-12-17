@@ -14,6 +14,7 @@ import (
 // frameworkRequires are the modules a module must be composed after.
 var frameworkRequires = map[string][]string{
 	"caldav": {"xml"},
+	"mcp":    {"json"},
 	"mongo":  {"bson"},
 	"router": {"reactive"},
 	"sso":    {"machweb"},

@@ -148,6 +148,7 @@ bin/machin guide  --text                 # print the full feature catalog for ag
 - **Databases:** SQLite builtins; pure-MFL Postgres / MySQL / Redis / MongoDB clients — no C libs, connection pooling
 - **Web:** [`machweb`](framework/) HTTP framework (router, cookies, SSO, SSE streaming, file uploads, proxy hardening) + reactive wasm frontend
 - **CLI:** [`flags.src`](framework/flags.src) — a composable flag parser (short/long flags, bools, `=`/space values)
+- **Agent tooling:** [`mcp.src`](framework/mcp.src) — an MCP server over stdio (newline-delimited JSON-RPC) so any MCP host can call your program's tools
 - **Crypto:** SHA-256, HMAC, HKDF, Ed25519, X25519, AES-GCM/CBC — binary and text paths
 - **Compression:** `zlib_compress` / `zlib_decompress` over raw `bytes`; raw `deflate_*` (zip method 8) + `crc32` for zip-based formats
 - **Images:** `image_*` decode/encode/resize/diff over stb (PNG, JPEG, TGA, BMP, GIF…) — screen-frame downscale + change-gating, self-contained (no system image lib)
