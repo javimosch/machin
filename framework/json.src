@@ -98,12 +98,33 @@ func json_quote(s) (out) {
 
 // json_unquote turns a JSON string literal into the string it denotes. Accepts
 // the token with or without its surrounding quotes, so it can be fed straight
-// from json_get.
+// from json_get -- or from json_partial_get, where the closing quote may not
+// have arrived yet. A trailing quote is stripped only when it is a real close:
+// an odd run of backslashes before it means it was escaped and the string is
+// still open.
 func json_unquote(lit) (out) {
   out = ""
   s := lit
-  if len(s) >= 2 {
-    if substr(s, 0, 1) == "\"" { s = substr(s, 1, len(s) - 1) }
+  if len(s) >= 1 {
+    if substr(s, 0, 1) == "\"" {
+      s = substr(s, 1, len(s))
+      n := len(s)
+      if n >= 1 {
+        if substr(s, n - 1, n) == "\"" {
+          bs := 0
+          k := n - 2
+          while k >= 0 {
+            if substr(s, k, k + 1) == "\\" {
+              bs = bs + 1
+              k = k - 1
+              continue
+            }
+            break
+          }
+          if bs % 2 == 0 { s = substr(s, 0, n - 1) }
+        }
+      }
+    }
   }
   i := 0
   while i < len(s) {
@@ -157,5 +178,439 @@ func json_str(doc, path) (out, err) {
   raw, e := json_get(doc, path)
   if e != "" { err = e  return }
   err = ""
+  out = json_unquote(raw)
+}
+
+// ---- partial / incremental extraction -------------------------------------
+//
+// LLM tool-call arguments arrive token by token: what you hold is a PREFIX of
+// the document, not a document, and json_get reports "parse" the moment the
+// text runs out. jsonp_* is a tolerant scanner over that prefix -- it answers
+// "what is at this path right now, and is the answer still growing?" -- so a
+// caller can render the command field while it streams in instead of waiting
+// for the closing brace. Feed it the accumulated buffer on every chunk; it is
+// stateless, so there is nothing to resume.
+//
+// The scanner never validates: `tru` at end-of-input is "partial", not wrong,
+// because the `e` may still arrive. Values are located by the same jq-style
+// path as json_get (.key, [index], chained; keys match on RAW bytes, escapes
+// undecoded).
+
+// jsonp_ws skips JSON whitespace. b is the document as bytes.
+func jsonp_ws(b, i) (j) {
+  j = i
+  c := byte_at(b, j)
+  while c == 32 || c == 9 || c == 10 || c == 13 {
+    j = j + 1
+    c = byte_at(b, j)
+  }
+}
+
+// jsonp_string scans a "..." token from the opening quote at i.
+// (end, closed): end is one past the closing quote -- or the first offset with
+// no byte left -- and closed is 1 only when the closing quote actually arrived.
+func jsonp_string(b, i) (end, closed) {
+  end = i + 1
+  closed = 0
+  while true {
+    c := byte_at(b, end)
+    if c < 0 { return }
+    if c == 92 {
+      end = end + 2
+      continue
+    }
+    if c == 34 {
+      end = end + 1
+      closed = 1
+      return
+    }
+    end = end + 1
+  }
+}
+
+// jsonp_skip scans ONE JSON value at i (leading whitespace skipped).
+// (end, status): 1 = complete (its terminator was seen), 0 = the input ended
+// inside it, -1 = malformed. A scalar ends at the first delimiter; a scalar
+// at end-of-input is status 0 because it may still grow ("12" -> "123").
+func jsonp_skip(b, i) (end, status) {
+  status = 0
+  end = jsonp_ws(b, i)
+  c := byte_at(b, end)
+  if c < 0 { return }
+  if c == 34 {
+    e, cl := jsonp_string(b, end)
+    end = e
+    if cl == 1 { status = 1 }
+    return
+  }
+  if c == 123 {
+    e, st := jsonp_obj(b, end)
+    end = e
+    status = st
+    return
+  }
+  if c == 91 {
+    e, st := jsonp_arr(b, end)
+    end = e
+    status = st
+    return
+  }
+  while true {
+    c = byte_at(b, end)
+    if c < 0 { return }
+    if c == 44 || c == 125 || c == 93 || c == 32 || c == 9 || c == 10 || c == 13 {
+      status = 1
+      return
+    }
+    end = end + 1
+  }
+}
+
+// jsonp_obj scans an object starting at '{' -- same (end, status) contract as
+// jsonp_skip; it is complete only once its '}' arrives.
+func jsonp_obj(b, i) (end, status) {
+  end = i + 1
+  status = 0
+  while true {
+    end = jsonp_ws(b, end)
+    c := byte_at(b, end)
+    if c == 125 {
+      end = end + 1
+      status = 1
+      return
+    }
+    if c < 0 { return }
+    if c != 34 {
+      status = -1
+      return
+    }
+    ke, cl := jsonp_string(b, end)
+    if cl == 0 {
+      end = ke
+      return
+    }
+    end = jsonp_ws(b, ke)
+    c = byte_at(b, end)
+    if c < 0 { return }
+    if c != 58 {
+      status = -1
+      return
+    }
+    ve, vst := jsonp_skip(b, end + 1)
+    if vst < 0 {
+      end = ve
+      status = -1
+      return
+    }
+    if vst == 0 {
+      end = ve
+      return
+    }
+    end = jsonp_ws(b, ve)
+    c = byte_at(b, end)
+    if c == 44 {
+      end = end + 1
+      continue
+    }
+    if c == 125 {
+      end = end + 1
+      status = 1
+      return
+    }
+    if c < 0 { return }
+    status = -1
+    return
+  }
+}
+
+// jsonp_arr scans an array starting at '[' -- same contract as jsonp_obj.
+func jsonp_arr(b, i) (end, status) {
+  end = i + 1
+  status = 0
+  while true {
+    end = jsonp_ws(b, end)
+    c := byte_at(b, end)
+    if c == 93 {
+      end = end + 1
+      status = 1
+      return
+    }
+    if c < 0 { return }
+    ve, vst := jsonp_skip(b, end)
+    if vst < 0 {
+      end = ve
+      status = -1
+      return
+    }
+    if vst == 0 {
+      end = ve
+      return
+    }
+    end = jsonp_ws(b, ve)
+    c = byte_at(b, end)
+    if c == 44 {
+      end = end + 1
+      continue
+    }
+    if c == 93 {
+      end = end + 1
+      status = 1
+      return
+    }
+    if c < 0 { return }
+    status = -1
+    return
+  }
+}
+
+// jsonp_member scans the object at i ('{') for a member whose raw key bytes
+// equal key. (vs, status): 1 = found and vs is the value's start offset;
+// 0 = the object closed without the key; -1 = the input ended before the
+// answer was knowable (the key may still arrive); -2 = malformed.
+func jsonp_member(b, i, key) (vs, status) {
+  vs = 0
+  status = 0
+  end := i + 1
+  while true {
+    end = jsonp_ws(b, end)
+    c := byte_at(b, end)
+    if c == 125 { return }
+    if c < 0 {
+      status = -1
+      return
+    }
+    if c != 34 {
+      status = -2
+      return
+    }
+    ke, cl := jsonp_string(b, end)
+    if cl == 0 {
+      status = -1
+      return
+    }
+    kraw := bytes_str(bytes_sub(b, end + 1, ke - 1))
+    end = jsonp_ws(b, ke)
+    c = byte_at(b, end)
+    if c < 0 {
+      status = -1
+      return
+    }
+    if c != 58 {
+      status = -2
+      return
+    }
+    end = jsonp_ws(b, end + 1)
+    if kraw == key {
+      vs = end
+      status = 1
+      return
+    }
+    ve, vst := jsonp_skip(b, end)
+    if vst < 0 {
+      status = -2
+      return
+    }
+    if vst == 0 {
+      status = -1
+      return
+    }
+    end = jsonp_ws(b, ve)
+    c = byte_at(b, end)
+    if c == 44 {
+      end = end + 1
+      continue
+    }
+    if c == 125 { return }
+    if c < 0 {
+      status = -1
+      return
+    }
+    status = -2
+    return
+  }
+}
+
+// jsonp_elem scans the array at i ('[') for element n (0-based). Same
+// (vs, status) contract as jsonp_member.
+func jsonp_elem(b, i, n) (vs, status) {
+  vs = 0
+  status = 0
+  end := i + 1
+  idx := 0
+  while true {
+    end = jsonp_ws(b, end)
+    c := byte_at(b, end)
+    if c == 93 { return }
+    if c < 0 {
+      status = -1
+      return
+    }
+    if idx == n {
+      vs = end
+      status = 1
+      return
+    }
+    ve, vst := jsonp_skip(b, end)
+    if vst < 0 {
+      status = -2
+      return
+    }
+    if vst == 0 {
+      status = -1
+      return
+    }
+    end = jsonp_ws(b, ve)
+    c = byte_at(b, end)
+    if c == 44 {
+      end = end + 1
+      idx = idx + 1
+      continue
+    }
+    if c == 93 { return }
+    if c < 0 {
+      status = -1
+      return
+    }
+    status = -2
+    return
+  }
+}
+
+// json_partial_get is json_get for input that may be a PREFIX of a document.
+// Same path syntax (.key, [index], chained). Returns (raw token, err):
+//
+//   err ""        the value at path is complete; raw is its full JSON token
+//   err "partial" the document ended before the answer was knowable -- raw
+//                 holds what was scanned so far (a string keeps its opening
+//                 quote and escapes; it may be "")
+//   err "notfound" the enclosing structure CLOSED without the path -- the
+//                 answer cannot change
+//   err "path"    the path itself is malformed
+//   err "parse"   the bytes scanned were malformed, not merely incomplete
+//
+// "partial" is the honest answer while tokens are still arriving: `.missing`
+// on `{"a":1,"b` is partial, not notfound, because `,"missing":...` may be
+// the next chunk. A scalar at end-of-input is always partial -- "12" can
+// still become "123" -- so for a document you KNOW is complete, use json_get.
+// MULTI-ASSIGN ONLY: value, err := json_partial_get(doc, path)
+func json_partial_get(doc, path) (out, err) {
+  out = ""
+  err = ""
+  b := bytes(doc)
+  pb := bytes(path)
+  cur := jsonp_ws(b, 0)
+  p := 0
+  plen := len(path)
+  while p < plen {
+    cur = jsonp_ws(b, cur)
+    cc := byte_at(b, cur)
+    if cc < 0 {
+      err = "partial"
+      return
+    }
+    pc := byte_at(pb, p)
+    if pc == 46 {
+      p = p + 1
+      ks := p
+      while p < plen {
+        pc = byte_at(pb, p)
+        if pc == 46 || pc == 91 { break }
+        p = p + 1
+      }
+      if p == ks { continue }
+      if cc != 123 {
+        err = "notfound"
+        return
+      }
+      vs, st := jsonp_member(b, cur, substr(path, ks, p))
+      if st == 1 {
+        cur = vs
+      } else {
+        if st == -1 {
+          err = "partial"
+          return
+        }
+        if st == -2 {
+          err = "parse"
+          return
+        }
+        err = "notfound"
+        return
+      }
+    } else {
+      if pc != 91 {
+        err = "path"
+        return
+      }
+      p = p + 1
+      neg := 0
+      if p < plen {
+        if byte_at(pb, p) == 45 {
+          neg = 1
+          p = p + 1
+        }
+      }
+      ns := p
+      while p < plen {
+        d := byte_at(pb, p)
+        if d < 48 || d > 57 { break }
+        p = p + 1
+      }
+      if p == ns {
+        err = "path"
+        return
+      }
+      idx := parse_int(substr(path, ns, p))
+      if neg == 1 { idx = 0 - idx }
+      if p >= plen {
+        err = "path"
+        return
+      }
+      if byte_at(pb, p) != 93 {
+        err = "path"
+        return
+      }
+      p = p + 1
+      if cc != 91 {
+        err = "notfound"
+        return
+      }
+      vs, st := jsonp_elem(b, cur, idx)
+      if st == 1 {
+        cur = vs
+      } else {
+        if st == -1 {
+          err = "partial"
+          return
+        }
+        if st == -2 {
+          err = "parse"
+          return
+        }
+        err = "notfound"
+        return
+      }
+    }
+  }
+  ve, vst := jsonp_skip(b, cur)
+  if vst == -1 {
+    err = "parse"
+    return
+  }
+  out = substr(doc, cur, ve)
+  if vst == 0 { err = "partial" }
+}
+
+// json_partial_str is json_str for a document that may still be arriving:
+// like json_partial_get but the raw token is unquoted, so a string field
+// comes back as the text received SO FAR. On "partial" the partial text is
+// still returned -- that is the point of streaming -- so check err to know
+// whether more is coming.
+//   cmd, err := json_partial_str(buf, ".command")
+func json_partial_str(doc, path) (out, err) {
+  raw, e := json_partial_get(doc, path)
+  err = e
+  out = ""
+  if e == "notfound" || e == "path" || e == "parse" { return }
   out = json_unquote(raw)
 }

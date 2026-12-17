@@ -91,6 +91,102 @@ func test_json_str() {
     assert_eq_str(name, "Ada\tLovelace", "json_str unescapes for you")
 }
 
+// An unterminated token is a partial string, not a reason to eat its last
+// byte: json_unquote must not assume a closing quote arrived.
+func test_unquote_unterminated() {
+    assert_eq_str(json_unquote("\"abc"), "abc", "no closing quote keeps the last byte")
+    assert_eq_str(json_unquote("\"a\\\""), "a\"", "trailing escaped quote is content, not a close")
+    assert_eq_str(json_unquote("\"a\\\\\""), "a\\", "escaped backslash then close still strips")
+}
+
+// On a COMPLETE document json_partial_get agrees with json_get.
+func test_partial_complete_doc() {
+    doc := "{\"a\":1,\"b\":\"x\",\"u\":{\"n\":true},\"arr\":[10,20]}"
+    v, err := json_partial_get(doc, ".a")
+    assert_eq_str(err, "", "int member complete")
+    assert_eq_str(v, "1", "int member raw")
+    v, err = json_partial_get(doc, ".b")
+    assert_eq_str(err, "", "string member complete")
+    assert_eq_str(v, "\"x\"", "string member raw keeps quotes")
+    v, err = json_partial_get(doc, ".u.n")
+    assert_eq_str(err, "", "nested member complete")
+    assert_eq_str(v, "true", "nested member raw")
+    v, err = json_partial_get(doc, ".arr[1]")
+    assert_eq_str(err, "", "array element complete")
+    assert_eq_str(v, "20", "array element raw")
+    v, err = json_partial_get(doc, ".missing")
+    assert_eq_str(err, "notfound", "closed object reports absence")
+    v, err = json_partial_get(doc, "")
+    assert_eq_str(err, "", "empty path returns whole doc")
+    assert_eq_str(v, doc, "whole doc raw")
+}
+
+// The point of the feature: a PREFIX of a tool-call argument document still
+// yields whatever has already arrived, flagged "partial".
+func test_partial_truncated_doc() {
+    doc := "{\"command\":\"git status\",\"timeout\":30,\"fil"
+    v, err := json_partial_get(doc, ".command")
+    assert_eq_str(err, "", "closed string member is final even mid-document")
+    assert_eq_str(v, "\"git status\"", "command raw")
+    v, err = json_partial_get(doc, ".timeout")
+    assert_eq_str(err, "", "scalar before a comma is final")
+    assert_eq_str(v, "30", "timeout raw")
+    v, err = json_partial_get(doc, ".missing")
+    assert_eq_str(err, "partial", "absent key may still arrive")
+    assert_eq_str(v, "", "nothing scanned for missing key")
+}
+
+// A value cut off by end-of-input reports "partial" and keeps what arrived.
+func test_partial_cut_values() {
+    v, err := json_partial_get("{\"command\":\"ls -", ".command")
+    assert_eq_str(err, "partial", "unterminated string is partial")
+    assert_eq_str(v, "\"ls -", "partial string keeps opening quote")
+    v, err = json_partial_get("{\"timeout\":3", ".timeout")
+    assert_eq_str(err, "partial", "scalar at EOF may still grow")
+    assert_eq_str(v, "3", "partial scalar raw")
+    v, err = json_partial_get("{\"timeout\":30,", ".timeout")
+    assert_eq_str(err, "", "scalar before comma cannot grow")
+    v, err = json_partial_get("{\"a\":{\"b\":2", ".a.b")
+    assert_eq_str(err, "partial", "nested scalar at EOF is partial")
+    assert_eq_str(v, "2", "nested partial raw")
+    v, err = json_partial_get("{\"a\":[10,20", ".a[1]")
+    assert_eq_str(err, "partial", "array element at EOF is partial")
+    assert_eq_str(v, "20", "array element raw")
+    v, err = json_partial_get("{\"a\":[10,20", ".a[0]")
+    assert_eq_str(err, "", "element before comma is final")
+    assert_eq_str(v, "10", "first element raw")
+    v, err = json_partial_get("[1,2", "[1]")
+    assert_eq_str(err, "partial", "top-level array element partial")
+    assert_eq_str(v, "2", "top-level element raw")
+}
+
+// Malformed is not the same as incomplete: a broken byte reports "parse".
+func test_partial_malformed() {
+    v, err := json_partial_get("{a:1}", ".a")
+    assert_eq_str(err, "parse", "unquoted key is malformed, not partial")
+    assert_eq_str(v, "", "parse yields no value")
+    v, err = json_partial_get("{\"a\" 1}", ".a")
+    assert_eq_str(err, "parse", "missing colon is malformed")
+    v, err = json_partial_get("{\"a\":1}", ".a[")
+    assert_eq_str(err, "path", "bad path syntax")
+    v, err = json_partial_get("{\"a\":1}", "a")
+    assert_eq_str(err, "path", "path must start with . or [")
+}
+
+// json_partial_str decodes the streaming text: on "partial" the partial
+// string still comes back -- that is the point.
+func test_partial_str() {
+    cmd, err := json_partial_str("{\"command\":\"ls -la /tm", ".command")
+    assert_eq_str(err, "partial", "still streaming")
+    assert_eq_str(cmd, "ls -la /tm", "partial text decoded")
+    cmd, err = json_partial_str("{\"command\":\"a\\nb\",\"x\":", ".command")
+    assert_eq_str(err, "", "closed string is final")
+    assert_eq_str(cmd, "a\nb", "escapes decode")
+    cmd, err = json_partial_str("{\"command\":\"ls\"}", ".nope")
+    assert_eq_str(err, "notfound", "closed doc reports absence")
+    assert_eq_str(cmd, "", "notfound yields nothing")
+}
+
 func main() {
     test_quote_plain()
     test_quote_escapes()
@@ -102,5 +198,11 @@ func main() {
     test_round_trip()
     test_naive_strip_is_wrong()
     test_json_str()
+    test_unquote_unterminated()
+    test_partial_complete_doc()
+    test_partial_truncated_doc()
+    test_partial_cut_values()
+    test_partial_malformed()
+    test_partial_str()
     test_summary()
 }
