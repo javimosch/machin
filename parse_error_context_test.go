@@ -1,0 +1,32 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// #884: parse errors from encode/build name the file:line, show the source
+// with a caret, and hint at Go-isms.
+func TestParseErrorContext(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct{ name, src, want string }{
+		{"chan", "func main() {\n    ch := make(chan int, 64)\n    println(1)\n}\n", "channels are unbounded"},
+		{"esc", "func main() {\n    println(\"a\\x01\")\n}\n", "only \\n"},
+	}
+	for _, c := range cases {
+		p := filepath.Join(dir, c.name+".src")
+		if err := os.WriteFile(p, []byte(c.src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := composeSources([]string{p})
+		if err == nil {
+			t.Fatalf("%s: expected error", c.name)
+		}
+		m := err.Error()
+		if !strings.Contains(m, c.name+".src:1") || !strings.Contains(m, "^") || !strings.Contains(m, c.want) {
+			t.Errorf("%s: missing context/hint:\n%s", c.name, m)
+		}
+	}
+}
