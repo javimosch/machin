@@ -138,6 +138,9 @@ type Checker struct {
 	// redeclared, so a mismatch error only appends the "does not shadow" hint
 	// when a redeclaration is genuinely involved, instead of on every local.
 	redeclared []int // slots that a `:=` actually redeclared (reused an existing name)
+
+	prog   *Program          // the program being checked (for whole-program analyses)
+	frozen *frozenAnalysis   // freeze() sharing facts, computed lazily (freeze.go)
 }
 
 // isRedeclared reports whether any slot marked as `:=`-redeclared now belongs to
@@ -782,6 +785,7 @@ func checkSurface(p *Program) (*Checker, error) {
 
 func checkMode(p *Program, allRoots, surface bool) (*Checker, error) {
 	c := &Checker{
+		prog:         p,
 		free:         map[int]bool{},
 		funcs:        map[string]*FuncDecl{},
 		funcParam:    map[string][]int{},
@@ -1033,6 +1037,12 @@ func checkMode(p *Program, allRoots, surface bool) (*Checker, error) {
 	}
 	// 6. dedup instances by concrete signature and assign C names
 	c.finalizeMono()
+	// 7. freeze() contract (issue #873): writes through a read-only-shared
+	// value — or handing one to a callee that writes through the parameter —
+	// are compile errors, reported like any other check failure.
+	if fa := c.analyzeFrozen(); len(fa.errs) > 0 {
+		return nil, fmt.Errorf("%s", fa.errs[0])
+	}
 	return c, nil
 }
 
@@ -2683,6 +2693,15 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		// type system: whatever went in comes out.
 		if len(argSlots) != 1 {
 			return 0, fmt.Errorf("copy: 1 arg (the value to copy)")
+		}
+		return argSlots[0], nil
+	case "freeze":
+		// freeze(v) -> v, marked read-only-shared (issue #873): its payload is
+		// promoted into the main arena so `go`/channel hand-off can share the
+		// pointer instead of deep-copying. Identity at the type level, like
+		// copy/escape; the sharing facts live in freeze.go's analysis.
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("freeze: 1 arg (the value to share read-only)")
 		}
 		return argSlots[0], nil
 	case "sleep":
