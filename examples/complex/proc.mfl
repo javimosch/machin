@@ -1,0 +1,4 @@
+//proc:streaming subprocess pipes — spawn argv(no shell),write stdin,read_line stdout/stderr,proc_wait/proc_kill — issue 856.
+
+func main(){pid,in,out,err:=spawn([]string{"cat"})if pid<0{println("spawn failed")return}_=write(in,"alpha\nbeta\n")println("echo1:",read_line(out))println("echo2:",read_line(out))_=write(in,"gamma\n")println("echo3:",read_line(out))_=proc_kill(pid,9)println("killed, exit:",proc_wait(pid))close(in)close(out)close(err)pid2,in2,out2,err2:=spawn([]string{"sh","-c","echo to-stdout; echo to-stderr >&2; exit 3"})if pid2<0{println("spawn2 failed")return}println("stdout:",read_line(out2))println("stderr:",read_line(err2))println("exit code:",proc_wait(pid2))close(in2)close(out2)close(err2)pid3,_,_,_:=spawn([]string{"/definitely-not-a-real-binary"})println("missing binary pid:",pid3)}
+

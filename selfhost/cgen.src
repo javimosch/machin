@@ -532,6 +532,12 @@ func cg_stmt(iid, idx, depth) {
         // observes the backing array
         owned := al_owned_append(iid, idx)
         if owned != "" { cemit(var_ref(iid, n.s) + " = " + owned + ";\n")  return }
+        if n.s == "_" {
+            // blank identifier discards the value; still evaluate it for any
+            // side effect, but drop the result — matches Go's (void)(e) emit
+            cemit("(void)(" + cg_expr(iid, n.a) + ");\n")
+            return
+        }
         ref := var_ref(iid, n.s)
         val := cg_expr(iid, n.a)
         if ref == "mfl_g_" + n.s {

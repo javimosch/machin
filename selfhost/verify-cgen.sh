@@ -585,6 +585,28 @@ func main() {
 EOF
 run "$T/h28.src"
 
+# h29 — spawn/read_line/proc_wait/proc_kill (#856): a multi-return builtin plus
+# three plain ones, and the usesProc prelude gate, must emit identically.
+cat > "$T/h29.src" <<'EOF'
+func main() {
+    pid, in, out, err := spawn([]string{"sh", "-c", "read l; echo got:$l; echo E >&2"})
+    if pid >= 0 {
+        n := write(in, "hi\n")
+        println(n)
+        println(read_line(out))
+        println(read_line(err))
+        k := proc_kill(pid, 9)
+        println(k + proc_wait(pid))
+        close(in)  close(out)  close(err)
+    }
+    pid2, in2, out2, err2 := spawn([]string{"true"})
+    println(pid2 + proc_wait(pid2) + proc_kill(pid2, 15))
+    close(in2)  close(out2)  close(err2)
+    println(proc_wait(999999) + proc_kill(999999, 9))
+}
+EOF
+run "$T/h29.src"
+
 # SELF-APPLICATION: the MFL codegen emits byte-identical C for the compiler's OWN
 # source (checker + full codegen) — the fixpoint-adjacent milestone.
 $N "$MACHIN" encode selfhost/lex.src selfhost/parse.src selfhost/check.src \

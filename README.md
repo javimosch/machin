@@ -152,6 +152,7 @@ bin/machin guide  --text                 # print the full feature catalog for ag
 - **Crypto:** SHA-256, HMAC, HKDF, Ed25519, X25519, AES-GCM/CBC — binary and text paths
 - **Compression:** `zlib_compress` / `zlib_decompress` over raw `bytes`; raw `deflate_*` (zip method 8) + `crc32` for zip-based formats
 - **Images:** `image_*` decode/encode/resize/diff over stb (PNG, JPEG, TGA, BMP, GIF…) — screen-frame downscale + change-gating, self-contained (no system image lib)
+- **Processes:** `spawn`/`read_line`/`proc_wait`/`proc_kill` — streaming subprocess pipes (argv, no shell) alongside buffered `system`/`exec`
 - **C FFI:** `extern` blocks, by-value structs, opaque handles — real raylib 3D games
 
 Full surface and grammar: [`SPEC.md`](SPEC.md). Runnable programs: [`examples/`](examples/).

@@ -27,6 +27,7 @@ func emit_prelude_gated() {
     if g_uses_sqlite == 1 { cemit(base64_decode(CG_PRELUDE_SQLITE)) }
     if g_uses_crypto == 1 { cemit(base64_decode(CG_PRELUDE_CRYPTO)) }
     if g_uses_xeddsa == 1 { cemit(base64_decode(CG_PRELUDE_XEDDSA)) }
+    if g_uses_proc == 1 { cemit(base64_decode(CG_PRELUDE_PROC)) }
 }
 
 func compile_to_c(path, full) {

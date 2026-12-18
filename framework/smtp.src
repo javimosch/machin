@@ -27,8 +27,8 @@ func line_reader(fd) (r) {
     r = LineReader{fd: fd, tls: 0, buf: bx}
 }
 
-// read_line returns the next CRLF/LF-delimited line (without the terminator), ok=0 on EOF.
-func read_line(r) (line, ok) {
+// smtp_read_line returns the next CRLF/LF-delimited line (without the terminator), ok=0 on EOF.
+func smtp_read_line(r) (line, ok) {
     line = ""
     ok = 0
     while 1 == 1 {
@@ -57,7 +57,7 @@ func read_reply(r) (code, ok) {
     code = 0
     ok = 0
     while 1 == 1 {
-        line, good := read_line(r)
+        line, good := smtp_read_line(r)
         if good == 0 { return }
         if len(line) >= 3 { code = parse_int(substr(line, 0, 3)) }
         if len(line) >= 4 {
@@ -209,7 +209,7 @@ func smtp_recv(conn) (mail, ok) {
     rcpts := ""
     got := 0
     while 1 == 1 {
-        line, good := read_line(r)
+        line, good := smtp_read_line(r)
         if good == 0 {
             if got == 1 { mail.rcpt_to = rcpts  ok = 1 }   // client dropped after a full message
             return
@@ -221,9 +221,9 @@ func smtp_recv(conn) (mail, ok) {
             w = write(conn, "250 machin-mail\r\n")
         } else if has_prefix(up, "AUTH LOGIN") {
             w = write(conn, "334 VXNlcm5hbWU6\r\n")          // base64("Username:")
-            u, _ := read_line(r)
+            u, _ := smtp_read_line(r)
             w = write(conn, "334 UGFzc3dvcmQ6\r\n")          // base64("Password:")
-            p, _ := read_line(r)
+            p, _ := smtp_read_line(r)
             w = write(conn, "235 2.7.0 Authentication successful\r\n")
         } else if has_prefix(up, "AUTH PLAIN") {
             w = write(conn, "235 2.7.0 Authentication successful\r\n")
@@ -238,7 +238,7 @@ func smtp_recv(conn) (mail, ok) {
             w = write(conn, "354 End data with <CR><LF>.<CR><LF>\r\n")
             body := ""
             while 1 == 1 {
-                dl, dgood := read_line(r)
+                dl, dgood := smtp_read_line(r)
                 if dgood == 0 { break }
                 if dl == "." { break }
                 if len(dl) > 0 { if charat(dl, 0) == "." { dl = substr(dl, 1, len(dl)) } }   // un-dot-stuff
