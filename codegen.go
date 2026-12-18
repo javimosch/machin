@@ -6109,8 +6109,7 @@ static void mfl_conn_close_now(int64_t fd) {
    IPv6 address gets an IPv6 socket. AI_PASSIVE is what makes a NULL host mean
    "bind everything" rather than "resolve the local hostname".
    Returns the fd, or -1 if the address cannot be resolved or bound. */
-static int64_t mfl_listen_on(const char* host, int64_t port) {
-    if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
+static int64_t mfl_listen_on_raw(const char* host, int64_t port, char* why, size_t whylen) {
     mfl_net_init();
     struct addrinfo hints, *res, *rp;
     memset(&hints, 0, sizeof(hints));
@@ -6118,22 +6117,49 @@ static int64_t mfl_listen_on(const char* host, int64_t port) {
     hints.ai_flags = AI_PASSIVE;
     const char* h = (host && *host && strcmp(host, "0.0.0.0") != 0) ? host : NULL;
     char ps[16]; snprintf(ps, sizeof(ps), "%lld", (long long)port);
+    why[0] = 0;
     if (mfl_getaddrinfo(h, ps, &hints, &res) != 0) {
-        if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1);
+        snprintf(why, whylen, "cannot resolve address");
         return -1;
     }
     int fd = -1;
     for (rp = res; rp; rp = rp->ai_next) {
         fd = socket(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
-        if (fd < 0) continue;
+        if (fd < 0) { snprintf(why, whylen, "%s", strerror(errno)); continue; }
         int opt = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
         if (bind(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0 && listen(fd, MFL_LISTEN_BACKLOG) == 0) break;
+        snprintf(why, whylen, "%s", strerror(errno));
         MFL_CLOSESOCK(fd); fd = -1;
     }
     mfl_freeaddrinfo(res);
-    if (fd < 0) perror("listen_on");
+    if (fd >= 0) why[0] = 0;
+    return fd;
+}
+static int64_t mfl_listen_on(const char* host, int64_t port) {
+    if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
+    char why[128];
+    int64_t fd = mfl_listen_on_raw(host, port, why, sizeof(why));
+    if (fd < 0 && *why) fprintf(stderr, "listen_on: %s\n", why);
     if (mfl_rr_mode == 1) mfl_rr_io_log_i64(fd);
     return fd;
+}
+/* listen_on_err: listen_on that prints nothing and hands back the reason. */
+typedef struct { int64_t fd; char* err; } mfl_listen_on_err_result;
+static mfl_listen_on_err_result mfl_listen_on_err(const char* host, int64_t port) {
+    mfl_listen_on_err_result R;
+    if (mfl_rr_mode == 2) {
+        R.fd = mfl_rr_io_pop_i64();
+        { size_t EL; char* e = mfl_hexdec(mfl_io_pop(), &EL); R.err = mfl_dup_arena(e, EL); free(e); }
+        return R;
+    }
+    char why[128];
+    R.fd = mfl_listen_on_raw(host, port, why, sizeof(why));
+    R.err = mfl_dup_arena(why, strlen(why));
+    if (mfl_rr_mode == 1) {
+        mfl_rr_io_log_i64(R.fd);
+        mfl_rr_io_log_bytes(why, strlen(why));
+    }
+    return R;
 }
 static int64_t mfl_listen(int64_t port) {
     mfl_net_init();
@@ -10941,6 +10967,8 @@ func multiRetBuiltinC(name string) (cfn, ctype string, fields []string, needsTLS
 		return "mfl_sock_read", "mfl_sock_read_result", []string{"data", "err"}, false, true
 	case "dial_timeout":
 		return "mfl_dial_timeout", "mfl_dial_timeout_result", []string{"fd", "err"}, false, true
+	case "listen_on_err":
+		return "mfl_listen_on_err", "mfl_listen_on_err_result", []string{"fd", "err"}, false, true
 	case "udp_recvfrom":
 		return "mfl_udp_recvfrom", "mfl_udp_result", []string{"data", "addr", "port"}, false, true
 	case "rsa_generate":
@@ -11167,7 +11195,7 @@ func (g *cgen) multiAssign(st *MultiAssign, depth int) error {
 				// a socket program may use nothing else: wasm/windows emit the
 				// net runtime only on demand
 				switch call.Callee {
-				case "sock_read", "dial_timeout", "udp_recvfrom":
+				case "sock_read", "dial_timeout", "listen_on_err", "udp_recvfrom":
 					g.usesNet = true
 				}
 				args := make([]string, len(call.Args))
