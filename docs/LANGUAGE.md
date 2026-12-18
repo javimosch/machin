@@ -462,6 +462,12 @@ first := users[0]                                // value copy
 | `exit(code)`                | terminate the process with a status code     |
 | `system(cmd)`               | run a shell command, return its exit code (`-1` if unlaunchable) |
 | `exec(cmd)`                 | run a shell command and capture output → `(exit_code int, stdout string, stderr string)` — **multi-assign only** |
+| `proc_spawn(cmd)`           | spawn a shell command with **piped** stdin/stdout (POSIX only; `0` on failure or off-POSIX) → process handle; stderr merges into stdout — the streaming counterpart of buffered `exec` |
+| `proc_write(h, s)`          | write a whole string to a spawned process's stdin → bytes written (`-1` on error); stdin stays open for the next write |
+| `proc_read_line(h)`         | next stdout line → `(line string, ok int)` — **multi-assign only**; `ok` is `0` at EOF (`"", 1` is an empty line, distinct from EOF); blocks until a line or EOF |
+| `proc_wait(h)`              | block until the child exits and reap it → exit code (`-1` on signal/error) |
+| `proc_kill(h)`              | SIGKILL the child (`0` ok; `-1` bad handle); follow with `proc_wait` |
+| `proc_close(h)`             | free the handle — a still-running child is killed and reaped first (no zombie); use-after-close is undefined |
 | `now()`                     | wall-clock Unix seconds                      |
 | `now_ms()`                  | wall-clock milliseconds                      |
 | `mono_ns()`                 | monotonic nanoseconds, for durations         |

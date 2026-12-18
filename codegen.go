@@ -225,6 +225,7 @@ type cgen struct {
 	usesTTY      bool            // program calls raw_mode/read_key -> emit termios/select runtime
 	usesZlib     bool            // program calls zlib_* -> emit zlib runtime + link -lz
 	usesImage    bool            // program calls image_* -> emit stb image runtime (self-contained, no -l)
+	usesProc     bool            // program calls proc_* -> emit the streaming-subprocess runtime (POSIX)
 	target       string          // "" or "native" (default) -> cc; "wasm" -> zig cc, lean runtime, FFI as imports, exports
 	globals      map[string]bool // package-global names (emitted as C statics, mfl_g_<name>)
 	bodyOnly     bool            // oracle mode: emit only the program-specific C (skip the static runtime blocks)
@@ -7168,6 +7169,189 @@ static int64_t mfl_image_diff(int64_t ha, int64_t hb) {
 }
 `
 
+// procRuntime implements the proc_* builtins (#856): streaming subprocess pipes —
+// the interactive counterpart of the buffered system()/exec(). proc_spawn forks
+// /bin/sh -c with pipes on the child's stdin and stdout (stderr merged into
+// stdout); the handle is a malloc'd mfl_proc pointer passed as an int, like an
+// image or sqlite handle, so proc_close frees it independently of the arena.
+// POSIX only (fork/exec/pipe/waitpid): on wasm and Windows the stubs below make
+// proc_spawn fail cleanly (0) rather than pulling in missing libc pieces.
+const procRuntime = `#if !defined(__wasm__) && !defined(_WIN32)
+typedef struct {
+    pid_t pid;
+    int wr;                 /* parent -> child stdin */
+    int rd;                 /* child stdout+stderr -> parent */
+    char* lbuf;             /* proc_read_line's partial-line carry */
+    size_t llen, lcap;
+    int eof;                /* the read side hit end-of-file */
+    int reaped;             /* waitpid already collected the child */
+    int status;             /* exit code once reaped (-1 = signal/error) */
+} mfl_proc;
+
+static mfl_proc* mfl_proc_ptr(int64_t h) { return (mfl_proc*)(intptr_t)h; }
+
+/* run cmd under sh -c with piped stdin/stdout; stderr is dup2'd onto stdout so
+   proc_read_line sees the child's diagnostics inline (the 2>&1 merge). All four
+   pipe ends are close-on-exec, and the child re-dups the two it needs onto
+   0/1/2 — no other fd (a listen socket, an open file) rides into the shell, the
+   #823 rule. Only async-signal-safe calls past fork(). */
+static int64_t mfl_proc_spawn(const char* cmd) {
+    int inpipe[2] = { -1, -1 }, outpipe[2] = { -1, -1 };
+    if (pipe(inpipe) != 0) return 0;
+    if (pipe(outpipe) != 0) { close(inpipe[0]); close(inpipe[1]); return 0; }
+    fcntl(inpipe[0], F_SETFD, FD_CLOEXEC);  fcntl(inpipe[1], F_SETFD, FD_CLOEXEC);
+    fcntl(outpipe[0], F_SETFD, FD_CLOEXEC); fcntl(outpipe[1], F_SETFD, FD_CLOEXEC);
+    /* SIGPIPE must not kill us when the child dies mid-write (a library-mode
+       build has no main() to ignore it — main() already does for normal builds) */
+    signal(SIGPIPE, SIG_IGN);
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(inpipe[0]); close(inpipe[1]); close(outpipe[0]); close(outpipe[1]);
+        return 0;
+    }
+    if (pid == 0) {
+        dup2(inpipe[0], 0);
+        dup2(outpipe[1], 1);
+        dup2(outpipe[1], 2);
+        if (inpipe[0] > 2) close(inpipe[0]);
+        if (inpipe[1] > 2) close(inpipe[1]);
+        if (outpipe[0] > 2) close(outpipe[0]);
+        if (outpipe[1] > 2) close(outpipe[1]);
+        { char* av[4]; av[0] = (char*)"sh"; av[1] = (char*)"-c"; av[2] = (char*)cmd; av[3] = NULL; execvp("sh", av); }
+        _exit(127);
+    }
+    close(inpipe[0]);
+    close(outpipe[1]);
+    mfl_proc* p = (mfl_proc*)calloc(1, sizeof(mfl_proc));
+    if (p == NULL) {
+        close(inpipe[1]); close(outpipe[0]);
+        kill(pid, SIGKILL);
+        { int st; while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {} }
+        return 0;
+    }
+    p->pid = pid; p->wr = inpipe[1]; p->rd = outpipe[0]; p->status = -1;
+    return (int64_t)(intptr_t)p;
+}
+
+/* write the whole string to the child's stdin; returns bytes written, -1 on
+   error (a dead child reads as EPIPE, not a signal — SIGPIPE is ignored). MFL
+   strings are NUL-terminated, so embedded NULs cannot be sent. */
+static int64_t mfl_proc_write(int64_t h, const char* s) {
+    mfl_proc* p = mfl_proc_ptr(h);
+    if (p == NULL || p->wr < 0) return -1;
+    size_t n = strlen(s), off = 0;
+    while (off < n) {
+        ssize_t w = write(p->wr, s + off, n - off);
+        if (w < 0) { if (errno == EINTR) continue; return -1; }
+        if (w == 0) return -1;
+        off += (size_t)w;
+    }
+    return (int64_t)n;
+}
+
+typedef struct { char* line; int64_t ok; } mfl_proc_line_result;
+
+/* next stdout line, newline (and a CRLF's \r) stripped -> (line, ok); ok is 0
+   at EOF — the child closed its end or exited — which an empty line never
+   produces ("") distinguishes. Blocks in read(2) until a line completes, EOF, or
+   error; a final unterminated line is returned once with ok=1, then "",0. */
+static mfl_proc_line_result mfl_proc_read_line(int64_t h) {
+    mfl_proc_line_result R; R.line = mfl_dup(""); R.ok = 0;
+    mfl_proc* p = mfl_proc_ptr(h);
+    if (p == NULL) return R;
+    for (;;) {
+        for (size_t i = 0; i < p->llen; i++) {
+            if (p->lbuf[i] == '\n') {
+                size_t n = i;
+                if (n > 0 && p->lbuf[n - 1] == '\r') n--;
+                R.line = mfl_dup_arena(p->lbuf, n);
+                memmove(p->lbuf, p->lbuf + i + 1, p->llen - i - 1);
+                p->llen -= i + 1;
+                R.ok = 1;
+                return R;
+            }
+        }
+        if (p->eof) {
+            if (p->llen > 0) {
+                size_t n = p->llen;
+                if (p->lbuf[n - 1] == '\r') n--;
+                R.line = mfl_dup_arena(p->lbuf, n);
+                p->llen = 0;
+                R.ok = 1;
+            }
+            return R;
+        }
+        if (p->llen == p->lcap) {
+            size_t nc = p->lcap ? p->lcap * 2 : 4096;
+            char* nb = (char*)realloc(p->lbuf, nc);
+            if (nb == NULL) { p->eof = 1; continue; }
+            p->lbuf = nb; p->lcap = nc;
+        }
+        ssize_t r = read(p->rd, p->lbuf + p->llen, p->lcap - p->llen);
+        if (r < 0) { if (errno == EINTR) continue; p->eof = 1; continue; }
+        if (r == 0) { p->eof = 1; continue; }
+        p->llen += (size_t)r;
+    }
+}
+
+/* block until the child exits and reap it -> exit code (-1 on signal/error). */
+static int64_t mfl_proc_wait(int64_t h) {
+    mfl_proc* p = mfl_proc_ptr(h);
+    if (p == NULL) return -1;
+    if (p->reaped) return p->status;
+    int st = 0;
+    pid_t r;
+    do { r = waitpid(p->pid, &st, 0); } while (r < 0 && errno == EINTR);
+    if (r < 0) return -1;
+    p->reaped = 1;
+    if (WIFEXITED(st)) { p->status = WEXITSTATUS(st); return p->status; }
+    p->status = -1;
+    return -1;
+}
+
+/* SIGKILL the child (0 ok; -1 bad handle or already reaped). Does not reap —
+   proc_wait collects it. */
+static int64_t mfl_proc_kill(int64_t h) {
+    mfl_proc* p = mfl_proc_ptr(h);
+    if (p == NULL || p->reaped) return -1;
+    return kill(p->pid, SIGKILL) == 0 ? 0 : -1;
+}
+
+/* release the handle: a still-running child is killed and reaped first so no
+   zombie is left behind, then both pipe ends close and the struct frees. Using
+   the handle afterwards is use-after-free, like image_free/sqlite_close. */
+static int64_t mfl_proc_close(int64_t h) {
+    mfl_proc* p = mfl_proc_ptr(h);
+    if (p == NULL) return -1;
+    if (!p->reaped) {
+        int st = 0;
+        pid_t r = waitpid(p->pid, &st, WNOHANG);
+        if (r == 0) {   /* still running: kill, then reap — no zombie left */
+            kill(p->pid, SIGKILL);
+            while ((r = waitpid(p->pid, &st, 0)) < 0 && errno == EINTR) {}
+        }
+        p->reaped = 1;
+        p->status = (r == p->pid && WIFEXITED(st)) ? WEXITSTATUS(st) : -1;
+    }
+    if (p->wr >= 0) close(p->wr);
+    if (p->rd >= 0) close(p->rd);
+    free(p->lbuf);
+    free(p);
+    return 0;
+}
+#else
+/* wasm / Windows: no fork/exec pipe runtime — the builtins degrade to failure
+   values so a program still compiles (proc_spawn -> 0; the rest -> -1/""). */
+typedef struct { char* line; int64_t ok; } mfl_proc_line_result;
+static int64_t mfl_proc_spawn(const char* cmd) { (void)cmd; return 0; }
+static int64_t mfl_proc_write(int64_t h, const char* s) { (void)h; (void)s; return -1; }
+static mfl_proc_line_result mfl_proc_read_line(int64_t h) { mfl_proc_line_result R; R.line = mfl_dup(""); R.ok = 0; (void)h; return R; }
+static int64_t mfl_proc_wait(int64_t h) { (void)h; return -1; }
+static int64_t mfl_proc_kill(int64_t h) { (void)h; return -1; }
+static int64_t mfl_proc_close(int64_t h) { (void)h; return -1; }
+#endif
+`
+
 // tlsCoreRuntime holds the shared OpenSSL plumbing (a verified TLS dial) used by
 // both the HTTPS client and the WebSocket client. Emitted whenever a program
 // uses native TLS (https_* or wss_*); linked against -lssl -lcrypto. A single
@@ -10243,6 +10427,10 @@ func (g *cgen) program(p *Program) (string, error) {
 			out.WriteString(imageRuntime)
 			out.WriteByte('\n')
 		}
+		if g.usesProc {
+			out.WriteString(procRuntime)
+			out.WriteByte('\n')
+		}
 	}
 	// foreign (extern) declarations. With a header, its prototypes + C structs are
 	// in scope. Without one, emit C struct typedefs and function prototypes from
@@ -10947,6 +11135,8 @@ func multiRetBuiltinC(name string) (cfn, ctype string, fields []string, needsTLS
 		return "mfl_crypto_rsa_generate", "mfl_crypto_rsa_keypair", []string{"priv", "pub"}, false, true
 	case "x509_pubkey":
 		return "mfl_crypto_x509_pubkey_ne", "mfl_crypto_x509_pubkey", []string{"n", "e"}, false, true
+	case "proc_read_line":
+		return "mfl_proc_read_line", "mfl_proc_line_result", []string{"line", "ok"}, false, true
 	}
 	return "", "", nil, false, false
 }
@@ -11169,6 +11359,8 @@ func (g *cgen) multiAssign(st *MultiAssign, depth int) error {
 				switch call.Callee {
 				case "sock_read", "dial_timeout", "udp_recvfrom":
 					g.usesNet = true
+				case "proc_read_line":
+					g.usesProc = true
 				}
 				args := make([]string, len(call.Args))
 				for i, a := range call.Args {
@@ -13519,6 +13711,21 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 		return fmt.Sprintf("mfl_list_dir(%s)", args[0]), nil
 	case "system":
 		return fmt.Sprintf("mfl_system(%s)", args[0]), nil
+	case "proc_spawn":
+		g.usesProc = true
+		return fmt.Sprintf("mfl_proc_spawn(%s)", args[0]), nil
+	case "proc_write":
+		g.usesProc = true
+		return fmt.Sprintf("mfl_proc_write(%s, %s)", args[0], args[1]), nil
+	case "proc_wait":
+		g.usesProc = true
+		return fmt.Sprintf("mfl_proc_wait(%s)", args[0]), nil
+	case "proc_kill":
+		g.usesProc = true
+		return fmt.Sprintf("mfl_proc_kill(%s)", args[0]), nil
+	case "proc_close":
+		g.usesProc = true
+		return fmt.Sprintf("mfl_proc_close(%s)", args[0]), nil
 	case "mkdir":
 		return fmt.Sprintf("mfl_mkdir(%s)", args[0]), nil
 	case "is_dir":

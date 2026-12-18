@@ -65,6 +65,7 @@ machin build examples/complex/primes.mfl --emit-c   # see the generated C
 | `zlib`            | `zlib_compress`/`zlib_decompress` over raw `bytes` — level 6 round-trip with a Go `compress/zlib` stream |
 | `deflate`         | `deflate_compress`/`deflate_decompress`/`crc32` — raw deflate (zip method 8) with an optional bounded decompress, the codec `.xlsx`/`.ods`/`.docx` entries use |
 | `image`           | `image_*` over stb — decode an embedded TGA frame, downscale with `image_resize`, re-encode PNG/JPEG, and gate on change with `image_diff` |
+| `proc`            | `proc_*` streaming pipes — `proc_spawn`/`proc_write`/`proc_read_line`/`proc_wait`/`proc_kill`/`proc_close` drive `cat`/`echo` line-by-line (POSIX) |
 | `sha256`          | `sha256(s)` → lowercase hex; `hmac_sha256(key, msg)` → lowercase hex; webhook signature verification |
 | `crypto`          | OpenSSL crypto suite: SHA-256, HMAC, AES-GCM round-trip (`ct\|\|tag` layout), Ed25519 sign/verify |
 | `argon2`          | Argon2 KDF (`argon2d`/`argon2i`/`argon2id`) — RFC 9106 password hashing for KDBX4/KeePassXC |

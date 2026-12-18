@@ -1,0 +1,3 @@
+//proc:streaming subprocess pipes — spawn/write/read-line/kill/wait/close builtins — POSIX only — issue 856
+
+func main(){h:=proc_spawn("cat")if h==0{println("spawn failed");return}println("wrote",proc_write(h,"ping\npong\n"),"bytes")l,ok:=proc_read_line(h)println("got:",l,"ok:",ok)l,ok=proc_read_line(h)println("got:",l,"ok:",ok)proc_kill(h)println("wait after kill:",proc_wait(h))proc_close(h)h2:=proc_spawn("echo done; exit 5")l2,ok2:=proc_read_line(h2)println("got:",l2,"ok:",ok2)l2,ok2=proc_read_line(h2)println("eof ok:",ok2)println("exit code:",proc_wait(h2))proc_close(h2)}
