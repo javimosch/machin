@@ -229,3 +229,19 @@ func TestAudioFrameworkComposes(t *testing.T) {
 		t.Fatalf("audio.src + app should typecheck, got: %v", err)
 	}
 }
+
+// The Keychain wrapper (issue #859) must compose and typecheck with an app.
+// `security` only exists on macOS, so nothing is executed here.
+func TestKeychainFrameworkComposes(t *testing.T) {
+	app := `func main() {
+		if kc_set("svc", "it's me", "p'w") { println(kc_get("svc", "it's me"), kc_has("svc", "x")) }
+		println(kc_delete("svc", "it's me"))
+	}`
+	appPath := filepath.Join(t.TempDir(), "app.src")
+	if err := os.WriteFile(appPath, []byte(app), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := composeSources([]string{"framework/keychain.src", appPath}); err != nil {
+		t.Fatalf("keychain.src + app should typecheck, got: %v", err)
+	}
+}
