@@ -40,6 +40,17 @@ func TestSharedGlobalReadOnlyAcrossGoroutines(t *testing.T) {
 	}
 	println(t)
 }`
+	var decls []string
+	for _, d := range []string{scene, sum, main} {
+		decls = append(decls, normalize(d))
+	}
+	prog, err := ParseProgram(decls)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if err := raceGate(prog); err != nil {
+		t.Fatalf("--race-safe rejects the shared read-only global: %v", err)
+	}
 	out := runProg(t, scene, sum, main)
 	// 8 workers x sum(0..19999) = 8 * 199990000
 	if got := strings.TrimSpace(out); got != "1599920000" {
