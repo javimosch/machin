@@ -1045,6 +1045,30 @@ extern "raylib" {
 Libraries are linked in declaration order; `cflags` entries are passed directly
 to the C compiler. See `examples/gui/` for a working raylib desktop application.
 
+### Recipe: macOS frameworks via a C-ABI shim
+
+Objective-C/Swift APIs (ScreenCaptureKit, Accessibility, AVFoundation) are not
+callable from `extern` directly. Wrap them in a small shim that exposes plain C
+functions (`extern "C"` in Swift via `@_cdecl`, or `.m`/`.mm` with C
+prototypes), build it into a static library or object, and link it with
+`cflags` plus `-framework` flags:
+
+```go
+extern "shim" {
+    cflags "-I./shim -L./shim -framework ScreenCaptureKit -framework Foundation"
+    link "shim"
+    header "shim.h"
+    fn shim_capture_png(string) i32
+}
+```
+
+Keep the shim's surface C-only (ints, doubles, `const char*`, pointers):
+no ObjC objects cross the boundary. Hand results back through return values or
+out-parameters, not callbacks, when you can. If a framework delivers results on
+its own thread, have the shim queue them and expose a polling function that
+machin calls from its own goroutine, rather than calling into machin from a
+foreign thread. This recipe is untested on a macOS runner so far (see #852).
+
 ---
 
 ## See also
