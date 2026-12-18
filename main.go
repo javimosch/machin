@@ -130,6 +130,8 @@ usage:
   machin build <file.mfl> --target wasm  compile to a WebAssembly module (needs zig; mark exports with export func)
   machin build <file.mfl> --target wasm-freestanding  runtime-less wasm object to link into C (experimental; needs zig)
   machin build <file.mfl> --target windows  cross-compile to a Windows .exe (needs zig; stdio/compute core, no net/TLS yet — #517)
+  machin build <file.mfl> --target macos-arm64   cross-compile to a macOS arm64 Mach-O (needs zig; #858)
+  machin build <file.mfl> --target macos-x86_64  cross-compile to a macOS x86_64 Mach-O (needs zig; #858)
   machin build <file.mfl> --target android-lib --java-package <pkg> [--abi arm64-v8a,x86_64] [-o dir]
                                      libmfl.so + Mfl.java for an Android app (needs the NDK; always --safe)
   machin build <file.mfl> --static   fully static binary (bundles SQLite; pair with CC=musl-gcc for FROM scratch)
@@ -470,7 +472,7 @@ func cmdBuild(args []string) error {
 			out = args[i]
 		case "--target":
 			if i+1 >= len(args) {
-				return fmt.Errorf("build: --target needs a value (native|wasm|windows|android-lib)")
+				return fmt.Errorf("build: --target needs a value (native|wasm|wasm-freestanding|windows|macos-arm64|macos-x86_64|android-lib)")
 			}
 			i++
 			target = args[i]
@@ -516,6 +518,10 @@ func cmdBuild(args []string) error {
 		if static {
 			return fmt.Errorf("build: --static applies to the native target, not windows")
 		}
+	case targetMacOSArm64, targetMacOSX86_64:
+		if static {
+			return fmt.Errorf("build: --static applies to the native target, not %s (ld64 cannot statically link libSystem)", target)
+		}
 	case targetWasmFreestanding:
 		if static || safe || len(link.LDFlags) > 0 || len(link.StaticLinks) > 0 {
 			return fmt.Errorf("build: --static, --safe, --ldflags and --static-link do not apply to wasm-freestanding")
@@ -526,7 +532,7 @@ func cmdBuild(args []string) error {
 		}
 		safe = true // an unchecked bad index would segfault the host app
 	default:
-		return fmt.Errorf("build: unknown --target %q (want native, wasm, wasm-freestanding, windows, or android-lib)", target)
+		return fmt.Errorf("build: unknown --target %q (want native, wasm, wasm-freestanding, windows, macos-arm64, macos-x86_64, or android-lib)", target)
 	}
 	if target != targetAndroidLib && (javaPkg != "" || len(abis) > 0) {
 		return fmt.Errorf("build: --java-package and --abi apply only to --target android-lib")
@@ -538,7 +544,7 @@ func cmdBuild(args []string) error {
 	// (#810 added windows); --static-link resolves archives via the host cc's
 	// search path, so it stays native-only — the per-target checks above
 	// already reject it for android-lib and wasm-freestanding.
-	if (len(link.CFlags) > 0 || len(link.LDFlags) > 0) && target != "native" && target != targetAndroidLib && target != targetWasmFreestanding && target != "windows" {
+	if (len(link.CFlags) > 0 || len(link.LDFlags) > 0) && target != "native" && target != targetAndroidLib && target != targetWasmFreestanding && target != "windows" && target != targetMacOSArm64 && target != targetMacOSX86_64 {
 		return fmt.Errorf("build: --cflags/--ldflags do not apply to --target %s", target)
 	}
 	if len(link.StaticLinks) > 0 && target != "native" {
@@ -607,6 +613,16 @@ func cmdBuild(args []string) error {
 			return err
 		}
 		fmt.Fprintf(os.Stderr, "built %s (windows)\n", out)
+		return nil
+	}
+	if target == targetMacOSArm64 || target == targetMacOSX86_64 {
+		if out == "" {
+			out = strings.TrimSuffix(filepath.Base(src), filepath.Ext(src))
+		}
+		if err := BuildMacOSLinked(prog, out, safe, target, link); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "built %s (%s)\n", out, target)
 		return nil
 	}
 	if out == "" {
