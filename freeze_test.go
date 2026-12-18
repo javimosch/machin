@@ -1,0 +1,314 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+// freeze(v) — share a read-only value across goroutines without copying it
+// (#873). `go` arguments and channel sends deep-copy heap data across the
+// per-goroutine arena boundary, which is the right default for race freedom —
+// but it left no way to let several goroutines READ one large immutable value
+// (a renderer's scene) without one full copy per worker. freeze() promotes the
+// payload into the immortal main arena once; every worker then shares the
+// pointer, and the analysis below rejects the writes that would break the
+// read-only contract.
+
+// The issue's acceptance shape: several goroutines each sum one big slice.
+// Pixels (here: sums) are identical either way — the win is that the workers
+// share one payload instead of each materializing a private copy.
+func TestFreezeSharesSliceAcrossGoroutines(t *testing.T) {
+	prog := progFromSrc(t, `
+func worker(d, k, out) {
+    s := 0
+    i := 0
+    n := len(d)
+    for i < n {
+        s = s + d[i]
+        i = i + 1
+    }
+    out <- s + k
+}
+func main() {
+    n := 100000
+    data := make([]int, n)
+    i := 0
+    for i < n {
+        data[i] = i % 7
+        i = i + 1
+    }
+    shared := freeze(data)
+    out := make(chan int)
+    j := 0
+    for j < 4 {
+        go worker(shared, j, out)
+        j = j + 1
+    }
+    total := 0
+    k := 0
+    for k < 4 {
+        total = total + (<-out)
+        k = k + 1
+    }
+    println("total", total)
+}`)
+	out, err := RunCaptured(prog)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	// each worker sums the whole array: 4 * sum(i%7) + (0+1+2+3)
+	want := 4*sumMod7(100000) + 6
+	if !strings.Contains(out, "total "+itoa(want)) {
+		t.Fatalf("got %q, want total %d", out, want)
+	}
+}
+
+func sumMod7(n int) int {
+	s := 0
+	for i := 0; i < n; i++ {
+		s += i % 7
+	}
+	return s
+}
+
+// The frozen payload must be a DISTINCT copy: freeze(g) on a mutable global
+// cannot alias it, or a later write to g would corrupt every worker's view.
+func TestFreezeGlobalDoesNotAlias(t *testing.T) {
+	prog := progFromSrc(t, `
+var g = make([]int, 0)
+func worker(d, out) {
+    s := 0
+    i := 0
+    for i < len(d) {
+        s = s + d[i]
+        i = i + 1
+    }
+    out <- s
+}
+func main() {
+    g = make([]int, 100)
+    i := 0
+    for i < 100 {
+        g[i] = i
+        i = i + 1
+    }
+    shared := freeze(g)
+    g[0] = 999
+    out := make(chan int)
+    go worker(shared, out)
+    println("got", <-out)
+}`)
+	out, err := RunCaptured(prog)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if !strings.Contains(out, "got 4950") {
+		t.Fatalf("frozen value aliased the mutable global: %q", out)
+	}
+}
+
+// A write through the frozen name is a compile error — the whole point is
+// that the payload is shared read-only.
+func TestFreezeRejectsWriteThroughFrozen(t *testing.T) {
+	prog := progFromSrc(t, `
+func main() {
+    data := make([]int, 4)
+    shared := freeze(data)
+    shared[0] = 1
+    println("done")
+}`)
+	_, err := Check(prog)
+	if err == nil || !strings.Contains(err.Error(), "freeze:") {
+		t.Fatalf("expected freeze write error, got %v", err)
+	}
+}
+
+// A callee that writes through the parameter it receives is rejected at the
+// go site: passing shared there would hand a writer the immortal payload.
+func TestFreezeRejectsCalleeWrite(t *testing.T) {
+	prog := progFromSrc(t, `
+func bad(d) {
+    d[0] = 99
+}
+func main() {
+    data := make([]int, 4)
+    shared := freeze(data)
+    go bad(shared)
+    sleep(10)
+}`)
+	_, err := Check(prog)
+	if err == nil || !strings.Contains(err.Error(), "freeze:") {
+		t.Fatalf("expected freeze callee-write error, got %v", err)
+	}
+}
+
+// append() may grow a slice in place — writing through a frozen one is the
+// same contract violation as an index assign.
+func TestFreezeRejectsAppend(t *testing.T) {
+	prog := progFromSrc(t, `
+func main() {
+    data := make([]int, 4)
+    shared := freeze(data)
+    _ = append(shared, 1)
+}`)
+	_, err := Check(prog)
+	if err == nil || !strings.Contains(err.Error(), "freeze:") {
+		t.Fatalf("expected freeze append error, got %v", err)
+	}
+}
+
+// Rebinding the name ends the mark: `shared = make(...)` makes it an ordinary
+// mutable value again, writes and all.
+func TestFreezeRebindUnfreezes(t *testing.T) {
+	prog := progFromSrc(t, `
+func main() {
+    data := make([]int, 4)
+    shared := freeze(data)
+    shared = make([]int, 4)
+    shared[0] = 7
+    println("ok", shared[0])
+}`)
+	if _, err := Check(prog); err != nil {
+		t.Fatalf("rebind should unfreeze: %v", err)
+	}
+	out, err := RunCaptured(prog)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if !strings.Contains(out, "ok 7") {
+		t.Fatalf("got %q", out)
+	}
+}
+
+// A frozen capture inside a closure argument shares the payload too — the
+// env box is malloc'd either way, only the data pointer needed protecting.
+func TestFreezeClosureCapture(t *testing.T) {
+	prog := progFromSrc(t, `
+func runit(f) {
+    f()
+}
+func main() {
+    data := make([]int, 10)
+    i := 0
+    for i < 10 {
+        data[i] = i * i
+        i = i + 1
+    }
+    shared := freeze(data)
+    out := make(chan int)
+    f := func() {
+        s := 0
+        j := 0
+        for j < len(shared) {
+            s = s + shared[j]
+            j = j + 1
+        }
+        out <- s
+    }
+    go runit(f)
+    println("closure sum", <-out)
+}`)
+	out, err := RunCaptured(prog)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if !strings.Contains(out, "closure sum 285") {
+		t.Fatalf("got %q", out)
+	}
+}
+
+// Strings are immutable, so freeze() on one shares the bytes — the go-arg
+// path still skips its freeze/thaw because there is nothing arena-bound left.
+func TestFreezeString(t *testing.T) {
+	prog := progFromSrc(t, `
+func shouter(s, out) {
+    out <- s
+}
+func main() {
+    msg := "hello world this is a somewhat long string to freeze"
+    shared := freeze(msg)
+    out := make(chan string)
+    go shouter(shared, out)
+    println("got", <-out)
+}`)
+	out, err := RunCaptured(prog)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if !strings.Contains(out, "got hello world") {
+		t.Fatalf("got %q", out)
+	}
+}
+
+// Channel sends are unchanged: a frozen value sent on a channel still
+// deep-copies, because the receiver's mark does not survive the receive and a
+// receiver write must stay private.
+func TestFreezeChannelSendStillCopies(t *testing.T) {
+	prog := progFromSrc(t, `
+func worker(out) {
+    v := <-out
+    v[0] = 42
+    println("worker sees", v[0])
+}
+func main() {
+    data := make([]int, 4)
+    data[0] = 1
+    shared := freeze(data)
+    out := make(chan []int)
+    go worker(out)
+    out <- shared
+    sleep(50)
+    println("main sees", data[0])
+}`)
+	out, err := RunCaptured(prog)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if !strings.Contains(out, "worker sees 42") || !strings.Contains(out, "main sees 1") {
+		t.Fatalf("channel send must still copy: %q", out)
+	}
+}
+
+// freeze on a scalar is the identity — the analysis may mark it frozen, but
+// scalar go-args were never marshaled anyway.
+func TestFreezeScalar(t *testing.T) {
+	prog := progFromSrc(t, `
+func idd(x, out) {
+    out <- x + 1
+}
+func main() {
+    out := make(chan int)
+    go idd(freeze(41), out)
+    println("got", <-out)
+}`)
+	out, err := RunCaptured(prog)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if !strings.Contains(out, "got 42") {
+		t.Fatalf("got %q", out)
+	}
+}
+
+// The emitted go-arg struct for a frozen slice must carry the value itself —
+// no _jN JSON blob, no serializer — while an unfrozen sibling still gets its
+// marshal fields. This is the memory win the issue measured.
+func TestFreezeSkipsGoArgMarshal(t *testing.T) {
+	out := cgentestOut(t, `func worker(d, k) { println(str(d[0] + k)) }
+func main() {
+    data := make([]int, 4)
+    shared := freeze(data)
+    go worker(shared, 1)
+    sleep(10)
+}`)
+	if strings.Contains(out, "panic") {
+		t.Fatalf("cgentest panicked:\n%s", out)
+	}
+	if !strings.Contains(out, "struct mfl_go_") {
+		t.Fatalf("no go trampoline emitted:\n%s", out)
+	}
+	// the frozen arg shares the slice header: a0 present, no _j0 JSON field
+	if strings.Contains(out, "_j0") {
+		t.Fatalf("frozen arg still marshals through JSON:\n%s", out)
+	}
+}

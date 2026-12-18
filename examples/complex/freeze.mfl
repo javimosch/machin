@@ -1,0 +1,4 @@
+func worker(d,k,out){s:=0 i:=0 n:=len(d)for i<n{s=s+d[i]i=i+1}out<-s+k}
+
+func main(){n:=1000000 scene:=make([]int,n)i:=0 for i<n{scene[i]=i%13 i=i+1}shared:=freeze(scene)out:=make(chan int)j:=0 for j<8{go worker(shared,j,out)j=j+1}total:=0 k:=0 for k<8{total=total+(<-out)k=k+1}println("8 workers summed the shared scene:",total)}
+
