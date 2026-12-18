@@ -462,6 +462,7 @@ first := users[0]                                // value copy
 | `exit(code)`                | terminate the process with a status code     |
 | `system(cmd)`               | run a shell command, return its exit code (`-1` if unlaunchable) |
 | `exec(cmd)`                 | run a shell command and capture output → `(exit_code int, stdout string, stderr string)` — **multi-assign only** |
+| `proc_spawn(cmd)` / `proc_write(h, b)` / `proc_close_stdin(h)` / `proc_read_line(h)` / `proc_kill(h)` / `proc_wait(h)` | streaming subprocess: `proc_spawn` starts a shell command with piped stdin/stdout (stderr inherited) and returns a handle (`-1` on failure); `proc_read_line` keeps the trailing newline so `""` is EOF; `proc_wait` reaps it and returns the exit code. POSIX only |
 | `now()`                     | wall-clock Unix seconds                      |
 | `now_ms()`                  | wall-clock milliseconds                      |
 | `mono_ns()`                 | monotonic nanoseconds, for durations         |

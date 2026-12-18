@@ -5000,6 +5000,96 @@ static int64_t mfl_fsync(const char* path) {
     if (e == EINVAL) return 0;
     return -1;
 }
+/* Streaming subprocess pipes: proc_spawn runs a shell command with its stdin and
+   stdout connected to pipes (stderr is inherited), unlike exec which buffers the
+   whole run. Handles are small positive ints (-1 = failure). proc_read_line keeps
+   the trailing newline, so "" means EOF. POSIX only; Windows builds return -1. */
+#ifndef _WIN32
+#include <signal.h>
+#include <sys/wait.h>
+#define MFL_MAXPROC 64
+static struct { pid_t pid; int wfd, rfd; char buf[4096]; int pos, n; } mfl_procs[MFL_MAXPROC + 1];
+static int64_t mfl_proc_spawn(const char* cmd) {
+    int h = 1;
+    while (h <= MFL_MAXPROC && mfl_procs[h].pid) h++;
+    if (h > MFL_MAXPROC) return -1;
+    int in[2], out[2];
+    if (pipe(in) < 0) return -1;
+    if (pipe(out) < 0) { close(in[0]); close(in[1]); return -1; }
+    signal(SIGPIPE, SIG_IGN);
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) { close(in[0]); close(in[1]); close(out[0]); close(out[1]); return -1; }
+    if (pid == 0) {
+        dup2(in[0], 0); dup2(out[1], 1);
+        close(in[0]); close(in[1]); close(out[0]); close(out[1]);
+        for (int i = 1; i <= MFL_MAXPROC; i++) if (mfl_procs[i].pid) { close(mfl_procs[i].wfd); close(mfl_procs[i].rfd); }
+        execl("/bin/sh", "sh", "-c", cmd, (char*)NULL);
+        _exit(127);
+    }
+    close(in[0]); close(out[1]);
+    mfl_procs[h].pid = pid; mfl_procs[h].wfd = in[1]; mfl_procs[h].rfd = out[0];
+    mfl_procs[h].pos = mfl_procs[h].n = 0;
+    return h;
+}
+static int mfl_proc_ok(int64_t h) { return h >= 1 && h <= MFL_MAXPROC && mfl_procs[h].pid; }
+static int64_t mfl_proc_write(int64_t h, mfl_bytes b) {
+    if (!mfl_proc_ok(h) || mfl_procs[h].wfd < 0) return -1;
+    int64_t off = 0;
+    while (off < b.len) {
+        ssize_t w = write(mfl_procs[h].wfd, b.data + off, (size_t)(b.len - off));
+        if (w < 0) { if (errno == EINTR) continue; return -1; }
+        off += w;
+    }
+    return 0;
+}
+static int64_t mfl_proc_close_stdin(int64_t h) {
+    if (!mfl_proc_ok(h) || mfl_procs[h].wfd < 0) return -1;
+    close(mfl_procs[h].wfd); mfl_procs[h].wfd = -1;
+    return 0;
+}
+static const char* mfl_proc_read_line(int64_t h) {
+    size_t cap = 128, len = 0;
+    char* out = (char*)mfl_alloc(cap);
+    out[0] = 0;
+    if (!mfl_proc_ok(h)) return out;
+    for (;;) {
+        if (mfl_procs[h].pos >= mfl_procs[h].n) {
+            ssize_t r = read(mfl_procs[h].rfd, mfl_procs[h].buf, sizeof mfl_procs[h].buf);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            mfl_procs[h].pos = 0; mfl_procs[h].n = (int)r;
+        }
+        char c = mfl_procs[h].buf[mfl_procs[h].pos++];
+        if (len + 2 > cap) { char* o2 = (char*)mfl_alloc(cap * 2); memcpy(o2, out, len); out = o2; cap *= 2; }
+        out[len++] = c; out[len] = 0;
+        if (c == '\n') break;
+    }
+    return out;
+}
+static int64_t mfl_proc_kill(int64_t h) {
+    if (!mfl_proc_ok(h)) return -1;
+    return kill(mfl_procs[h].pid, SIGTERM) == 0 ? 0 : -1;
+}
+static int64_t mfl_proc_wait(int64_t h) {
+    if (!mfl_proc_ok(h)) return -1;
+    if (mfl_procs[h].wfd >= 0) close(mfl_procs[h].wfd);
+    int st = 0;
+    while (waitpid(mfl_procs[h].pid, &st, 0) < 0 && errno == EINTR) {}
+    close(mfl_procs[h].rfd);
+    mfl_procs[h].pid = 0;
+    if (WIFEXITED(st)) return WEXITSTATUS(st);
+    if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);
+    return -1;
+}
+#else
+static int64_t mfl_proc_spawn(const char* cmd) { (void)cmd; return -1; }
+static int64_t mfl_proc_write(int64_t h, mfl_bytes b) { (void)h; (void)b; return -1; }
+static int64_t mfl_proc_close_stdin(int64_t h) { (void)h; return -1; }
+static const char* mfl_proc_read_line(int64_t h) { (void)h; return ""; }
+static int64_t mfl_proc_kill(int64_t h) { (void)h; return -1; }
+static int64_t mfl_proc_wait(int64_t h) { (void)h; return -1; }
+#endif
 /* read a file's raw bytes (NUL-safe, unlike read_file which returns a C string).
    Empty bytes if the file can't be opened. */
 static mfl_bytes mfl_read_file_bytes(const char* path) {
@@ -13566,6 +13656,18 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 		return fmt.Sprintf("mfl_is_symlink(%s)", args[0]), nil
 	case "fsync":
 		return fmt.Sprintf("mfl_fsync(%s)", args[0]), nil
+	case "proc_spawn":
+		return fmt.Sprintf("mfl_proc_spawn(%s)", args[0]), nil
+	case "proc_write":
+		return fmt.Sprintf("mfl_proc_write(%s, %s)", args[0], args[1]), nil
+	case "proc_close_stdin":
+		return fmt.Sprintf("mfl_proc_close_stdin(%s)", args[0]), nil
+	case "proc_read_line":
+		return fmt.Sprintf("mfl_proc_read_line(%s)", args[0]), nil
+	case "proc_kill":
+		return fmt.Sprintf("mfl_proc_kill(%s)", args[0]), nil
+	case "proc_wait":
+		return fmt.Sprintf("mfl_proc_wait(%s)", args[0]), nil
 	case "https_get":
 		g.usesTLS = true
 		return fmt.Sprintf("mfl_https_get(%s)", args[0]), nil

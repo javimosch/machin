@@ -3483,6 +3483,43 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		}
 		c.addPair(argSlots[0], c.cString)
 		return c.cInt, nil
+	case "proc_spawn":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("proc_spawn: 1 arg(s)")
+		}
+		c.addPair(argSlots[0], c.cString)
+		return c.cInt, nil
+	case "proc_write":
+		if len(argSlots) != 2 {
+			return 0, fmt.Errorf("proc_write: 2 arg(s)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		c.addPair(argSlots[1], c.cBytes)
+		return c.cInt, nil
+	case "proc_close_stdin":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("proc_close_stdin: 1 arg(s)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cInt, nil
+	case "proc_read_line":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("proc_read_line: 1 arg(s)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cString, nil
+	case "proc_kill":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("proc_kill: 1 arg(s)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cInt, nil
+	case "proc_wait":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("proc_wait: 1 arg(s)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cInt, nil
 	case "mkdir":
 		if len(argSlots) != 1 {
 			return 0, fmt.Errorf("mkdir: 1 arg (path)")
