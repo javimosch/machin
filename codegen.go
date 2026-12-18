@@ -11549,6 +11549,15 @@ func (g *cgen) goStmt(st *GoStmt) error {
 			continue
 		}
 		fmt.Fprintf(&g.buf, "        { %s* _ce = (%s*)s->a%d.env;\n", ops.env, ops.env, i)
+		// #883: a captured variable's box is shared by every closure made in a
+		// loop; freeze/thaw through it would race between spawns. Give THIS
+		// spawn a private box before freezing.
+		for _, so := range ops.strs {
+			fmt.Fprintf(&g.buf, "          { __typeof__(_ce->f%d) _nb = malloc(sizeof(*_nb)); *_nb = *_ce->f%d; _ce->f%d = _nb; }\n", so.ci, so.ci, so.ci)
+		}
+		for _, j := range ops.js {
+			fmt.Fprintf(&g.buf, "          { __typeof__(_ce->f%d) _nb = malloc(sizeof(*_nb)); *_nb = *_ce->f%d; _ce->f%d = _nb; }\n", j.ci, j.ci, j.ci)
+		}
 		for _, so := range ops.strs {
 			fmt.Fprintf(&g.buf, "          mfl_freeze_strs(%d, (int[]){%s}, _ce->f%d);\n", len(so.offs), strings.Join(so.offs, ", "), so.ci)
 		}
