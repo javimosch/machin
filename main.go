@@ -13,6 +13,7 @@ package main
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -672,13 +673,74 @@ func composeSources(paths []string) (*Program, string, error) {
 	}
 	prog, err := ParseProgram(cs.decls)
 	if err != nil {
-		return nil, "", fmt.Errorf("parse: %w", err)
+		return nil, "", parseErrContext(cs, err)
 	}
 	prog.Diag = sourceDiag(cs.files, cs.decls, cs.lines)
 	if _, err := Check(prog); err != nil {
 		return nil, "", fmt.Errorf("typecheck: %w", err)
 	}
 	return prog, cs.text, nil
+}
+
+// parseErrContext turns a bare "... at pos N" parse error into one that names
+// the source file and line, shows the offending declaration with a caret, and
+// adds a hint for known Go-isms (#884). The byte offset is relative to the
+// canonical declaration, so each declaration is re-parsed alone to find it.
+func parseErrContext(cs canonicalSources, err error) error {
+	base := fmt.Errorf("parse: %w", err)
+	msg := err.Error()
+	structs := map[string]bool{}
+	for _, d := range cs.decls {
+		if n := declName(d); strings.HasPrefix(d, "type ") && n != "" {
+			structs[n] = true
+		}
+	}
+	for i, d := range cs.decls {
+		var e error
+		if toks, lerr := Lex(d); lerr != nil {
+			e = lerr
+		} else if toks[0].Kind == TKeyword && toks[0].Val == "type" {
+			_, e = ParseType(d)
+		} else if toks[0].Kind == TKeyword && toks[0].Val == "extern" {
+			_, e = ParseExtern(d)
+		} else if toks[0].Kind == TKeyword && toks[0].Val == "var" {
+			continue
+		} else {
+			_, e = ParseFuncWith(d, structs)
+		}
+		if e == nil || e.Error() != msg || i >= len(cs.lines) {
+			continue
+		}
+		where := fmt.Sprintf("line %d", cs.lines[i])
+		if path, local := diagFileLine(sourceDiag(cs.files, cs.decls, cs.lines), cs.lines[i]); path != "" {
+			where = fmt.Sprintf("%s:%d", path, local)
+		}
+		out := fmt.Sprintf("%v\n  in %s (declaration starts here)", base, where)
+		var pos int
+		if k := strings.LastIndex(msg, " at pos "); k >= 0 {
+			fmt.Sscanf(msg[k+8:], "%d", &pos)
+		} else if k := strings.LastIndex(msg, " string at "); k >= 0 {
+			fmt.Sscanf(msg[k+11:], "%d", &pos)
+		}
+		if pos >= 0 && pos <= len(d) {
+			lo, hi := pos-40, pos+40
+			if lo < 0 {
+				lo = 0
+			}
+			if hi > len(d) {
+				hi = len(d)
+			}
+			out += fmt.Sprintf("\n  %s\n  %s^", d[lo:hi], strings.Repeat(" ", pos-lo))
+			if k := strings.LastIndex(d[:pos], "make(chan "); k >= 0 && !strings.Contains(d[k:pos], ")") {
+				out += "\n  hint: channels are unbounded here; use make(chan T), with no capacity argument"
+			}
+		}
+		if strings.Contains(msg, "unknown escape") {
+			out += "\n  hint: only \\n \\t \\r \\\" \\\\ are supported; build other bytes with chr()/bytes"
+		}
+		return errors.New(out)
+	}
+	return base
 }
 
 // canonicalSources is the textual half of encode: the normalized declarations,
