@@ -599,6 +599,13 @@ id(42); id("hi"); id(3.14)   // → three native functions
     means (stored in a map or closure environment outliving the sender, rather
     than a global, channel, or `go` argument) may be reclaimed while still
     referenced. Keep such values in the receiver's scope.
+  - **Sharing one large read-only value (#873):** since `go` arguments and
+    sends copy, passing a big immutable value (a scene, a table) to N workers
+    makes N copies. Until a `freeze` exists, store it in a package `var`
+    global, assign it once before the `go` statements, and only read it from
+    the workers: a global lives in the main arena for the whole program, is not
+    copied per goroutine, and a write-before-spawn / read-only pattern is
+    race-free under `--race-safe`.
 - A **scoped arena** block, `arena { ... }`, installs a fresh arena for the
   duration of the block and frees everything allocated inside it when the block
   ends. This bounds the memory of a *single* long-lived goroutine that allocates
