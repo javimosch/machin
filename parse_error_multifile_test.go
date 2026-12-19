@@ -24,7 +24,7 @@ func TestParseErrorNamesOffendingFile(t *testing.T) {
 		t.Fatal("expected error")
 	}
 	m := err.Error()
-	if !strings.Contains(m, "bad.src:1") || strings.Contains(m, "good.src") {
+	if !strings.Contains(m, "bad.src:2") || strings.Contains(m, "good.src") {
 		t.Errorf("error should name bad.src only:\n%s", m)
 	}
 }

@@ -162,13 +162,20 @@ func loadMFL(path string) (*Program, error) {
 	if err != nil {
 		return nil, err
 	}
-	decls, lines, err := loadDecls(string(data))
+	decls, lines, blocks, err := loadDeclsCtx(string(data))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	prog, err := ParseProgram(decls)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		cs := canonicalSources{
+			files:     []DiagFile{{Path: path, Start: 1}},
+			fileLines: [][]string{strings.Split(string(data), "\n")},
+			decls:     decls,
+			lines:     lines,
+			blocks:    blocks,
+		}
+		return nil, fmt.Errorf("%s: %w", path, parseErrContext(cs, err))
 	}
 	if len(prog.Funcs) == 0 {
 		return nil, fmt.Errorf("%s: no functions", path)
@@ -195,6 +202,13 @@ func loadMFL(path string) (*Program, error) {
 // instead of misreading a line like `println(x)` (no whitespace, but plainly
 // not base64) as a malformed packed declaration. (Found via dogfooding.)
 func loadDecls(content string) ([]string, []int, error) {
+	decls, lines, _, err := loadDeclsCtx(content)
+	return decls, lines, err
+}
+
+// loadDeclsCtx is loadDecls plus the raw blocks each decl was normalized from,
+// so parse errors can be mapped back to the source lines they came from.
+func loadDeclsCtx(content string) ([]string, []int, []string, error) {
 	allPacked, sawLine := true, false
 	for _, line := range strings.Split(content, "\n") {
 		line = strings.TrimSpace(line)
@@ -216,21 +230,21 @@ func loadDecls(content string) ([]string, []int, error) {
 			}
 			raw, err := base64.StdEncoding.DecodeString(line)
 			if err != nil {
-				return nil, nil, fmt.Errorf("line %d: not valid packed (base64) MFL: %w", n+1, err)
+				return nil, nil, nil, fmt.Errorf("line %d: not valid packed (base64) MFL: %w", n+1, err)
 			}
 			decls = append(decls, string(raw))
 		}
-		return decls, nil, nil
+		return decls, nil, nil, nil
 	}
-	blocks, lines, err := splitFunctionsLoc(content)
+	blocks, blockLines, err := splitFunctionsLoc(content)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	decls := make([]string, len(blocks))
 	for i, b := range blocks {
 		decls[i] = normalize(b)
 	}
-	return decls, lines, nil
+	return decls, blockLines, blocks, nil
 }
 
 // declFromLine yields one declaration from a .mfl line. Canonical MFL is plain
@@ -683,9 +697,11 @@ func composeSources(paths []string) (*Program, string, error) {
 }
 
 // parseErrContext turns a bare "... at pos N" parse error into one that names
-// the source file and line, shows the offending declaration with a caret, and
+// the source file:line:col, shows the offending source line with a caret, and
 // adds a hint for known Go-isms (#884). The byte offset is relative to the
-// canonical declaration, so each declaration is re-parsed alone to find it.
+// canonical declaration, so each declaration is re-parsed alone to find it,
+// then declPos maps the offset back through normalize/tighten to the loose
+// source line it came from.
 func parseErrContext(cs canonicalSources, err error) error {
 	base := fmt.Errorf("parse: %w", err)
 	msg := err.Error()
@@ -699,38 +715,54 @@ func parseErrContext(cs canonicalSources, err error) error {
 		var e error
 		if toks, lerr := Lex(d); lerr != nil {
 			e = lerr
-		} else if toks[0].Kind == TKeyword && toks[0].Val == "type" {
-			_, e = ParseType(d)
-		} else if toks[0].Kind == TKeyword && toks[0].Val == "extern" {
-			_, e = ParseExtern(d)
-		} else if toks[0].Kind == TKeyword && toks[0].Val == "var" {
-			continue
+		} else if len(toks) > 0 && toks[0].Kind == TKeyword {
+			switch toks[0].Val {
+			case "type":
+				_, e = ParseType(d)
+			case "extern":
+				_, e = ParseExtern(d)
+			case "var":
+				_, e = ParseGlobalWith(d, structs)
+			default:
+				_, e = ParseFuncWith(d, structs)
+			}
 		} else {
 			_, e = ParseFuncWith(d, structs)
 		}
 		if e == nil || e.Error() != msg || i >= len(cs.lines) {
 			continue
 		}
-		where := fmt.Sprintf("line %d", cs.lines[i])
-		if path, local := diagFileLine(sourceDiag(cs.files, cs.decls, cs.lines), cs.lines[i]); path != "" {
-			where = fmt.Sprintf("%s:%d", path, local)
-		}
-		out := fmt.Sprintf("%v\n  in %s (declaration starts here)", base, where)
-		var pos int
+		pos := -1
 		if k := strings.LastIndex(msg, "at pos "); k >= 0 {
 			fmt.Sscanf(msg[k+7:], "%d", &pos)
 		} else if k := strings.LastIndex(msg, " string at "); k >= 0 {
 			fmt.Sscanf(msg[k+11:], "%d", &pos)
 		}
+		var out string
+		if pos >= 0 {
+			if path, line, col, text, ok := cs.declPos(i, pos); ok {
+				out = fmt.Sprintf("%v\n  in %s:%d:%d\n    %s\n    %s^",
+					base, path, line, col, text, strings.Repeat(" ", col-1))
+			}
+		}
+		if out == "" {
+			where := fmt.Sprintf("line %d", cs.lines[i])
+			if path, local := diagFileLine(sourceDiag(cs.files, cs.decls, cs.lines), cs.lines[i]); path != "" {
+				where = fmt.Sprintf("%s:%d", path, local)
+			}
+			out = fmt.Sprintf("%v\n  in %s (declaration starts here)", base, where)
+			if pos >= 0 && pos <= len(d) {
+				lo, hi := pos-40, pos+40
+				if lo < 0 {
+					lo = 0
+				}
+				if hi > len(d) {
+					hi = len(d)
+				}
+				out += fmt.Sprintf("\n  %s\n  %s^", d[lo:hi], strings.Repeat(" ", pos-lo))
+			}
+		}
 		if pos >= 0 && pos <= len(d) {
-			lo, hi := pos-40, pos+40
-			if lo < 0 {
-				lo = 0
-			}
-			if hi > len(d) {
-				hi = len(d)
-			}
-			out += fmt.Sprintf("\n  %s\n  %s^", d[lo:hi], strings.Repeat(" ", pos-lo))
 			if k := strings.LastIndex(d[:pos], "make(chan "); k >= 0 && !strings.Contains(d[k:pos], ")") {
 				out += "\n  hint: channels are unbounded here; use make(chan T), with no capacity argument"
 			}
@@ -743,13 +775,92 @@ func parseErrContext(cs canonicalSources, err error) error {
 	return base
 }
 
+// declPos maps a byte offset in normalized decl decls[di] back to the original
+// source: file path, 1-based line and column, and the full source line text.
+// normalize() joins the block's trimmed lines with " " then tighten()s, and
+// tighten only ever deletes bytes — so the canonical decl is a subsequence of
+// the joined text, and walking both recovers which source line (and column)
+// each canonical offset came from. ok=false for packed input or offsets that
+// don't map cleanly.
+func (cs canonicalSources) declPos(di, pos int) (path string, line, col int, text string, ok bool) {
+	if di < 0 || di >= len(cs.decls) || di >= len(cs.lines) || di >= len(cs.blocks) ||
+		pos < 0 || pos > len(cs.decls[di]) {
+		return "", 0, 0, "", false
+	}
+	d := cs.decls[di]
+	var parts []string
+	var partLine []int // block-relative source line each part came from
+	for j, raw := range strings.Split(cs.blocks[di], "\n") {
+		if s := strings.TrimSpace(stripLineComment(raw)); s != "" {
+			parts = append(parts, s)
+			partLine = append(partLine, j)
+		}
+	}
+	if len(parts) == 0 {
+		return "", 0, 0, "", false
+	}
+	joined := strings.Join(parts, " ")
+	ji := 0 // joined offset accounting for the first pos bytes of d
+	for ci := 0; ci < pos && ji < len(joined); ci++ {
+		for ji < len(joined) && joined[ji] != d[ci] {
+			ji++
+		}
+		if ji >= len(joined) {
+			return "", 0, 0, "", false
+		}
+		ji++
+	}
+	if pos < len(d) {
+		// ji sits just past the source of d[pos-1]; skip the bytes tighten
+		// deleted so ji lands on the source of d[pos] itself.
+		for ji < len(joined) && joined[ji] != d[pos] {
+			ji++
+		}
+		if ji >= len(joined) {
+			return "", 0, 0, "", false
+		}
+	}
+	start, k := 0, 0
+	for k < len(parts)-1 && ji > start+len(parts[k]) {
+		start += len(parts[k]) + 1
+		k++
+	}
+	off := ji - start
+	if off > len(parts[k]) {
+		off = len(parts[k])
+	}
+	if off < 0 {
+		off = 0
+	}
+	combined := cs.lines[di] + partLine[k]
+	fi, local := -1, 0
+	for n, f := range cs.files {
+		if f.Start <= combined {
+			fi, local = n, combined-f.Start+1
+		} else {
+			break
+		}
+	}
+	if fi < 0 || local < 1 || local > len(cs.fileLines[fi]) {
+		return "", 0, 0, "", false
+	}
+	text = cs.fileLines[fi][local-1]
+	c0 := strings.Index(text, parts[k])
+	if c0 < 0 {
+		return "", 0, 0, "", false
+	}
+	return cs.files[fi].Path, local, c0 + off + 1, text, true
+}
+
 // canonicalSources is the textual half of encode: the normalized declarations,
 // the joined canonical text, and what diagnostics need to point back at source.
 type canonicalSources struct {
-	decls []string
-	text  string
-	files []DiagFile
-	lines []int
+	decls     []string
+	text      string
+	files     []DiagFile
+	lines     []int
+	blocks    []string   // raw (pre-normalize) block text per decl
+	fileLines [][]string // strings.Split(file content) per input file
 }
 
 // canonicalize reads, splits and normalizes sources without parsing them.
@@ -763,6 +874,7 @@ func canonicalize(paths []string) (canonicalSources, error) {
 			return cs, err
 		}
 		cs.files = append(cs.files, DiagFile{Path: path, Start: nl + 1})
+		cs.fileLines = append(cs.fileLines, strings.Split(string(data), "\n"))
 		combined.Write(data)
 		combined.WriteByte('\n')
 		nl += strings.Count(string(data), "\n") + 1
@@ -772,6 +884,7 @@ func canonicalize(paths []string) (canonicalSources, error) {
 		return cs, err
 	}
 	cs.lines = blockLines
+	cs.blocks = blocks
 	var out strings.Builder
 	for _, b := range blocks {
 		n := normalize(b)
