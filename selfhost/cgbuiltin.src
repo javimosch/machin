@@ -196,6 +196,12 @@ func builtin_cfn(name) (s) {
     if name == "remove" { s = "mfl_remove_file"  return s }
     if name == "list_dir" { s = "mfl_list_dir"  return s }
     if name == "system" { s = "mfl_system"  return s }
+    if name == "proc_spawn" { s = "mfl_proc_spawn"  return s }
+    if name == "proc_write" { s = "mfl_proc_write"  return s }
+    if name == "proc_close_stdin" { s = "mfl_proc_close_stdin"  return s }
+    if name == "proc_read_line" { s = "mfl_proc_read_line"  return s }
+    if name == "proc_kill" { s = "mfl_proc_kill"  return s }
+    if name == "proc_wait" { s = "mfl_proc_wait"  return s }
     if name == "mkdir" { s = "mfl_mkdir"  return s }
     if name == "https_get" { s = "mfl_https_get"  return s }
     if name == "https_post" { s = "mfl_https_post"  return s }

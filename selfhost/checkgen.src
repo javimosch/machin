@@ -1239,6 +1239,10 @@ func bspec(name) (s) {
     if name == "write_file_raw" || name == "read_file_raw" { s = "sii>i"  return s }
     if name == "rename" { s = "ss>i"  return s }
     if name == "remove" || name == "mkdir" || name == "system" { s = "s>i"  return s }
+    if name == "proc_spawn" { s = "s>i"  return s }
+    if name == "proc_write" { s = "iy>i"  return s }
+    if name == "proc_close_stdin" || name == "proc_kill" || name == "proc_wait" { s = "i>i"  return s }
+    if name == "proc_read_line" { s = "i>s"  return s }
     if name == "list_dir" { s = "s>S"  return s }
     if name == "https_get" { s = "s>s"  return s }
     if name == "https_post" { s = "ss>s"  return s }
