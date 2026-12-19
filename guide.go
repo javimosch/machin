@@ -260,6 +260,12 @@ func machinGuide() guideCatalog {
 			{"is_symlink", "(string) -> bool", "true if the path itself is a symlink (lstat — does NOT follow). The cycle guard for a recursive walk: a link back up the tree makes a following walk loop forever. Always false on Windows (no lstat)", "io"},
 			{"mkdir", "(string) -> int", "create a directory (0 ok; -1 error)", "io"},
 			{"fsync", "(string) -> int", "flush a file (or a DIRECTORY) to the storage device (0 ok; -1 error). write_file returns when the data is only in the page cache, so a power loss can still lose it. Durable write = write_file -> fsync(file) -> fsync(dir), because creating the file is a directory change that must be synced too", "io"},
+			{"proc_spawn", "(string) -> int", "start a shell command with stdin/stdout piped (stderr inherited) and return a handle (>0; -1 on failure). Unlike exec it streams: pair with proc_write/proc_read_line, then proc_wait. POSIX only (Windows returns -1)", "cli"},
+			{"proc_write", "(int, bytes) -> int", "write all of a bytes value to the process's stdin (0 ok; -1 error/closed)", "cli"},
+			{"proc_close_stdin", "(int) -> int", "close the process's stdin so it sees EOF (0 ok; -1 error)", "cli"},
+			{"proc_read_line", "(int) -> string", "read one line of the process's stdout, INCLUDING the trailing newline; blocks until a line or EOF. \"\" means EOF", "cli"},
+			{"proc_kill", "(int) -> int", "send SIGTERM to the process (0 ok; -1 error)", "cli"},
+			{"proc_wait", "(int) -> int", "close stdin, reap the process, free the handle; returns its exit code (128+signal if killed; -1 bad handle)", "cli"},
 			// cli / process
 			{"args", "() -> []string", "command-line args (args()[0] is program path)", "cli"},
 			{"env", "(string) -> string", "environment variable (\"\" if unset)", "cli"},
