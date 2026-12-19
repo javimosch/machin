@@ -5003,8 +5003,9 @@ static int64_t mfl_fsync(const char* path) {
 /* Streaming subprocess pipes: proc_spawn runs a shell command with its stdin and
    stdout connected to pipes (stderr is inherited), unlike exec which buffers the
    whole run. Handles are small positive ints (-1 = failure). proc_read_line keeps
-   the trailing newline, so "" means EOF. POSIX only; Windows builds return -1. */
-#ifndef _WIN32
+   the trailing newline, so "" means EOF. POSIX only; Windows and wasm builds
+   return -1 (wasi-libc has no fork/pipe/waitpid — same guard class as #463). */
+#if !defined(__wasm__) && !defined(_WIN32)
 #include <signal.h>
 #include <sys/wait.h>
 #define MFL_MAXPROC 64
