@@ -194,6 +194,90 @@ func TestFFICallback(t *testing.T) {
 	}
 }
 
+// TestFFICallbackForeignThread exercises the macOS-framework callback shape
+// (#853): the C side invokes the MFL callback on a thread machin did not
+// create — the way an Objective-C framework delivers a delegate callback on
+// its own queue — and the callback's return value marshals back correctly.
+func TestFFICallbackForeignThread(t *testing.T) {
+	dir := t.TempDir()
+	hdr := `#include <pthread.h>
+#include <stdlib.h>
+#include <stdint.h>
+typedef struct { int64_t (*cb)(int64_t); int64_t n; int64_t out; } mfl_cb_job;
+static void* mfl_cb_foreign_main(void* p){
+    mfl_cb_job* j = (mfl_cb_job*)p;
+    j->out = j->cb(j->n);
+    return NULL;
+}
+static int64_t invoke_cb_foreign(int64_t (*cb)(int64_t), int64_t n){
+    mfl_cb_job j;
+    j.cb = cb; j.n = n; j.out = -1;
+    pthread_t t;
+    if (pthread_create(&t, NULL, mfl_cb_foreign_main, &j) != 0) return -1;
+    pthread_join(t, NULL);
+    return j.out;
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "cb_foreign.h"), []byte(hdr), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prog, err := ParseProgram([]string{
+		`extern "cb" { cflags "-I` + dir + `" header "cb_foreign.h" fn invoke_cb_foreign(cb(int)int, int) int }`,
+		`func main(){ r := invoke_cb_foreign(func(n){ println("foreign thread got", n) return n * 21 }, 2) println("result", r) }`,
+	})
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	out, err := RunCaptured(prog)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if want := "foreign thread got 2\nresult 42\n"; out != want {
+		t.Fatalf("foreign-thread callback: got %q, want %q", out, want)
+	}
+}
+
+// The robust foreign-thread pattern (#853): the callback only sends a scalar
+// on a package-global channel — malloc + mutex, no arena — and an MFL
+// goroutine does the allocating. Globals are referenced, not captured, so the
+// literal stays captureless.
+func TestFFICallbackForeignThreadChan(t *testing.T) {
+	dir := t.TempDir()
+	hdr := `#include <pthread.h>
+#include <stdint.h>
+typedef struct { void (*cb)(int64_t); int64_t n; } mfl_cb_job2;
+static void* mfl_cb_foreign2_main(void* p){
+    mfl_cb_job2* j = (mfl_cb_job2*)p;
+    j->cb(j->n);
+    return NULL;
+}
+static void invoke_cb_foreign2(int64_t (*cb)(int64_t), int64_t n){
+    mfl_cb_job2 j;
+    j.cb = cb; j.n = n;
+    pthread_t t;
+    if (pthread_create(&t, NULL, mfl_cb_foreign2_main, &j) == 0) pthread_join(t, NULL);
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "cb_foreign2.h"), []byte(hdr), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prog, err := ParseProgram([]string{
+		`extern "cb" { cflags "-I` + dir + `" header "cb_foreign2.h" fn invoke_cb_foreign2(cb(int), int) }`,
+		`var events = make(chan int)`,
+		`func main(){ invoke_cb_foreign2(func(n){ events <- n * 10 }, 4) v := <-events println("got", v) }`,
+	})
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	out, err := RunCaptured(prog)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if out != "got 40\n" {
+		t.Fatalf("foreign-thread chan callback: got %q, want \"got 40\\n\"", out)
+	}
+}
+
 // A callback argument that captures a variable is a compile error, not a
 // runtime crash: a raw C fn pointer has no slot for a captured environment.
 func TestFFICallbackRejectsCaptures(t *testing.T) {
