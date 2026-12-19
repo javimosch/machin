@@ -692,7 +692,12 @@ id(42); id("hi"); id(3.14)   // → three native functions
   shared TLS core) and link OpenSSL (`-lssl -lcrypto`) — but only when used, so
   programs that touch neither stay libc-only. The cleartext `ws_*` WebSocket
   builtins emit their own framing runtime over a plain `dial()` fd — no
-  OpenSSL — likewise only when used.
+  OpenSSL — likewise only when used. macOS ships no OpenSSL, and Homebrew's
+  `openssl@3`/`libsodium` are keg-only (outside `cc`'s default search), so a
+  TLS/crypto/XEdDSA build on darwin adds `-I`/`-L`/`-Wl,-rpath` for each
+  installed keg prefix automatically; `--cflags`/`--ldflags` remain the
+  override for non-Homebrew installs. `--static` is rejected on macOS: the
+  platform has no static libSystem to link.
 - **Targets.** The default target is a native binary via `cc -O2` (the C compiler
   defaults to `cc`; set `CC` to override it, e.g. `CC=clang machin build app.mfl
   -o app`). `machin build
