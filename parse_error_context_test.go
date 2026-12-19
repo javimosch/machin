@@ -30,3 +30,25 @@ func TestParseErrorContext(t *testing.T) {
 		}
 	}
 }
+
+// #884: with several input files the error names the file that holds the
+// offending declaration, not the first one.
+func TestParseErrorContextNamesOffendingFile(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.src")
+	bad := filepath.Join(dir, "bad.src")
+	if err := os.WriteFile(good, []byte("func helper() {\n    println(1)\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bad, []byte("func main() {\n    ch := make(chan int, 64)\n    println(1)\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := composeSources([]string{good, bad})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	m := err.Error()
+	if !strings.Contains(m, "bad.src") || strings.Contains(m, "good.src") {
+		t.Errorf("error should name bad.src only:\n%s", m)
+	}
+}
