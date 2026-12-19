@@ -5434,6 +5434,7 @@ static void mfl_net_init(void) { static int mfl_ws = 0; if (!mfl_ws) { WSADATA w
 #define MFL_SOCK_WRITE(fd,b,n) send((SOCKET)(fd), (const char*)(b), (int)(n), 0)
 #define MFL_SOCK_CLOEXEC       0
 #define MFL_ACCEPT(fd)         accept((SOCKET)(fd), NULL, NULL)
+#define MFL_SOCKET(d,t,p)      socket((d), (t), (p))
 #ifndef SHUT_RDWR
 #define SHUT_RDWR SD_BOTH      /* winsock names it differently (#847) */
 #endif
@@ -5448,8 +5449,20 @@ static void mfl_net_init(void) {}
    are non-inheritable already, so the flag is POSIX-only. */
 #if defined(SOCK_CLOEXEC)
 #define MFL_SOCK_CLOEXEC       SOCK_CLOEXEC
+#define MFL_SOCKET(d,t,p)      socket((d), (t), (p))
 #else
 #define MFL_SOCK_CLOEXEC       0
+/* no SOCK_CLOEXEC (macOS, the BSDs): socket() itself hands out an inheritable
+   fd, so set FD_CLOEXEC on it directly — the same few-instructions window
+   mfl_accept_cloexec accepts for accept() (#823, #852) */
+static int mfl_socket_cloexec(int d, int t, int p) {
+    int fd = socket(d, t, p);
+#ifdef FD_CLOEXEC
+    if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+    return fd;
+}
+#define MFL_SOCKET(d,t,p)      mfl_socket_cloexec((d), (t), (p))
 #endif
 #if defined(__linux__) || defined(__ANDROID__)
 #define MFL_ACCEPT(fd)         accept4((int)(fd), NULL, NULL, SOCK_CLOEXEC)
@@ -5833,7 +5846,7 @@ static int mfl_dns_open(const mfl_rns* ns) {
         memcpy(&s->sin6_addr, &ns->a6, 16);
         sl = sizeof(*s);
     }
-    int fd = socket(ns->family, SOCK_DGRAM | MFL_SOCK_CLOEXEC, 0);
+    int fd = MFL_SOCKET(ns->family, SOCK_DGRAM | MFL_SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     if (connect(fd, (struct sockaddr*)&sa, sl) != 0) { close(fd); return -1; }
     return fd;
@@ -6128,7 +6141,7 @@ static int64_t mfl_listen_on(const char* host, int64_t port) {
     }
     int fd = -1;
     for (rp = res; rp; rp = rp->ai_next) {
-        fd = socket(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
+        fd = MFL_SOCKET(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
         if (fd < 0) continue;
         int opt = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
         if (bind(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0 && listen(fd, MFL_LISTEN_BACKLOG) == 0) break;
@@ -6144,7 +6157,7 @@ static int64_t mfl_listen(int64_t port) {
     /* replay: return the recorded fd without binding a real port (it may be taken, and
        no bytes flow through it on replay anyway — reads are served from the I/O log). */
     if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
-    int fd = socket(AF_INET, SOCK_STREAM | MFL_SOCK_CLOEXEC, 0);
+    int fd = MFL_SOCKET(AF_INET, SOCK_STREAM | MFL_SOCK_CLOEXEC, 0);
     if (fd < 0) { perror("listen: socket"); if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
     int opt = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
     struct sockaddr_in a; memset(&a, 0, sizeof(a));
@@ -6236,7 +6249,7 @@ static int64_t mfl_dial(const char* host, int64_t port) {
     if (mfl_getaddrinfo(host, ps, &hints, &res) != 0) { if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
     int fd = -1;
     for (rp = res; rp; rp = rp->ai_next) {
-        fd = socket(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
+        fd = MFL_SOCKET(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
         if (fd < 0) continue;
         if (connect(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0) break;
         MFL_CLOSESOCK(fd); fd = -1;
@@ -6441,7 +6454,7 @@ static mfl_dial_timeout_result mfl_dial_timeout(const char* host, int64_t port, 
         if (ms > 0) deadline = mfl_mono_ms() + (ms > 1000000000000LL ? 1000000000000LL : ms);
         for (rp = res; rp; rp = rp->ai_next) {
             if (deadline >= 0 && mfl_mono_ms() >= deadline) { err = "timeout"; break; }
-            fd = (int)socket(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
+            fd = (int)MFL_SOCKET(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
             if (fd < 0) { fd = -1; continue; }
             if (mfl_sock_blocking(fd, 0) != 0) {
                 err = "error";
@@ -6647,7 +6660,7 @@ static void mfl_close(int64_t fd) { mfl_wlock_close(fd); }
 static int64_t mfl_udp_socket(int64_t port) {
     if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
     mfl_net_init();
-    int fd = (int)socket(AF_INET, SOCK_DGRAM | MFL_SOCK_CLOEXEC, 0);
+    int fd = (int)MFL_SOCKET(AF_INET, SOCK_DGRAM | MFL_SOCK_CLOEXEC, 0);
     if (fd < 0) { if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
     struct sockaddr_in a; memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -7318,7 +7331,7 @@ static SSL* mfl_tls_dial_e(const char* host, int port, const char** stage) {
     if (mfl_getaddrinfo(host, ports, &hints, &res) != 0) { if (stage) *stage = "dns"; return NULL; }
     int fd = -1;
     for (struct addrinfo* a = res; a; a = a->ai_next) {
-        fd = socket(a->ai_family, a->ai_socktype | MFL_SOCK_CLOEXEC, a->ai_protocol);
+        fd = MFL_SOCKET(a->ai_family, a->ai_socktype | MFL_SOCK_CLOEXEC, a->ai_protocol);
         if (fd < 0) continue;
         if (connect(fd, a->ai_addr, (int)a->ai_addrlen) == 0) break;
         MFL_CLOSESOCK(fd);
@@ -7590,7 +7603,7 @@ static int mfl_tcp_dial_e(const char* host, int port, const char** stage, long l
     if (mfl_getaddrinfo(host, ps, &hints, &res) != 0) { if (stage) *stage = "dns"; return -1; }
     int fd = -1, timedout = 0;
     for (rp = res; rp; rp = rp->ai_next) {
-        fd = socket(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
+        fd = MFL_SOCKET(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
         if (fd < 0) continue;
         mfl_http_set_timeout(fd, ms);
         if (connect(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0) break;
