@@ -13134,12 +13134,17 @@ func (g *cgen) callbackTrampoline(arg Expr, cbType string) (string, error) {
 	}
 	name := g.c.ClosureCName(g.curFn, mc)
 	params, ret := parseCallbackType(cbType)
+	inst := g.c.ClosureInst(g.curFn, mc)
 	id := g.tmpID
 	g.tmpID++
 	var plist, callArgs []string
 	for i, p := range params {
 		plist = append(plist, fmt.Sprintf("%s _p%d", ffiCType(p), i))
-		callArgs = append(callArgs, fmt.Sprintf("_p%d", i))
+		// The trampoline's params carry the extern cb(...) spelling's C types,
+		// but the lifted lambda's signature carries its MFL slot types — ptr is
+		// void* outside yet int64_t inside, string is const char* outside yet
+		// char* inside, sub-int64 widths widen to int64_t. Marshal across.
+		callArgs = append(callArgs, cbMarshal(ffiCType(p), g.c.ParamCType(inst, i), fmt.Sprintf("_p%d", i)))
 	}
 	sig := strings.Join(plist, ", ")
 	if sig == "" {
@@ -13149,11 +13154,26 @@ func (g *cgen) callbackTrampoline(arg Expr, cbType string) (string, error) {
 	retC := ffiCType(ret)
 	body := call + ";"
 	if retC != "void" {
-		body = "return " + call + ";"
+		body = "return " + cbMarshal(g.retType(inst), retC, call) + ";"
 	}
 	fn := fmt.Sprintf("_mfl_cb%d", id)
 	fmt.Fprintf(&g.tramp, "static %s %s(%s) { %s }\n", retC, fn, sig, body)
 	return fn, nil
+}
+
+// cbMarshal renders a callback trampoline boundary conversion: expr has C
+// type src and must become dst. Pointer<->integer crossings go through
+// intptr_t (a bare void*->int64_t argument is a constraint violation GCC14
+// rejects); everything else is a plain C cast. Identical types pass through
+// untouched so all-scalar cb(...) programs emit byte-identical C.
+func cbMarshal(src, dst, expr string) string {
+	if src == dst {
+		return expr
+	}
+	if strings.HasSuffix(src, "*") != strings.HasSuffix(dst, "*") {
+		return fmt.Sprintf("(%s)(intptr_t)(%s)", dst, expr)
+	}
+	return fmt.Sprintf("(%s)(%s)", dst, expr)
 }
 
 // prependEach joins parts with sep and, if non-empty, prefixes the joined

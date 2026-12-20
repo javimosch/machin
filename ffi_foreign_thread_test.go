@@ -177,6 +177,38 @@ func TestFFICallbackSameThreadChanRoundTripDeadlocks(t *testing.T) {
 	}
 }
 
+// cb(ptr, ...) params and cb(...)ptr returns cross the trampoline as void*
+// outside but int64_t inside the lifted lambda — the trampoline must marshal
+// through intptr_t or the emitted C is a constraint violation GCC14 rejects
+// (this is the shape docs/FFI-SHIM.md prescribes for ObjC object pointers).
+func TestFFICallbackPtrMarshal(t *testing.T) {
+	dir := t.TempDir()
+	hdr := `static void invoke2(void* ctx, void (*cb)(void*, int64_t), int64_t n){ cb(ctx, n); }
+static void* invoke_ret(void* (*cb)(void*, int64_t), void* ctx, int64_t n){ return cb(ctx, n); }
+`
+	if err := os.WriteFile(filepath.Join(dir, "cb.h"), []byte(hdr), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prog, err := ParseProgram([]string{
+		`extern "cb" { cflags "-I` + dir + `" header "cb.h" fn invoke2(ptr, cb(ptr, int), int) fn invoke_ret(cb(ptr, int)ptr, ptr, int) i64 }`,
+		`func main(){
+			invoke2(0, func(ctx, n){ println("ctx", ctx, "n", n) }, 5)
+			println("ret", invoke_ret(func(ctx, n){ return ctx + n }, 40, 2))
+		}`,
+	})
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	out, err := RunCaptured(prog)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	want := "ctx 0 n 5\nret 42\n"
+	if out != want {
+		t.Fatalf("ptr callback marshal: got %q, want %q", out, want)
+	}
+}
+
 // A callback argument that captures a local is still rejected — the raw C fn
 // pointer has no env slot, foreign thread or not (#305 Phase 4a).
 func TestFFICallbackForeignThreadRejectsCaptures(t *testing.T) {
