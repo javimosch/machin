@@ -545,6 +545,7 @@ first := users[0]                                // value copy
 | `tls_accept(ctx, fd)`       | complete a server-side TLS handshake on an accepted `fd` → a tls handle (`0` on fail) |
 | `tls_client_fd_ca(fd, hostname, ca_pem)` | like `tls_client_fd`, but trust only the supplied PEM CA(s) — LAN devices with a private CA |
 | `tls_client_fd_pin(fd, sha256_hex)` | accept only the leaf cert whose DER SHA-256 matches — pinning for LAN devices |
+| `tls_session_get(tls)` / `tls_client_fd_resume(fd, host, ca_pem, session)` / `tls_session_reused(tls)` | export a client TLS session (hex) and resume it on another fd (FTPS data connections); `ca_pem` "" = public bundle |
 | `tls_client_fd(fd, hostname)` | upgrade an already-connected, plaintext fd to a verified TLS handle in place (STARTTLS) |
 | `tls_read(h)` / `tls_write(h, s)` | read from / write to a tls handle — mirror `read`/`write` |
 | `tls_read_bytes(h)` / `tls_write_bytes(h, b)` | NUL-safe binary read/write on a tls handle |

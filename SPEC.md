@@ -445,6 +445,7 @@ An invalid ERE pattern (a `regcomp` failure) is not an error — there's no erro
 | `tls_accept` | `(int, int) -> int` | `(ctx, fd)` — complete a server-side TLS handshake on an `accept()`'d fd → a tls handle (0 on fail) |
 | `tls_client_fd_ca` | `(int, string, string) -> int` | `(fd, hostname, ca_pem)` — like `tls_client_fd`, but verifies against only the given PEM CA(s) (private-CA LAN devices); never skips verification (0 on fail) |
 | `tls_client_fd_pin` | `(int, string) -> int` | `(fd, sha256_hex)` — accept exactly the leaf certificate whose DER SHA-256 matches; for devices with an unpublished CA (0 on fail) |
+| `tls_session_get` / `tls_client_fd_resume` / `tls_session_reused` | `(int) -> string` / `(int, string, string, string) -> int` / `(int) -> int` | export a client TLS session (hex) and resume it on another fd (FTPS data connections); `ca_pem` "" = public bundle |
 | `tls_client_fd` | `(int, string) -> int` | `(fd, hostname)` — the STARTTLS primitive: upgrade an already-connected, plaintext-negotiated fd to a verified TLS handle in place (0 on fail) |
 | `tls_read` | `(int) -> string` | read one chunk from a tls handle (blocks; `""` at EOF/error) |
 | `tls_read_bytes` | `(int) -> bytes` | read one chunk from a tls handle as raw bytes, NUL-safe |

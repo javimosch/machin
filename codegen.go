@@ -7532,6 +7532,83 @@ static int64_t mfl_tls_client_fd_pin(int64_t fd, const char* pin) {
     return h;
 }
 
+/* tls_session_get / tls_client_fd_resume / tls_session_reused (#891): export a
+   client session as hex (i2d_SSL_SESSION) and resume it on another fd — FTPS
+   data connections must reuse the control connection's session. The ticket
+   arrives after the handshake (TLS 1.3), so call tls_session_get after the
+   first read. resume verifies like tls_client_fd (public bundle) or, with a
+   non-empty ca_pem, like tls_client_fd_ca. A refused resumption still
+   completes a full, verified handshake: check tls_session_reused. */
+static char* mfl_tls_session_get(int64_t h) {
+    SSL* ssl = mfl_tls_slot_ssl(h);
+    char* out;
+    SSL_SESSION* sess = ssl ? SSL_get1_session(ssl) : NULL;
+    int n = sess ? i2d_SSL_SESSION(sess, NULL) : 0;
+    if (n <= 0) { if (sess) SSL_SESSION_free(sess); out = mfl_alloc(1); out[0] = 0; return out; }
+    unsigned char* der = malloc((size_t)n);
+    unsigned char* p = der;
+    i2d_SSL_SESSION(sess, &p);
+    SSL_SESSION_free(sess);
+    out = mfl_alloc((size_t)n * 2 + 1);
+    for (int i = 0; i < n; i++) snprintf(out + 2*i, 3, "%02x", der[i]);
+    free(der);
+    return out;
+}
+static int64_t mfl_tls_session_reused(int64_t h) {
+    SSL* ssl = mfl_tls_slot_ssl(h);
+    return ssl ? (int64_t)SSL_session_reused(ssl) : 0;
+}
+static int64_t mfl_tls_client_fd_resume(int64_t fd, const char* host, const char* ca_pem, const char* sess_hex) {
+    if (!host || !ca_pem || !sess_hex) return 0;
+    size_t hl = strlen(sess_hex);
+    if (hl == 0 || hl % 2) return 0;
+    unsigned char* der = malloc(hl / 2);
+    for (size_t i = 0; i < hl / 2; i++) {
+        unsigned int b;
+        if (sscanf(sess_hex + 2*i, "%2x", &b) != 1) { free(der); return 0; }
+        der[i] = (unsigned char)b;
+    }
+    const unsigned char* dp = der;
+    SSL_SESSION* sess = d2i_SSL_SESSION(NULL, &dp, (long)(hl / 2));
+    free(der);
+    if (!sess) return 0;
+    SSL_CTX* ctx;
+    if (*ca_pem) {
+        ctx = SSL_CTX_new(TLS_client_method());
+        if (!ctx) { SSL_SESSION_free(sess); return 0; }
+        BIO* bio = BIO_new_mem_buf(ca_pem, -1);
+        X509_STORE* st = SSL_CTX_get_cert_store(ctx);
+        int n = 0;
+        if (bio && st) {
+            X509* x;
+            while ((x = PEM_read_bio_X509(bio, NULL, NULL, NULL)) != NULL) {
+                if (X509_STORE_add_cert(st, x) == 1) n++;
+                X509_free(x);
+            }
+        }
+        if (bio) BIO_free(bio);
+        if (n == 0) { SSL_CTX_free(ctx); SSL_SESSION_free(sess); return 0; }
+    } else {
+        ctx = mfl_ssl_ctx();
+        if (!ctx) { SSL_SESSION_free(sess); return 0; }
+        SSL_CTX_up_ref(ctx);
+    }
+    SSL* ssl = SSL_new(ctx);
+    SSL_CTX_free(ctx);
+    if (!ssl) { SSL_SESSION_free(sess); return 0; }
+    SSL_set_fd(ssl, (int)fd);
+    SSL_set_tlsext_host_name(ssl, host);
+    SSL_set1_host(ssl, host);
+    SSL_set_verify(ssl, SSL_VERIFY_PEER, NULL);
+    SSL_set_session(ssl, sess);
+    SSL_SESSION_free(sess);
+    if (SSL_connect(ssl) != 1) { SSL_free(ssl); return 0; }
+    mfl_conn_tls_register();
+    int64_t hd = mfl_tls_slot_alloc(ssl);
+    if (hd == 0) { mfl_tls_hangup(ssl); return 0; }
+    return hd;
+}
+
 /* tls_server_ctx/tls_accept: server-side TLS termination — serve_tls in
    framework/machweb.src is the MFL-side consumer. No client-cert verification
    (not mutual TLS) and one cert per ctx (no SNI multi-cert) — v1 scope. */
@@ -13799,6 +13876,15 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 	case "tls_client_fd_pin":
 		g.usesTLS = true
 		return fmt.Sprintf("mfl_tls_client_fd_pin(%s, %s)", args[0], args[1]), nil
+	case "tls_session_get":
+		g.usesTLS = true
+		return fmt.Sprintf("mfl_tls_session_get(%s)", args[0]), nil
+	case "tls_session_reused":
+		g.usesTLS = true
+		return fmt.Sprintf("mfl_tls_session_reused(%s)", args[0]), nil
+	case "tls_client_fd_resume":
+		g.usesTLS = true
+		return fmt.Sprintf("mfl_tls_client_fd_resume(%s, %s, %s, %s)", args[0], args[1], args[2], args[3]), nil
 	case "tls_server_ctx":
 		g.usesTLS = true
 		return fmt.Sprintf("mfl_tls_server_ctx(%s, %s)", args[0], args[1]), nil
