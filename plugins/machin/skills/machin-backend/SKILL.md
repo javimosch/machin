@@ -116,6 +116,24 @@ names, `imap_select(c, "INBOX")` → `(ok, exists)`, `imap_search(c, criteria)` 
 JSON seq numbers, `imap_fetch(c, seqset, items)` → raw FETCH text with literals
 inlined (low-level; parse the fetch grammar yourself), `imap_logout(c)`.
 
+## IoT / LAN devices (`framework/mqtt.src`)
+
+A minimal MQTT 3.1.1 client (QoS 0/1) for brokers like Bambu Lab printers
+(:8883 TLS), Home Assistant, Zigbee2MQTT, Tasmota, Shelly:
+`c, rc, err := mqtt_connect(host, port, client_id, keepalive_s, clean, use_tls,
+user, pass)` — `rc` is the CONNACK return code (0 accepted). `use_tls=1` upgrades
+the socket with `tls_client_fd` before CONNECT (implicit TLS; the cert must
+chain to a system CA — private-CA/pinning is a follow-up). Then
+`mqtt_subscribe(c, filter, qos)` / `mqtt_unsubscribe(c, filter)` /
+`mqtt_publish(c, topic, bytes)` (QoS 0) / `mqtt_publish_qos1(c, topic, bytes)`
+(PUBACK awaited) / `mqtt_ping(c)` / `mqtt_close(c)` (DISCONNECT). The read side
+is `topic, payload, err := mqtt_next(c, timeout_ms)` — `payload` is `bytes`
+(NUL-safe), `err` is `""`/`"timeout"`/`"eof"`/`"reset"`/`"error"`/`"protocol"`,
+so a `watch` loop is `while 1 == 1 { t, p, e := mqtt_next(c, 1000) ... }`.
+Keep-alive PINGREQ is driven by the calls (fires after keepalive×3/4 s idle);
+a PUBLISH arriving during an ack wait is queued, never lost. One goroutine per
+conn; wrap long-lived read loops in `arena { }` (each socket read parks 64 KiB).
+
 ## Calendars (`framework/caldav.src`)
 
 CalDAV (calendar sync — as opposed to booking links) is pure MFL over

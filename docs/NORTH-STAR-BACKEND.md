@@ -23,6 +23,7 @@ paid for two: `read_bytes` and binary-safe base64.
 | MongoDB | ✅ | `framework/mongo.src` + `bson.src`: OP_MSG + BSON; insert/find/count/drop, docs → JSON → `parse([]T{})`. **SCRAM-SHA-256 auth**, doubles, cursor pagination, query/delete by `_id`, **connection pooling** |
 | HTTP server | ✅ | `framework/machweb.src` (router, body, response builders, binary path) |
 | HTTP/TLS client | ✅ | `https_get`/`https_post`/`http_request`; `wss_*`/`ws_*` WebSocket |
+| MQTT (IoT/LAN) | ✅ | `framework/mqtt.src`: minimal MQTT 3.1.1 client, QoS 0/1, `mqtt_next` blocking reads with timeout, implicit TLS via `tls_client_fd`. **Gap left:** will messages, QoS 2, shared subscriptions, custom CA/pinning (#889) |
 | Crypto | ✅ | sha256, hmac, hkdf, ed25519, x25519, aes-gcm/cbc, rand_bytes; bitwise ops |
 | Sessions / cookies | ✅ | `cookie(req,name)` + `set_cookie`/`clear_cookie`; signed sessions `set_session`/`get_session` (HMAC tag, unforgeable) |
 | SSO / OAuth2 / OIDC | ✅ | `framework/sso.src`: authorization-code login on machweb sessions; identity via the userinfo endpoint (no JWT/RSA). **Gap left:** local id_token (RS256) verification |

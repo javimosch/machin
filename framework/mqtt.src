@@ -1,0 +1,402 @@
+// mqtt.src — a minimal pure-MFL MQTT 3.1.1 client over dial() (implicit TLS via
+// tls_client_fd when use_tls=1), QoS 0/1, for IoT and LAN brokers — Bambu Lab
+// printers, Home Assistant, Zigbee2MQTT, Tasmota, Shelly. No library, no cgo.
+//
+//   c, rc, err := mqtt_connect("192.168.1.50", 8883, "machin", 60, 1, 1, "", "")
+//   //                                  host   port  client-id keepalive clean tls user pass
+//   if rc == 0 {
+//       mqtt_subscribe(c, "device/+/status", 1)
+//       mqtt_publish(c, "device/x/cmd", bytes("{\"p\":1}"))
+//       mqtt_publish_qos1(c, "device/x/set", bytes("on"))
+//       topic, payload, err := mqtt_next(c, 5000)   // next inbound PUBLISH, <=5s
+//       mqtt_unsubscribe(c, "device/+/status")
+//       mqtt_close(c)
+//   }
+//
+// rc is the CONNACK return code (0 = accepted; 1..5 = the broker's refusal, see
+// MQTT 3.1.1 §3.2.2.4); err is "" unless the transport/protocol failed first —
+// then rc == -1 and c is unusable. mqtt_next returns (topic, payload, err):
+// payload is bytes so NULs survive; err is "" on a message, else "timeout"
+// (nothing arrived within timeout_ms — <=0 blocks forever), "eof", "reset",
+// "error" or "protocol". A PUBLISH that lands while a CONNACK/SUBACK/PUBACK/
+// UNSUBACK is being awaited is queued, not lost — mqtt_next drains the queue
+// first. Keep-alive is driven by the calls themselves: any mqtt_* op sends
+// PINGREQ once keepalive*3/4 ms pass without an outgoing packet; mqtt_ping
+// forces one now.
+//
+// Concurrency: one goroutine per MqttConn — the read buffer and inbox are not
+// locked. In a long-lived loop wrap iterations in arena { }: each socket read
+// parks a 64 KiB buffer until the arena resets (same as sock_read). On a TLS
+// conn (use_tls=1) an idle-timeout err is best-effort "timeout" — the tls read
+// builtin cannot distinguish it from eof the way sock_read can on a plain fd.
+//
+// Compose standalone:
+//   machin encode framework/mqtt.src yourapp.src > app.mfl
+//
+// Wire notes: CONNECT always offers protocol "MQTT" level 4 (3.1.1) with no
+// will message; clean_session and the username/password flags are independent
+// (an empty user with a non-empty pass sends only the password flag — most
+// brokers then refuse with rc 4/5). SUBSCRIBE takes one topic filter + QoS per
+// call. qos is 0 (at-most-once, no PUBACK) or 1 (at-least-once, PUBACK awaited).
+// Packet ids are per-connection, 1..65535, wrapping.
+
+type MqttMsg struct { topic string  payload bytes }
+
+// A connection: fd is the socket, or a NEGATIVE tls_client_fd handle when
+// use_tls upgraded it — read_bytes/write_bytes/socket_timeout/close dispatch on
+// the sign, so the rest of the code is transport-blind. buf/inbox/st are
+// one-element boxes so mutations persist across calls though MqttConn is a
+// value type (same trick as redis.src/imap.src).
+type MqttConn struct {
+    fd    int          // socket fd, or a negative tls handle
+    ka    int          // keepalive seconds; 0 disables PINGREQ
+    up    int          // 1 = live conn; 0 = the failed-connect placeholder (guards every op)
+    buf   []bytes      // boxed pending inbound bytes: buf[0]
+    inbox [][]MqttMsg  // boxed queue of PUBLISHes stashed during ack waits: inbox[0]
+    st    []int        // boxed scalars: st[0]=next packet id, st[1]=last tx ms, st[2]=closed
+}
+
+func mqtt_attach(fd, ka) (c) {
+    bx := []bytes{}
+    bx = append(bx, bytes(""))
+    ib := [][]MqttMsg{}
+    ib = append(ib, []MqttMsg{})
+    sb := []int{1, 0, 0}
+    c = MqttConn{fd: fd, ka: ka, up: 1, buf: bx, inbox: ib, st: sb}
+}
+
+// mqtt_dead is the conn mqtt_connect returns on failure: fully-shaped boxes so
+// no op can panic on it, but up=0 so mqtt_send/mqtt_fill/mqtt_close refuse to
+// touch fd — which is -1, a value that is ALSO a legal tls handle (slot 0), so
+// an unguarded op could otherwise alias an unrelated TLS connection.
+func mqtt_dead() (c) { c = mqtt_attach(-1, 0)  c.up = 0 }
+
+// ---- hex helpers: packets are assembled as hex, then from_hex'd (the
+// postgres.src pattern — one alloc, NUL-safe) ----
+
+func mqtt_hx2(n) (s) {
+    d := "0123456789abcdef"
+    s = charat(d, (n >> 4) & 15) + charat(d, n & 15)
+}
+func mqtt_hx_i16(n) (s) { s = mqtt_hx2((n >> 8) & 255) + mqtt_hx2(n & 255) }
+func mqtt_hx_str(s) (h) { h = to_hex(bytes(s)) }
+
+// mqtt_rem_hex encodes n as the MQTT remaining-length varint (7 bits/byte,
+// high bit = continuation), returned as hex.
+func mqtt_rem_hex(n) (h) {
+    h = ""
+    while 1 == 1 {
+        d := n % 128
+        n = n / 128
+        if n > 0 { d = d + 128 }
+        h = h + mqtt_hx2(d)
+        if n == 0 { return }
+    }
+}
+
+// ---- socket framing ----
+
+// mqtt_read1 pulls ONE chunk off the conn. On a plain fd sock_read reports WHY
+// an empty read happened ("timeout"/"eof"/"reset"/"error"); on a TLS handle
+// read_bytes dispatches but returns empty for all of them, so the elapsed time
+// against the armed socket_timeout separates a timeout (waited ~the whole
+// budget) from a dead conn (returns at once). budget_ms is the timeout armed
+// for this read, 0 = none.
+func mqtt_read1(c, budget_ms) (chunk, why) {
+    chunk = bytes("")
+    why = ""
+    if c.fd >= 0 {
+        chunk, why = sock_read(c.fd)
+        return
+    }
+    t0 := now_ms()
+    chunk = read_bytes(c.fd)
+    if len(chunk) == 0 {
+        if budget_ms > 0 && now_ms() - t0 >= budget_ms / 2 { why = "timeout" } else { why = "error" }
+        return
+    }
+}
+
+// mqtt_fill ensures buf[0] holds at least n bytes. deadline is a now_ms()
+// epoch, 0 = block forever; each chunk read is armed with the remaining budget
+// so the WHOLE packet read is bounded by the caller's timeout, not per-chunk.
+func mqtt_fill(c, n, deadline) (ok, why) {
+    ok = 1
+    why = ""
+    if c.up == 0 { ok = 0  why = "error"  return }
+    while len(c.buf[0]) < n {
+        budget := 0
+        if deadline > 0 {
+            budget = deadline - now_ms()
+            if budget <= 0 { ok = 0  why = "timeout"  return }
+        }
+        socket_timeout(c.fd, budget)
+        chunk, w := mqtt_read1(c, budget)
+        if w != "" { ok = 0  why = w  return }
+        c.buf[0] = bytes_concat(c.buf[0], chunk)
+    }
+}
+
+// mqtt_packet reads ONE complete MQTT packet off the wire -> (type, flags,
+// body). body is the variable header + payload (everything after the fixed
+// header). why is "" on success, else "timeout"/"eof"/"reset"/"error"/
+// "protocol" (bad remaining-length varint or an absurd declared length —
+// capped at 16 MiB so a garbage length can't exhaust memory).
+func mqtt_packet(c, deadline) (typ, flags, body, why) {
+    typ = 0
+    flags = 0
+    body = bytes("")
+    why = ""
+    ok, w := mqtt_fill(c, 1, deadline)
+    if ok == 0 { why = w  return }
+    b0 := byte_at(c.buf[0], 0)
+    typ = b0 >> 4
+    flags = b0 & 15
+    rem := 0
+    mult := 1
+    i := 1
+    cont := 1
+    while i <= 4 && cont != 0 {
+        ok, w = mqtt_fill(c, i + 1, deadline)
+        if ok == 0 { why = w  return }
+        d := byte_at(c.buf[0], i)
+        rem = rem + (d & 127) * mult
+        mult = mult * 128
+        i = i + 1
+        cont = d & 128
+    }
+    if cont != 0 || rem > 16777216 { why = "protocol"  return }
+    total := i + rem
+    ok, w = mqtt_fill(c, total, deadline)
+    if ok == 0 { why = w  return }
+    body = bytes_sub(c.buf[0], i, total)
+    c.buf[0] = bytes_sub(c.buf[0], total, len(c.buf[0]))
+}
+
+// ---- sending ----
+
+// mqtt_send writes one packet: fixed header (type<<4|flags + remaining-length
+// varint) + body_hex (already-hex variable header + payload).
+func mqtt_send(c, typ, flags, body_hex) {
+    if c.up == 0 { return }
+    pkt := mqtt_hx2((typ << 4) | flags) + mqtt_rem_hex(len(body_hex) / 2) + body_hex
+    write_bytes(c.fd, from_hex(pkt))
+    c.st[1] = now_ms()
+}
+
+func mqtt_next_id(c) (id) {
+    id = c.st[0]
+    c.st[0] = c.st[0] + 1
+    if c.st[0] > 65535 { c.st[0] = 1 }
+}
+
+// mmaybe_ping emits PINGREQ when the keepalive interval is 3/4 spent with no
+// outgoing packet — MQTT's "any packet resets the timer", so publishes and acks
+// count too (they all flow through mqtt_send, which stamps st[1]).
+func mmaybe_ping(c) {
+    if c.ka <= 0 { return }
+    if now_ms() - c.st[1] >= c.ka * 750 { mqtt_send(c, 12, 0, "") }
+}
+
+// mqtt_wait reads packets until one of type `want` arrives -> its body. A
+// PUBLISH is parsed and pushed onto the inbox (its PUBACK is still sent for
+// QoS 1 — the broker is owed it regardless of who consumes the message); PINGRESP
+// and stray acks are consumed silently. deadline is a now_ms() epoch, 0 = none.
+func mqtt_wait(c, want, deadline) (body, why) {
+    body = bytes("")
+    why = ""
+    while 1 == 1 {
+        typ, flags, b, w := mqtt_packet(c, deadline)
+        if w != "" { why = w  socket_timeout(c.fd, 0)  return }
+        if typ == 3 {
+            t, p, qos, pid := mqtt_parse_publish(flags, b)
+            if t == "" { continue }   // malformed PUBLISH (empty topic): drop it
+            if qos == 1 { mqtt_send(c, 4, 0, mqtt_hx_i16(pid)) }
+            c.inbox[0] = append(c.inbox[0], MqttMsg{topic: t, payload: p})
+            continue
+        }
+        if typ == want { body = b  socket_timeout(c.fd, 0)  return }
+        if deadline > 0 && now_ms() >= deadline { why = "timeout"  socket_timeout(c.fd, 0)  return }
+    }
+}
+
+// mqtt_ack_dl is the deadline for request/response acks (CONNACK, SUBACK,
+// PUBACK, UNSUBACK): 10 s is generous for a LAN broker, short enough that a
+// dead one surfaces as "timeout" instead of hanging a CLI.
+func mqtt_ack_dl() (d) { d = now_ms() + 10000 }
+
+// mqtt_pid_ok checks an ack body carries the expected 2-byte packet id.
+func mqtt_pid_ok(body, pid) (ok) {
+    ok = 0
+    if len(body) < 2 { return }
+    if ((byte_at(body, 0) << 8) | byte_at(body, 1)) == pid { ok = 1 }
+}
+
+// ---- inbound PUBLISH parsing ----
+
+// mqtt_parse_publish splits a PUBLISH body (variable header + payload) ->
+// (topic, payload bytes, qos, packet id). qos comes from the fixed-header
+// flags; the packet id is present only for QoS > 0.
+func mqtt_parse_publish(flags, body) (topic, payload, qos, pid) {
+    qos = (flags >> 1) & 3
+    pid = 0
+    topic = ""
+    payload = bytes("")
+    if len(body) < 2 { return }
+    tlen := (byte_at(body, 0) << 8) | byte_at(body, 1)
+    if tlen <= 0 || 2 + tlen > len(body) { return }
+    topic = bytes_str(bytes_sub(body, 2, 2 + tlen))
+    off := 2 + tlen
+    if qos > 0 {
+        if off + 2 > len(body) { topic = ""  payload = bytes("")  return }
+        pid = (byte_at(body, off) << 8) | byte_at(body, off + 1)
+        off = off + 2
+    }
+    payload = bytes_sub(body, off, len(body))
+}
+
+// ---- public API ----
+
+// mqtt_connect dials host:port and runs the MQTT 3.1.1 handshake. keepalive_s
+// is the CONNECT keep-alive in seconds (0 disables); clean is the clean-session
+// flag; use_tls=1 upgrades the socket with tls_client_fd BEFORE CONNECT (implicit
+// TLS — Bambu Lab :8883 style; the cert must chain to a system-trusted CA until
+// the custom-CA issue lands). user/pass "" omit those flags. Returns the conn,
+// the CONNACK return code (0 = accepted) and err ("" unless the transport or
+// protocol failed first — then rc == -1 and c is unusable).
+func mqtt_connect(host, port, client_id, keepalive_s, clean, use_tls, user, pass) (c, rc, err) {
+    c = mqtt_dead()
+    rc = -1
+    err = ""
+    fd := dial(host, port)
+    if fd < 0 { err = "dial"  return }
+    if use_tls == 1 {
+        t := tls_client_fd(fd, host)
+        if t == 0 { close(fd)  err = "tls"  return }
+        fd = t
+    }
+    if keepalive_s < 0 { keepalive_s = 0 }
+    if keepalive_s > 65535 { keepalive_s = 65535 }
+    cc := mqtt_attach(fd, keepalive_s)
+    flags := 0
+    if clean != 0 { flags = flags + 2 }
+    if user != "" { flags = flags + 128 }
+    if pass != "" { flags = flags + 64 }
+    vh := "00044d515454" + "04" + mqtt_hx2(flags) + mqtt_hx_i16(keepalive_s)
+    pay := mqtt_hx_i16(len(client_id)) + mqtt_hx_str(client_id)
+    if user != "" { pay = pay + mqtt_hx_i16(len(user)) + mqtt_hx_str(user) }
+    if pass != "" { pay = pay + mqtt_hx_i16(len(pass)) + mqtt_hx_str(pass) }
+    mqtt_send(cc, 1, 0, vh + pay)
+    body, why := mqtt_wait(cc, 2, mqtt_ack_dl())
+    if why != "" { close(cc.fd)  err = why  return }
+    if len(body) < 2 { close(cc.fd)  err = "protocol"  return }
+    rc = byte_at(body, 1)
+    c = cc
+}
+
+// mqtt_subscribe adds a topic filter at the requested QoS (0 or 1) ->
+// (granted, err): granted is the SUBACK's return code for the filter (0, 1 or
+// 2 — the broker may grant less than asked), -1 on failure.
+func mqtt_subscribe(c, topic, qos) (granted, err) {
+    granted = -1
+    err = ""
+    mmaybe_ping(c)
+    pid := mqtt_next_id(c)
+    body := mqtt_hx_i16(pid) + mqtt_hx_i16(len(topic)) + mqtt_hx_str(topic) + mqtt_hx2(qos)
+    mqtt_send(c, 8, 2, body)
+    sb, why := mqtt_wait(c, 9, mqtt_ack_dl())
+    if why != "" { err = why  return }
+    if len(sb) < 3 || mqtt_pid_ok(sb, pid) == 0 { err = "protocol"  return }
+    granted = byte_at(sb, 2)
+}
+
+// mqtt_unsubscribe removes a topic filter -> err ("" on UNSUBACK).
+func mqtt_unsubscribe(c, topic) (err) {
+    err = ""
+    mmaybe_ping(c)
+    pid := mqtt_next_id(c)
+    body := mqtt_hx_i16(pid) + mqtt_hx_i16(len(topic)) + mqtt_hx_str(topic)
+    mqtt_send(c, 10, 2, body)
+    ub, why := mqtt_wait(c, 11, mqtt_ack_dl())
+    if why != "" { err = why  return }
+    if len(ub) < 2 || mqtt_pid_ok(ub, pid) == 0 { err = "protocol" }
+}
+
+// mqtt_publish sends a QoS 0 PUBLISH (at-most-once, no ack) -> err ("" sent).
+func mqtt_publish(c, topic, payload) (err) {
+    err = ""
+    mmaybe_ping(c)
+    body := mqtt_hx_i16(len(topic)) + mqtt_hx_str(topic) + to_hex(payload)
+    mqtt_send(c, 3, 0, body)
+}
+
+// mqtt_publish_qos1 sends a QoS 1 PUBLISH and waits for the PUBACK -> err
+// ("" on ack, else the transport/protocol reason).
+func mqtt_publish_qos1(c, topic, payload) (err) {
+    err = ""
+    mmaybe_ping(c)
+    pid := mqtt_next_id(c)
+    body := mqtt_hx_i16(len(topic)) + mqtt_hx_str(topic) + mqtt_hx_i16(pid) + to_hex(payload)
+    mqtt_send(c, 3, 2, body)
+    pb, why := mqtt_wait(c, 4, mqtt_ack_dl())
+    if why != "" { err = why  return }
+    if mqtt_pid_ok(pb, pid) == 0 { err = "protocol" }
+}
+
+// mqtt_ping sends PINGREQ now -> err (the PINGRESP is consumed silently by the
+// next mqtt_next/mqtt_wait). It doubles as the keepalive tick — mqtt_send
+// stamps the last-tx time, so a manual ping also defers the next auto one.
+func mqtt_ping(c) (err) {
+    err = ""
+    mqtt_send(c, 12, 0, "")
+}
+
+// mqtt_next returns the next inbound PUBLISH as (topic, payload bytes, err),
+// blocking up to timeout_ms (<=0 = forever). err is "" on a message; "timeout"
+// when nothing arrived in time (the usual watch-loop poll result), else
+// "eof"/"reset"/"error"/"protocol". PINGRESPs and stray acks are consumed and
+// skipped; messages stashed during earlier ack waits come back first.
+func mqtt_next(c, timeout_ms) (topic, payload, err) {
+    topic = ""
+    payload = bytes("")
+    err = ""
+    if len(c.inbox[0]) > 0 {
+        m := c.inbox[0][0]
+        c.inbox[0] = c.inbox[0][1:]
+        topic = m.topic
+        payload = m.payload
+        return
+    }
+    mmaybe_ping(c)
+    deadline := 0
+    if timeout_ms > 0 { deadline = now_ms() + timeout_ms }
+    while 1 == 1 {
+        typ, flags, body, why := mqtt_packet(c, deadline)
+        if why != "" {
+            socket_timeout(c.fd, 0)
+            err = why
+            return
+        }
+        if typ == 3 {
+            t, p, qos, pid := mqtt_parse_publish(flags, body)
+            if t == "" { continue }   // malformed PUBLISH (empty topic): drop it
+            if qos == 1 { mqtt_send(c, 4, 0, mqtt_hx_i16(pid)) }
+            socket_timeout(c.fd, 0)
+            topic = t
+            payload = p
+            return
+        }
+        // PINGRESP / stray ack / broker DISCONNECT: not a message, keep waiting
+        // (the deadline inside mqtt_fill bounds the next read).
+    }
+}
+
+// mqtt_close sends DISCONNECT and tears the conn down (TLS handles hang up the
+// SSL session AND close the underlying fd — don't close(c.fd) twice). Safe on a
+// failed-connect placeholder and idempotent — st[2] is the boxed closed flag.
+func mqtt_close(c) {
+    if c.up == 0 || c.st[2] == 1 { return }
+    c.st[2] = 1
+    mqtt_send(c, 14, 0, "")
+    close(c.fd)
+}
