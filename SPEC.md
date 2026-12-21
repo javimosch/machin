@@ -443,6 +443,7 @@ An invalid ERE pattern (a `regcomp` failure) is not an error — there's no erro
 | `ws_close` | `(int) -> int` | send close and tear down the connection |
 | `tls_server_ctx` | `(string, string) -> int` | load a cert+key (PEM files) → a server TLS context handle (0 on fail); for terminating HTTPS/TLS yourself, see `serve_tls` |
 | `tls_accept` | `(int, int) -> int` | `(ctx, fd)` — complete a server-side TLS handshake on an `accept()`'d fd → a tls handle (0 on fail) |
+| `tls_client_fd_ca` | `(int, string, string) -> int` | `(fd, hostname, ca_pem)` — like `tls_client_fd`, but verifies against only the given PEM CA(s) (private-CA LAN devices); never skips verification (0 on fail) |
 | `tls_client_fd` | `(int, string) -> int` | `(fd, hostname)` — the STARTTLS primitive: upgrade an already-connected, plaintext-negotiated fd to a verified TLS handle in place (0 on fail) |
 | `tls_read` | `(int) -> string` | read one chunk from a tls handle (blocks; `""` at EOF/error) |
 | `tls_read_bytes` | `(int) -> bytes` | read one chunk from a tls handle as raw bytes, NUL-safe |

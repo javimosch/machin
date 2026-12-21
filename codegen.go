@@ -7459,6 +7459,40 @@ static int64_t mfl_tls_client_fd(int64_t fd, const char* host) {
     return h;
 }
 
+/* tls_client_fd_ca (#889): like tls_client_fd, but verify the chain against ONLY
+   the caller-supplied PEM CA(s) (private-CA LAN devices) — the public bundle is
+   not consulted, and verification is never skipped. Name is checked against
+   CN/SAN. Does not close fd on failure. */
+static int64_t mfl_tls_client_fd_ca(int64_t fd, const char* host, const char* ca_pem) {
+    if (!ca_pem) return 0;
+    SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) return 0;
+    BIO* bio = BIO_new_mem_buf(ca_pem, -1);
+    X509_STORE* st = SSL_CTX_get_cert_store(ctx);
+    int n = 0;
+    if (bio && st) {
+        X509* x;
+        while ((x = PEM_read_bio_X509(bio, NULL, NULL, NULL)) != NULL) {
+            if (X509_STORE_add_cert(st, x) == 1) n++;
+            X509_free(x);
+        }
+    }
+    if (bio) BIO_free(bio);
+    if (n == 0) { SSL_CTX_free(ctx); return 0; }
+    SSL* ssl = SSL_new(ctx);
+    SSL_CTX_free(ctx);   /* ssl holds its own reference */
+    if (!ssl) return 0;
+    SSL_set_fd(ssl, (int)fd);
+    SSL_set_tlsext_host_name(ssl, host);
+    SSL_set1_host(ssl, host);
+    SSL_set_verify(ssl, SSL_VERIFY_PEER, NULL);
+    if (SSL_connect(ssl) != 1) { SSL_free(ssl); return 0; }
+    mfl_conn_tls_register();
+    int64_t h = mfl_tls_slot_alloc(ssl);
+    if (h == 0) { mfl_tls_hangup(ssl); return 0; }
+    return h;
+}
+
 /* tls_server_ctx/tls_accept: server-side TLS termination — serve_tls in
    framework/machweb.src is the MFL-side consumer. No client-cert verification
    (not mutual TLS) and one cert per ctx (no SNI multi-cert) — v1 scope. */
@@ -13720,6 +13754,9 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 	case "tls_client_fd":
 		g.usesTLS = true
 		return fmt.Sprintf("mfl_tls_client_fd(%s, %s)", args[0], args[1]), nil
+	case "tls_client_fd_ca":
+		g.usesTLS = true
+		return fmt.Sprintf("mfl_tls_client_fd_ca(%s, %s, %s)", args[0], args[1], args[2]), nil
 	case "tls_server_ctx":
 		g.usesTLS = true
 		return fmt.Sprintf("mfl_tls_server_ctx(%s, %s)", args[0], args[1]), nil
