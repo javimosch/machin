@@ -339,6 +339,33 @@ jobs:
           echo "sock_read, sock_shutdown and dial_timeout work on Windows"
 
 
+  # macOS arm64 smoke (#852). Informational: NOT in the gate's needs yet, so a
+  # macOS-only failure surfaces the gaps (OpenSSL discovery etc.) without
+  # blocking PRs. Promote into gate once the full suite is green here.
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: build the compiler
+        run: go build -o /tmp/machin .
+      - name: compile and run hello world natively
+        run: |
+          set -euo pipefail
+          printf 'func main() {\n    println("hello macos")\n}\n' > /tmp/hello.src
+          /tmp/machin encode /tmp/hello.src > /tmp/hello.mfl
+          out=$(/tmp/machin run /tmp/hello.mfl)
+          test "$out" = "hello macos"
+      # -linkmode=external: macOS 26's dyld aborts binaries without LC_UUID,
+      # which Go <=1.22's internal linker does not emit (golang/go#68678);
+      # linking through clang adds it.
+      - name: core tests
+        run: go test -count=1 -timeout 4m -run 'TestExamples|TestCheck|TestParse' -ldflags=-linkmode=external .
+
   # The required status check. always() matters: a job skipped because a
   # dependency failed would count as a PASSING required check.
   gate:
