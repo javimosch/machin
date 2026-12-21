@@ -57,7 +57,8 @@ func wsProg(t *testing.T, app string) *Program {
 //	key "dGhlIHNhbXBsZSBub25jZQ==" -> accept "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" (the RFC example)
 func TestWebSocketEchoRoundTrip(t *testing.T) {
 	app := fmt.Sprintf(`
-func serve_one(srv, handler) { conn := accept(srv)  machweb_handle(conn, handler) }
+var ws_done = make(chan int)
+func serve_one(srv, handler) { conn := accept(srv)  machweb_handle(conn, handler)  ws_done <- 1 }
 func echo(req) (res) {
     res = ws(req, func(c) {
         while 1 == 1 {
@@ -93,6 +94,8 @@ func main() {
     sleep(40)
     frame := read(c)
     close(c)
+    fin := <-ws_done
+    if fin != 1 { return }
     println("HS<" + hs + ">")
     println("FRAME<" + frame + ">")
 }`, freeLoopbackPort(t))
