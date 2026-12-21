@@ -585,6 +585,22 @@ func main() {
 EOF
 run "$T/h28.src"
 
+# h29 — proc_* streaming subprocess builtins (#880): six plain builtins (spawn,
+# write with a bytes arg, read_line, close_stdin, kill, wait) must emit
+# identically in both compilers.
+cat > "$T/h29.src" <<'EOF'
+func main() {
+    h := proc_spawn("cat")
+    w := proc_write(h, bytes("x"))
+    l := proc_read_line(h)
+    println(str(w) + "|" + l)
+    println(str(proc_close_stdin(h)))
+    println(str(proc_kill(h)))
+    println(str(proc_wait(h)))
+}
+EOF
+run "$T/h29.src"
+
 # SELF-APPLICATION: the MFL codegen emits byte-identical C for the compiler's OWN
 # source (checker + full codegen) — the fixpoint-adjacent milestone.
 $N "$MACHIN" encode selfhost/lex.src selfhost/parse.src selfhost/check.src \
