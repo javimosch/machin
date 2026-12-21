@@ -42,7 +42,7 @@ func note_feature(name) {
     if name == "sqlite_open" || name == "sqlite_close" || name == "sqlite_exec" || name == "sqlite_query" || name == "sqlite_errmsg" { g_uses_sqlite = 1 }
     if is_crypto_builtin(name) == 1 { g_uses_crypto = 1 }
     if name == "xeddsa_sign" || name == "xeddsa_verify" { g_uses_xeddsa = 1 }
-    if name == "https_get" || name == "https_post" || name == "http_get" || name == "http_request" { g_uses_tls = 1 }
+    if name == "https_get" || name == "https_post" || name == "http_get" || name == "http_request" || name == "tls_client_fd" || name == "tls_client_fd_ca" || name == "tls_client_fd_pin" || name == "tls_session_get" || name == "tls_session_reused" || name == "tls_client_fd_resume" || name == "tls_server_ctx" || name == "tls_accept" || name == "tls_read" || name == "tls_read_bytes" || name == "tls_write" || name == "tls_write_bytes" || name == "tls_close" { g_uses_tls = 1 }
     if name == "wss_open" || name == "wss_send" || name == "wss_recv" || name == "wss_send_bin" || name == "wss_recv_bin" || name == "wss_close" { g_uses_wss = 1 }
     if name == "ws_open" || name == "ws_send" || name == "ws_recv" || name == "ws_send_bin" || name == "ws_recv_bin" || name == "ws_close" { g_uses_ws = 1 }
 }
@@ -157,6 +157,19 @@ func builtin_cfn(name) (s) {
     if name == "ptr_bytes" { s = "mfl_ptr_bytes"  return s }
     if name == "poke_bytes" { s = "mfl_bytes_poke"  return s }
     if name == "dial" { s = "mfl_dial"  return s }
+    if name == "tls_client_fd" { s = "mfl_tls_client_fd"  return s }
+    if name == "tls_client_fd_ca" { s = "mfl_tls_client_fd_ca"  return s }
+    if name == "tls_client_fd_pin" { s = "mfl_tls_client_fd_pin"  return s }
+    if name == "tls_session_get" { s = "mfl_tls_session_get"  return s }
+    if name == "tls_session_reused" { s = "mfl_tls_session_reused"  return s }
+    if name == "tls_client_fd_resume" { s = "mfl_tls_client_fd_resume"  return s }
+    if name == "tls_server_ctx" { s = "mfl_tls_server_ctx"  return s }
+    if name == "tls_accept" { s = "mfl_tls_accept"  return s }
+    if name == "tls_read" { s = "mfl_tls_read_str"  return s }
+    if name == "tls_read_bytes" { s = "mfl_tls_read_bytes_h"  return s }
+    if name == "tls_write" { s = "mfl_tls_write_str"  return s }
+    if name == "tls_write_bytes" { s = "mfl_tls_write_bytes_h"  return s }
+    if name == "tls_close" { s = "mfl_tls_close_h"  return s }
     if name == "listen" { s = "mfl_listen"  return s }
     if name == "listen_on" { s = "mfl_listen_on"  return s }
     if name == "accept" { s = "mfl_accept"  return s }
