@@ -504,6 +504,7 @@ func machinGuide() guideCatalog {
 			{"ws_close", "(int) -> int", "send close and tear down a ws:// connection", "ws"},
 			{"tls_server_ctx", "(string, string) -> int", "load a cert+key (PEM files) -> a server TLS context handle (0 on fail) — for terminating HTTPS/TLS yourself (no reverse proxy). See serve_tls in framework/machweb.src", "tls"},
 			{"tls_accept", "(int, int) -> int", "(ctx, fd) — complete a server-side TLS handshake on an accept()'d fd -> a tls handle (0 on fail)", "tls"},
+			{"tls_client_fd_ca", "(int, string, string) -> int", "(fd, hostname, ca_pem) — like tls_client_fd but verifies ONLY against the given PEM CA(s) and checks the name against CN/SAN: for LAN devices with a private CA (printers, NAS, MQTT brokers). Never skips verification; 0 on fail, fd not closed", "tls"},
 			{"tls_client_fd", "(int, string) -> int", "(fd, hostname) — the STARTTLS primitive: upgrade an already-connected, plaintext-negotiated fd to a verified TLS handle in place (0 on fail) — e.g. SMTP: dial, EHLO/STARTTLS in plaintext, then upgrade", "tls"},
 			{"tls_read", "(int) -> string", "read one chunk from a tls handle (blocks; \"\" at EOF/error) — mirrors read(fd)", "tls"},
 			{"tls_read_bytes", "(int) -> bytes", "read one chunk from a tls handle as raw bytes, NUL-safe — mirrors read_bytes(fd)", "tls"},
