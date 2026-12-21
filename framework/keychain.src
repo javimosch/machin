@@ -1,0 +1,39 @@
+// keychain.src — macOS Keychain / secret-store access for MFL (issue #859),
+// a thin wrapper over the `security` CLI (generic passwords). No FFI, no
+// frameworks to link; works wherever /usr/bin/security exists (macOS).
+//
+//   machin encode framework/keychain.src yourapp.src > app.mfl
+//
+//   kc_set("myapp", "alice", "s3cret")      // true on success (-U: update)
+//   v := kc_get("myapp", "alice")           // "" if missing / not allowed
+//   kc_has("myapp", "alice")                // bool
+//   kc_delete("myapp", "alice")             // true if an item was removed
+//
+// Caveat: `security add-generic-password -w` takes the secret as an argv
+// element, so it is briefly visible to other local users via `ps`. For
+// stronger isolation use a C-ABI shim over SecItem (docs/LANGUAGE.md).
+
+func kc_quote(s) {
+	return "'" + replace(s, "'", "'\\''") + "'"
+}
+
+func kc_set(service, account, secret) {
+	code, out, err := exec("security add-generic-password -U -s " + kc_quote(service) + " -a " + kc_quote(account) + " -w " + kc_quote(secret))
+	return code == 0
+}
+
+func kc_get(service, account) {
+	code, out, err := exec("security find-generic-password -s " + kc_quote(service) + " -a " + kc_quote(account) + " -w")
+	if code != 0 { return "" }
+	return trim(out)
+}
+
+func kc_has(service, account) {
+	code, out, err := exec("security find-generic-password -s " + kc_quote(service) + " -a " + kc_quote(account))
+	return code == 0
+}
+
+func kc_delete(service, account) {
+	code, out, err := exec("security delete-generic-password -s " + kc_quote(service) + " -a " + kc_quote(account))
+	return code == 0
+}
