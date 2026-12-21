@@ -1,0 +1,1 @@
+func main(){held:=listen(19770)fd,why:=listen_err(19770)println("taken port ->",fd,why)ok,why2:=listen_err(0)println("ephemeral ->",ok>=0,why2)if ok>=0{close(ok)}close(held)}
