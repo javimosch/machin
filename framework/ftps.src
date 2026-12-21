@@ -1,13 +1,26 @@
-// ftps.src — a minimal explicit-TLS FTPS client (RFC 4217) whose data connections resume
-// the control connection's TLS session, as servers with require_ssl_reuse=YES demand.
+// ftps.src — a pure-MFL FTPS client (RFC 4217) in both flavors — explicit
+// (AUTH TLS, ftps_connect) and implicit (TLS from byte 0, port 990,
+// ftps_connect_implicit) — whose data connections resume the control
+// connection's TLS session, as servers with require_ssl_reuse=YES demand
+// (vsftpd, Bambu Lab printers on :990, many NAS boxes).
 //
-//   f, err := ftps_connect(host, port, ca_pem, user, pass)   // err "" on success
-//   data, err := ftps_retr(f, path)                          // download a file
-//   err := ftps_stor(f, path, data)                          // upload a file
+//   f, err := ftps_connect(host, port, ca_pem, user, pass)          // explicit FTPS
+//   f, err := ftps_connect_implicit(host, 990, ca_pem, user, pass)  // implicit FTPS
+//   data, err := ftps_retr(f, path)      // download a file
+//   text, err := ftps_list(f, path)      // LIST output
+//   text, err := ftps_mlsd(f, path)      // MLSD facts lines
+//   err := ftps_stor(f, path, data)      // upload a file
+//   err := ftps_dele(f, path)
+//   size, err := ftps_size(f, path)
+//   err := ftps_cwd(f, path)
+//   dir, err := ftps_pwd(f)
 //   ftps_close(f)
 //
 // ca_pem "" verifies against the public CA bundle, else only the given PEM CA(s).
 // Passive mode only (EPSV, falling back to PASV); the data host is the control host.
+// Path arguments go on the wire verbatim after the command verb — FTP takes the
+// rest of the line as the pathname, so "/SD Card/x" with spaces is fine — but a
+// path containing CR or LF is refused (it would inject commands).
 
 type Ftps struct {
     tls  int
@@ -70,7 +83,28 @@ func ftps_cmd(f, c) (code, text) {
     code, text = ftps_reply(f)
 }
 
-// ftps_connect dials, upgrades with AUTH TLS, then logs in with PBSZ 0 / PROT P.
+// ftps_login is the post-handshake sequence both flavors share: USER/PASS
+// (USER may answer 230 directly when no password is needed), then PBSZ 0
+// (required before PROT on explicit FTPS), PROT P (the DATA channel goes TLS
+// too), TYPE I (binary-safe transfers). The caller captures f.sess itself —
+// Ftps is passed by value, so a write to f.sess here would land on a copy.
+func ftps_login(f, user, pass) (err) {
+    err = ""
+    code, text := ftps_cmd(f, "USER " + user)
+    if code == 331 {
+        code, text = ftps_cmd(f, "PASS " + pass)
+    }
+    if code != 230 { err = "login: " + text return }
+    code, text = ftps_cmd(f, "PBSZ 0")
+    if code != 200 { err = "PBSZ: " + text return }
+    code, text = ftps_cmd(f, "PROT P")
+    if code != 200 { err = "PROT P: " + text return }
+    code, text = ftps_cmd(f, "TYPE I")
+    if code != 200 { err = "TYPE I: " + text return }
+}
+
+// ftps_connect is EXPLICIT FTPS (RFC 4217 AUTH TLS): dial plaintext, 220
+// greeting, AUTH TLS -> 234, tls_client_fd(_ca) in place, then login.
 func ftps_connect(host, port, ca_pem, user, pass) (f, err) {
     fd := dial(host, port)
     f = Ftps{tls: 0, host: host, ca: ca_pem, sess: "", buf: []bytes{bytes("")}}
@@ -98,19 +132,32 @@ func ftps_connect(host, port, ca_pem, user, pass) (f, err) {
     if ca_pem == "" { h = tls_client_fd(fd, host) } else { h = tls_client_fd_ca(fd, host, ca_pem) }
     if h == 0 { close(fd) err = "TLS handshake failed" return }
     f.tls = h
-    code, text := ftps_cmd(f, "USER " + user)
-    if code == 331 {
-        code, text = ftps_cmd(f, "PASS " + pass)
+    err = ftps_login(f, user, pass)
+    if err == "" {
+        // the control channel's session, for the data connections to resume
+        f.sess = tls_session_get(f.tls)
     }
-    if code != 230 { err = "login: " + text return }
-    code, text = ftps_cmd(f, "PBSZ 0")
-    if code != 200 { err = "PBSZ: " + text return }
-    code, text = ftps_cmd(f, "PROT P")
-    if code != 200 { err = "PROT P: " + text return }
-    code, text = ftps_cmd(f, "TYPE I")
-    if code != 200 { err = "TYPE I: " + text return }
-    // the control channel's session, for the data connections to resume
-    f.sess = tls_session_get(h)
+}
+
+// ftps_connect_implicit is IMPLICIT FTPS: dial, upgrade to TLS immediately —
+// the 220 greeting only exists inside TLS (the Bambu Lab :990 case) — then the
+// same login sequence.
+func ftps_connect_implicit(host, port, ca_pem, user, pass) (f, err) {
+    fd := dial(host, port)
+    f = Ftps{tls: 0, host: host, ca: ca_pem, sess: "", buf: []bytes{bytes("")}}
+    err = ""
+    if fd < 0 { err = "dial failed" return }
+    h := 0
+    if ca_pem == "" { h = tls_client_fd(fd, host) } else { h = tls_client_fd_ca(fd, host, ca_pem) }
+    if h == 0 { close(fd) err = "TLS handshake failed" return }
+    f.tls = h
+    code, text := ftps_reply(f)
+    if code != 220 { err = "greeting: " + text ftps_close(f) return }
+    err = ftps_login(f, user, pass)
+    if err == "" {
+        // the control channel's session, for the data connections to resume
+        f.sess = tls_session_get(f.tls)
+    }
 }
 
 // ftps_pasv_port extracts the data port from a 227 (a,b,c,d,p1,p2) or 229 (|||port|) reply.
@@ -149,14 +196,18 @@ func ftps_data(f) (h, err) {
     h = fd
 }
 
-// ftps_retr downloads path -> (data, err).
-func ftps_retr(f, path) (data, err) {
+// ftps_xfer runs one download command ("LIST /x", "MLSD /x", "RETR /x"): opens
+// the data conn, sends the command, reads the preliminary 1xx reply, resumes
+// the control session on the data conn, streams it to EOF, then reads the
+// final reply -> (data, err).
+func ftps_xfer(f, cmd) (data, err) {
     data = bytes("")
-    fd, err := ftps_data(f)
-    if err != "" { return }
-    code, text := ftps_cmd(f, "RETR " + path)
+    err = ""
+    fd, e := ftps_data(f)
+    if e != "" { err = e return }
+    code, text := ftps_cmd(f, cmd)
     if code != 150 {
-        if code != 125 { close(fd) err = "RETR: " + text return }
+        if code != 125 { close(fd) err = cmd + ": " + text return }
     }
     dh := tls_client_fd_resume(fd, f.host, f.ca, f.sess)
     if dh == 0 { close(fd) err = "data TLS handshake failed" return }
@@ -167,16 +218,18 @@ func ftps_retr(f, path) (data, err) {
     }
     tls_close(dh)
     code, text = ftps_reply(f)
-    if code != 226 { err = "transfer: " + text }
+    if code < 200 || code >= 300 { err = "transfer: " + text }
 }
 
-// ftps_stor uploads data to path -> err.
-func ftps_stor(f, path, data) (err) {
+// ftps_xfer_send is ftps_xfer for uploads: writes data to the resumed data
+// conn instead of reading it.
+func ftps_xfer_send(f, cmd, data) (err) {
+    err = ""
     fd, e := ftps_data(f)
     if e != "" { err = e return }
-    code, text := ftps_cmd(f, "STOR " + path)
+    code, text := ftps_cmd(f, cmd)
     if code != 150 {
-        if code != 125 { close(fd) err = "STOR: " + text return }
+        if code != 125 { close(fd) err = cmd + ": " + text return }
     }
     dh := tls_client_fd_resume(fd, f.host, f.ca, f.sess)
     if dh == 0 { close(fd) err = "data TLS handshake failed" return }
@@ -187,8 +240,106 @@ func ftps_stor(f, path, data) (err) {
     sleep(100)
     tls_close(dh)
     code, text = ftps_reply(f)
+    if code < 200 || code >= 300 { err = "transfer: " + text }
+}
+
+// ftps_badpath refuses a path that could smuggle extra commands onto the wire.
+func ftps_badpath(path) (bad) {
+    bad = 0
+    if index(path, "\r") >= 0 || index(path, "\n") >= 0 { bad = 1 }
+}
+
+// ftps_retr downloads path -> (data, err).
+func ftps_retr(f, path) (data, err) {
+    data = bytes("")
     err = ""
-    if code != 226 { err = "transfer: " + text }
+    if ftps_badpath(path) == 1 { err = "bad path" return }
+    data, err = ftps_xfer(f, "RETR " + path)
+}
+
+// ftps_list -> (text, err): LIST path raw output ("" lists the cwd).
+func ftps_list(f, path) (text, err) {
+    text = ""
+    err = ""
+    if ftps_badpath(path) == 1 { err = "bad path" return }
+    cmd := "LIST"
+    if path != "" { cmd = cmd + " " + path }
+    b, e := ftps_xfer(f, cmd)
+    if e != "" { err = e return }
+    text = bytes_str(b)
+}
+
+// ftps_mlsd -> (text, err): MLSD path raw facts lines — one "type size modify
+// name" set per entry, facts space-separated; parse in the caller, or use
+// ftps_list for the classic long format.
+func ftps_mlsd(f, path) (text, err) {
+    text = ""
+    err = ""
+    if ftps_badpath(path) == 1 { err = "bad path" return }
+    cmd := "MLSD"
+    if path != "" { cmd = cmd + " " + path }
+    b, e := ftps_xfer(f, cmd)
+    if e != "" { err = e return }
+    text = bytes_str(b)
+}
+
+// ftps_stor uploads data to path -> err.
+func ftps_stor(f, path, data) (err) {
+    err = ""
+    if ftps_badpath(path) == 1 { err = "bad path" return }
+    err = ftps_xfer_send(f, "STOR " + path, data)
+}
+
+// ftps_dele -> err: DELE path.
+func ftps_dele(f, path) (err) {
+    err = ""
+    if ftps_badpath(path) == 1 { err = "bad path" return }
+    code, text := ftps_cmd(f, "DELE " + path)
+    if code < 200 || code >= 300 { err = "DELE: " + text }
+}
+
+// ftps_size -> (size, err): SIZE path; size is -1 on any failure.
+func ftps_size(f, path) (size, err) {
+    size = -1
+    err = ""
+    if ftps_badpath(path) == 1 { err = "bad path" return }
+    code, text := ftps_cmd(f, "SIZE " + path)
+    if code != 213 { err = "SIZE: " + text return }
+    rest := substr(text, 4, len(text))
+    n := 0
+    i := 0
+    saw := 0
+    while i < len(rest) {
+        ch := charat(rest, i)
+        d := index("0123456789", ch)
+        if d < 0 { break }
+        n = n * 10 + d
+        saw = 1
+        i = i + 1
+    }
+    if saw == 0 { err = "SIZE: " + text return }
+    size = n
+}
+
+// ftps_cwd -> err: CWD path (250 on success).
+func ftps_cwd(f, path) (err) {
+    err = ""
+    if ftps_badpath(path) == 1 { err = "bad path" return }
+    code, text := ftps_cmd(f, "CWD " + path)
+    if code < 200 || code >= 300 { err = "CWD: " + text }
+}
+
+// ftps_pwd -> (dir, err): PWD; dir is the path inside the 257 "..." quotes.
+func ftps_pwd(f) (dir, err) {
+    dir = ""
+    err = ""
+    code, text := ftps_cmd(f, "PWD")
+    if code != 257 { err = "PWD: " + text return }
+    lb := index(text, "\"")
+    if lb < 0 { err = "PWD: " + text return }
+    rb := index(substr(text, lb + 1, len(text)), "\"")
+    if rb < 0 { err = "PWD: " + text return }
+    dir = substr(text, lb + 1, lb + 1 + rb)
 }
 
 func ftps_close(f) {

@@ -7445,7 +7445,20 @@ static void mfl_tls_hangup(SSL* ssl) {
     if (!ssl) return;
     int fd = SSL_get_fd(ssl);
     SSL_shutdown(ssl);
-    if (fd >= 0) MFL_CLOSESOCK(fd);
+    if (fd >= 0) {
+        /* drain already-arrived inbound records (TLS1.3 session tickets the app
+           never read, the peer's close_notify) while non-blocking: an abrupt
+           close() with unread receive data sends RST, and the peer then
+           DISCARDS bytes it already received — e.g. an FTPS STOR upload whose
+           data conn is closed right after writing (#891). Anything still in
+           flight is a lost race either way; this removes the deterministic one. */
+        if (mfl_sock_blocking(fd, 0) == 0) {
+            char drain[16384];
+            while (SSL_read(ssl, drain, (int)sizeof(drain)) > 0) {}
+            mfl_sock_blocking(fd, 1);
+        }
+        MFL_CLOSESOCK(fd);
+    }
     SSL_free(ssl);
 }
 

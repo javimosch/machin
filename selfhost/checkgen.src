@@ -1216,6 +1216,16 @@ func bspec(name) (s) {
     // net / io
     if name == "listen" || name == "accept" || name == "raw_mode" { s = "i>i"  return s }
     if name == "dial" || name == "listen_on" { s = "si>i"  return s }
+    // TLS connections (#824, #889, #891) — all single-return arg-forwards
+    if name == "tls_client_fd" || name == "tls_client_fd_pin" || name == "tls_write" { s = "is>i"  return s }
+    if name == "tls_client_fd_ca" { s = "iss>i"  return s }
+    if name == "tls_session_get" || name == "tls_read" { s = "i>s"  return s }
+    if name == "tls_client_fd_resume" { s = "isss>i"  return s }
+    if name == "tls_session_reused" || name == "tls_close" { s = "i>i"  return s }
+    if name == "tls_server_ctx" { s = "ss>i"  return s }
+    if name == "tls_accept" { s = "ii>i"  return s }
+    if name == "tls_read_bytes" { s = "i>y"  return s }
+    if name == "tls_write_bytes" { s = "iy>i"  return s }
     if name == "peer_addr" { s = "i>s"  return s }
     if name == "socket_timeout" { s = "ii>i"  return s }
     if name == "sock_shutdown" { s = "is>i"  return s }
