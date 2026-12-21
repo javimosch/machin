@@ -2138,6 +2138,8 @@ func (c *Checker) multiRetBuiltin(name string) (args []int, rets []int, ok bool)
 		return []int{c.cInt}, []int{c.cBytes, c.cString}, true
 	case "dial_timeout":
 		return []int{c.cString, c.cInt, c.cInt}, []int{c.cInt, c.cString}, true
+	case "listen_on_err":
+		return []int{c.cString, c.cInt}, []int{c.cInt, c.cString}, true
 	case "udp_recvfrom":
 		return []int{c.cInt}, []int{c.cBytes, c.cString, c.cInt}, true
 	case "rsa_generate":
@@ -3635,6 +3637,8 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		return 0, fmt.Errorf("http_get returns 3 values; use: status, body, err := http_get(url)")
 	case "sock_read":
 		return 0, fmt.Errorf("sock_read returns 2 values; use: data, err := sock_read(fd)")
+	case "listen_on_err":
+		return 0, fmt.Errorf("listen_on_err returns 2 values; use: fd, err := listen_on_err(host, port)")
 	case "dial_timeout":
 		return 0, fmt.Errorf("dial_timeout returns 2 values; use: fd, err := dial_timeout(host, port, ms)")
 	case "udp_recvfrom":

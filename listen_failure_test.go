@@ -72,3 +72,28 @@ func main() {
 		t.Fatalf("the error should name the cause; got: %v\noutput:\n%s", err, out)
 	}
 }
+
+// listen_on_err hands back the failure reason and prints nothing to stderr (#807).
+func TestListenOnErrReturnsReason(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("no loopback available: %v", err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	out, err := RunCaptured(progFromSrc(t, fmt.Sprintf(`
+func main() {
+    fd, why := listen_on_err("127.0.0.1", %d)
+    println(fd)
+    println(why)
+    fd2, why2 := listen_on_err("127.0.0.1", 0)
+    if fd2 >= 0 { println("ok:" + why2)  close(fd2) }
+}`, port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "-1\n") || !strings.Contains(strings.ToLower(out), "in use") || !strings.Contains(out, "ok:\n") {
+		t.Fatalf("unexpected output:\n%s", out)
+	}
+}
