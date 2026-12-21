@@ -7493,6 +7493,45 @@ static int64_t mfl_tls_client_fd_ca(int64_t fd, const char* host, const char* ca
     return h;
 }
 
+/* tls_client_fd_pin (#889): accept exactly the leaf certificate whose SHA-256
+   (of the DER) equals sha256_hex (case-insensitive, ':' separators allowed).
+   The chain/name are not checked — the pin IS the trust anchor — but a
+   mismatching or absent certificate always fails. Does not close fd on failure. */
+static int64_t mfl_tls_client_fd_pin(int64_t fd, const char* pin) {
+    if (!pin) return 0;
+    char want[65]; int n = 0;
+    for (const char* p = pin; *p; p++) {
+        if (*p == ':' || *p == ' ') continue;
+        if (n >= 64) return 0;
+        want[n++] = (char)((*p >= 'A' && *p <= 'F') ? *p + 32 : *p);
+    }
+    if (n != 64) return 0;
+    want[n] = 0;
+    SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) return 0;
+    SSL* ssl = SSL_new(ctx);
+    SSL_CTX_free(ctx);
+    if (!ssl) return 0;
+    SSL_set_fd(ssl, (int)fd);
+    SSL_set_verify(ssl, SSL_VERIFY_NONE, NULL);
+    if (SSL_connect(ssl) != 1) { SSL_free(ssl); return 0; }
+    X509* cert = SSL_get1_peer_certificate(ssl);
+    if (!cert) { SSL_free(ssl); return 0; }
+    unsigned char md[32]; unsigned int mdl = 0;
+    int ok = X509_digest(cert, EVP_sha256(), md, &mdl) == 1 && mdl == 32;
+    X509_free(cert);
+    if (ok) {
+        char got[65];
+        for (int i = 0; i < 32; i++) snprintf(got + 2*i, 3, "%02x", md[i]);
+        ok = strcmp(got, want) == 0;
+    }
+    if (!ok) { SSL_free(ssl); return 0; }
+    mfl_conn_tls_register();
+    int64_t h = mfl_tls_slot_alloc(ssl);
+    if (h == 0) { mfl_tls_hangup(ssl); return 0; }
+    return h;
+}
+
 /* tls_server_ctx/tls_accept: server-side TLS termination — serve_tls in
    framework/machweb.src is the MFL-side consumer. No client-cert verification
    (not mutual TLS) and one cert per ctx (no SNI multi-cert) — v1 scope. */
@@ -13757,6 +13796,9 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 	case "tls_client_fd_ca":
 		g.usesTLS = true
 		return fmt.Sprintf("mfl_tls_client_fd_ca(%s, %s, %s)", args[0], args[1], args[2]), nil
+	case "tls_client_fd_pin":
+		g.usesTLS = true
+		return fmt.Sprintf("mfl_tls_client_fd_pin(%s, %s)", args[0], args[1]), nil
 	case "tls_server_ctx":
 		g.usesTLS = true
 		return fmt.Sprintf("mfl_tls_server_ctx(%s, %s)", args[0], args[1]), nil

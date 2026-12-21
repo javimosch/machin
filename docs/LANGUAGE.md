@@ -544,6 +544,7 @@ first := users[0]                                // value copy
 | `tls_server_ctx(cert, key)` | load a cert+key (PEM files) → a server TLS context handle (`0` on fail) — for terminating HTTPS/TLS yourself |
 | `tls_accept(ctx, fd)`       | complete a server-side TLS handshake on an accepted `fd` → a tls handle (`0` on fail) |
 | `tls_client_fd_ca(fd, hostname, ca_pem)` | like `tls_client_fd`, but trust only the supplied PEM CA(s) — LAN devices with a private CA |
+| `tls_client_fd_pin(fd, sha256_hex)` | accept only the leaf cert whose DER SHA-256 matches — pinning for LAN devices |
 | `tls_client_fd(fd, hostname)` | upgrade an already-connected, plaintext fd to a verified TLS handle in place (STARTTLS) |
 | `tls_read(h)` / `tls_write(h, s)` | read from / write to a tls handle — mirror `read`/`write` |
 | `tls_read_bytes(h)` / `tls_write_bytes(h, b)` | NUL-safe binary read/write on a tls handle |

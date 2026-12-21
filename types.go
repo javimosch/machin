@@ -3791,6 +3791,13 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		c.addPair(argSlots[1], c.cString)
 		c.addPair(argSlots[2], c.cString)
 		return c.cInt, nil
+	case "tls_client_fd_pin":
+		if len(argSlots) != 2 {
+			return 0, fmt.Errorf("tls_client_fd_pin: 2 args (fd int, sha256_hex string)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		c.addPair(argSlots[1], c.cString)
+		return c.cInt, nil
 	case "tls_server_ctx":
 		if len(argSlots) != 2 {
 			return 0, fmt.Errorf("tls_server_ctx: 2 args (certfile, keyfile — both string)")
