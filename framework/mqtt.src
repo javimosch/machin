@@ -1,0 +1,210 @@
+// mqtt.src — a minimal pure-MFL MQTT 3.1.1 client (QoS 0/1) over an fd from dial().
+// For IoT / LAN devices and brokers (Home Assistant, Zigbee2MQTT, Tasmota, printers).
+//
+//     fd := dial("127.0.0.1", 1883)
+//     c, rc := mqtt_connect(fd, "my-client", "", "", 60)   // rc 0 = accepted, >0 = CONNACK
+//                                                         // refusal code, -1 = no CONNACK
+//     mqtt_subscribe(c, "sensors/#", 1)                    // -> SUBACK granted QoS, -1 on failure
+//     mqtt_publish(c, "cmd/led", bytes("on"))              // QoS 0
+//     mqtt_publish1(c, "cmd/led", bytes("on"), 7)          // QoS 1 (packet id 7), waits for PUBACK
+//     topic, payload, err := mqtt_next(c)                  // err "" = a message; "timeout"/"eof"
+//     mqtt_ping(c)  mqtt_disconnect(c)
+//
+// Payloads are bytes (NUL-safe). Set a read timeout with socket_timeout(fd, ms) so
+// mqtt_next returns err "timeout" instead of blocking. Incoming QoS 1 messages are
+// acknowledged automatically. For TLS (port 8883) the caller supplies the byte stream;
+// this client speaks over a plain fd.
+
+type MqttConn struct { fd int  buf []bytes }
+
+func mq_hexd(n) (s) {
+    s = substr("0123456789abcdef", n, n + 1)
+}
+
+func mq_u8(n) (b) {
+    b = from_hex(mq_hexd((n / 16) % 16) + mq_hexd(n % 16))
+}
+
+func mq_u16(n) (b) {
+    b = bytes_concat(mq_u8((n / 256) % 256), mq_u8(n % 256))
+}
+
+// a length-prefixed UTF-8 string field
+func mq_field(s) (b) {
+    v := bytes(s)
+    b = bytes_concat(mq_u16(len(v)), v)
+}
+
+// the "remaining length" varint (up to 4 bytes)
+func mq_varlen(n) (b) {
+    b = bytes("")
+    x := n
+    i := 0
+    while i < 4 {
+        d := x % 128
+        x = x / 128
+        if x > 0 { d = d + 128 }
+        b = bytes_concat(b, mq_u8(d))
+        if x == 0 { return }
+        i = i + 1
+    }
+}
+
+func mq_packet(first, body) (b) {
+    b = bytes_concat(bytes_concat(mq_u8(first), mq_varlen(len(body))), body)
+}
+
+// ensure at least `need` bytes are buffered; "" ok, else why (eof / timeout / ...)
+func mq_fill(c, need) (why) {
+    why = ""
+    while len(c.buf[0]) < need {
+        chunk, w := sock_read(c.fd)
+        if len(chunk) == 0 {
+            why = w
+            if why == "" { why = "eof" }
+            return
+        }
+        c.buf[0] = bytes_concat(c.buf[0], chunk)
+    }
+}
+
+// read one packet -> (first byte, body, why). first = -1 when why != "".
+func mq_read(c) (first, body, why) {
+    first = 0 - 1
+    body = bytes("")
+    why = mq_fill(c, 2)
+    if why != "" { return }
+    // parse the varint without consuming until the whole packet is here
+    n := 0
+    mul := 1
+    i := 1
+    while 1 == 1 {
+        why = mq_fill(c, i + 1)
+        if why != "" { return }
+        d := byte_at(c.buf[0], i)
+        n = n + (d % 128) * mul
+        i = i + 1
+        if d < 128 { break }
+        mul = mul * 128
+        if mul > 2097152 { why = "bad length"  return }
+    }
+    why = mq_fill(c, i + n)
+    if why != "" { return }
+    first = byte_at(c.buf[0], 0)
+    body = bytes_sub(c.buf[0], i, i + n)
+    c.buf[0] = bytes_sub(c.buf[0], i + n, len(c.buf[0]))
+}
+
+func mqtt_attach(fd) (c) {
+    bx := []bytes{}
+    bx = append(bx, bytes(""))
+    c = MqttConn{fd: fd, buf: bx}
+}
+
+// CONNECT -> (conn, rc). rc 0 = accepted; 1..5 = the broker's refusal code; -1 = no CONNACK.
+func mqtt_connect(fd, client_id, user, pass, keepalive) (c, rc) {
+    c = mqtt_attach(fd)
+    flags := 2
+    if user != "" { flags = flags + 128 }
+    if user != "" && pass != "" { flags = flags + 64 }
+    body := bytes_concat(mq_field("MQTT"), mq_u8(4))
+    body = bytes_concat(body, mq_u8(flags))
+    body = bytes_concat(body, mq_u16(keepalive))
+    body = bytes_concat(body, mq_field(client_id))
+    if user != "" { body = bytes_concat(body, mq_field(user)) }
+    if user != "" && pass != "" { body = bytes_concat(body, mq_field(pass)) }
+    write_bytes(fd, mq_packet(16, body))
+    rc = 0 - 1
+    first, rb, why := mq_read(c)
+    if why != "" { return }
+    if first != 32 || len(rb) != 2 { return }
+    rc = byte_at(rb, 1)
+}
+
+// SUBSCRIBE one topic filter -> granted QoS (0..2), or -1 on refusal / failure.
+func mqtt_subscribe(c, topic, qos) (granted) {
+    granted = 0 - 1
+    body := bytes_concat(mq_u16(1), mq_field(topic))
+    body = bytes_concat(body, mq_u8(qos))
+    write_bytes(c.fd, mq_packet(130, body))
+    i := 0
+    while i < 64 {
+        first, rb, why := mq_read(c)
+        if why != "" { return }
+        if first == 144 && len(rb) >= 3 {
+            g := byte_at(rb, 2)
+            if g <= 2 { granted = g }
+            return
+        }
+        i = i + 1
+    }
+}
+
+func mqtt_unsubscribe(c, topic) (ok) {
+    ok = 0
+    body := bytes_concat(mq_u16(2), mq_field(topic))
+    write_bytes(c.fd, mq_packet(162, body))
+    i := 0
+    while i < 64 {
+        first, rb, why := mq_read(c)
+        if why != "" { return }
+        if first == 176 { ok = 1  return }
+        i = i + 1
+    }
+}
+
+// PUBLISH at QoS 0 (fire and forget) -> bytes written, <0 on error
+func mqtt_publish(c, topic, payload) (n) {
+    body := bytes_concat(mq_field(topic), payload)
+    n = write_bytes(c.fd, mq_packet(48, body))
+}
+
+// PUBLISH at QoS 1 with packet id `id` (1..65535); waits for the PUBACK -> 1 acked, 0 not
+func mqtt_publish1(c, topic, payload, id) (ok) {
+    ok = 0
+    body := bytes_concat(bytes_concat(mq_field(topic), mq_u16(id)), payload)
+    write_bytes(c.fd, mq_packet(50, body))
+    i := 0
+    while i < 64 {
+        first, rb, why := mq_read(c)
+        if why != "" { return }
+        if first == 64 && len(rb) == 2 && byte_at(rb, 0) * 256 + byte_at(rb, 1) == id { ok = 1  return }
+        i = i + 1
+    }
+}
+
+// next incoming PUBLISH -> (topic, payload, err). err "" = a message; otherwise why there
+// is none ("timeout" / "eof" / ...). QoS 1 messages are PUBACKed; other packets are skipped.
+func mqtt_next(c) (topic, payload, err) {
+    topic = ""
+    payload = bytes("")
+    while 1 == 1 {
+        first, rb, why := mq_read(c)
+        if why != "" { err = why  return }
+        if first >= 48 && first < 64 && len(rb) >= 2 {
+            tl := byte_at(rb, 0) * 256 + byte_at(rb, 1)
+            if len(rb) < 2 + tl { err = "malformed"  return }
+            topic = bytes_str(bytes_sub(rb, 2, 2 + tl))
+            at := 2 + tl
+            qos := (first / 2) % 4
+            if qos > 0 {
+                if len(rb) < at + 2 { err = "malformed"  return }
+                write_bytes(c.fd, mq_packet(64, bytes_sub(rb, at, at + 2)))
+                at = at + 2
+            }
+            payload = bytes_sub(rb, at, len(rb))
+            err = ""
+            return
+        }
+    }
+}
+
+// PINGREQ (keep-alive); call it more often than the keepalive passed to mqtt_connect
+func mqtt_ping(c) (n) {
+    n = write_bytes(c.fd, mq_packet(192, bytes("")))
+}
+
+func mqtt_disconnect(c) {
+    write_bytes(c.fd, mq_packet(224, bytes("")))
+    close(c.fd)
+}
