@@ -7296,6 +7296,7 @@ const tlsCoreRuntime = `#include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/rand.h>
 #include <openssl/pem.h>
+#include <openssl/sha.h>
 #include <openssl/x509.h>
 #ifdef _WIN32
 /* mingw-w64 lacks the GNU strcasestr the HTTP header parsing below uses; provide
@@ -7366,6 +7367,42 @@ static int64_t mfl_tls_slot_alloc(SSL* ssl) {
 
 static void mfl_conn_tls_register(void);
 
+/* TLS handshake failure taxonomy for tls_error (#889): the client builtins
+   record WHY they refused — "" on success, else one of "ca" (the supplied CA
+   PEM held no usable certificate), "name" (hostname/CN-SAN mismatch),
+   "chain" (no path to a trusted root), "expired", "pin" (leaf SHA-256 did not
+   match the pin) or "tls" (anything else: protocol, EOF, memory). */
+static pthread_mutex_t mfl_tls_err_mu = PTHREAD_MUTEX_INITIALIZER;
+static char mfl_tls_lasterr[40] = "";
+static void mfl_tls_set_err(const char* e) {
+    pthread_mutex_lock(&mfl_tls_err_mu);
+    snprintf(mfl_tls_lasterr, sizeof(mfl_tls_lasterr), "%s", mfl_s(e));
+    pthread_mutex_unlock(&mfl_tls_err_mu);
+}
+/* X509_verify_cert's result -> the tls_error word. Anything unlisted is a
+   trust-chain problem, which is what "chain" means to the caller. */
+static const char* mfl_tls_verify_errstr(long v) {
+    switch (v) {
+    case X509_V_ERR_CERT_HAS_EXPIRED:
+    case X509_V_ERR_CERT_NOT_YET_VALID:
+    case X509_V_ERR_ERROR_IN_CERT_NOT_BEFORE_FIELD:
+    case X509_V_ERR_ERROR_IN_CERT_NOT_AFTER_FIELD:
+        return "expired";
+    case X509_V_ERR_HOSTNAME_MISMATCH:
+        return "name";
+    default:
+        return "chain";
+    }
+}
+/* leaf-certificate accessor: SSL_get_peer_certificate is a deprecated alias
+   for SSL_get1_peer_certificate on OpenSSL 3 — both return a new reference
+   the caller must X509_free. */
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+#define MFL_SSL_PEER_CERT(ssl) SSL_get1_peer_certificate(ssl)
+#else
+#define MFL_SSL_PEER_CERT(ssl) SSL_get_peer_certificate(ssl)
+#endif
+
 static SSL_CTX* mfl_ssl_ctx(void) {
     static SSL_CTX* ctx = NULL;
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -7395,20 +7432,47 @@ static SSL_CTX* mfl_ssl_ctx(void) {
     return ctx;
 }
 
+/* the handshake half of a client dial on a caller-supplied SSL_CTX: SNI +
+   optional hostname check, then SSL_connect. verifyPeer selects chain+name
+   verification (SSL_VERIFY_PEER) vs. none — the pin builtin (#889) checks the
+   leaf itself after the handshake, so it must not fail on an unpublished CA.
+   host NULL/"" skips SNI and the hostname check (pin mode has no name arg).
+   On failure the tls_error word is set and NULL returned; fd is left open —
+   used both by dial (which owns the fd it just opened) and by the
+   tls_client_fd family/STARTTLS (caller-owned fd). */
+static SSL* mfl_tls_handshake_ctx(int fd, const char* host, SSL_CTX* ctx, int verifyPeer) {
+    SSL* ssl = SSL_new(ctx);
+    if (!ssl) { mfl_tls_set_err("tls"); return NULL; }
+    SSL_set_fd(ssl, fd);
+    if (host && *host) {
+        SSL_set_tlsext_host_name(ssl, host);
+        SSL_set1_host(ssl, host);
+    }
+    SSL_set_verify(ssl, verifyPeer ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, NULL);
+    if (SSL_connect(ssl) != 1) {
+        if (verifyPeer) {
+            long v = SSL_get_verify_result(ssl);
+            mfl_tls_set_err(v == X509_V_OK ? "tls" : mfl_tls_verify_errstr(v));
+        } else {
+            mfl_tls_set_err("tls");
+        }
+        SSL_free(ssl);
+        return NULL;
+    }
+    return ssl;
+}
+
 /* the handshake half of a client dial: SNI + verified hostname on an already-
-   connected fd. Does NOT close fd on failure — used both by dial (which owns
-   the fd it just opened) and by tls_client_fd/STARTTLS (which upgrades a
-   caller-owned fd already in use for a plaintext exchange; the caller decides
-   whether to close it). On failure, *stage (if non-NULL) is set to "tls". */
+   connected fd, against the shared system-CA context. Does NOT close fd on
+   failure — used both by dial (which owns the fd it just opened) and by
+   tls_client_fd/STARTTLS (which upgrades a caller-owned fd already in use for
+   a plaintext exchange; the caller decides whether to close it). On failure,
+   *stage (if non-NULL) is set to "tls". */
 static SSL* mfl_tls_handshake_client(int fd, const char* host, const char** stage) {
     SSL_CTX* ctx = mfl_ssl_ctx();
-    if (!ctx) { if (stage) *stage = "tls"; return NULL; }
-    SSL* ssl = SSL_new(ctx);
-    SSL_set_fd(ssl, fd);
-    SSL_set_tlsext_host_name(ssl, host);
-    SSL_set1_host(ssl, host);
-    SSL_set_verify(ssl, SSL_VERIFY_PEER, NULL);
-    if (SSL_connect(ssl) != 1) { if (stage) *stage = "tls"; SSL_free(ssl); return NULL; }
+    if (!ctx) { mfl_tls_set_err("tls"); if (stage) *stage = "tls"; return NULL; }
+    SSL* ssl = mfl_tls_handshake_ctx(fd, host, ctx, 1);
+    if (!ssl && stage) *stage = "tls";
     return ssl;
 }
 
@@ -7457,7 +7521,8 @@ static int64_t mfl_tls_client_fd(int64_t fd, const char* host) {
     if (!ssl) return 0;
     mfl_conn_tls_register();
     int64_t h = mfl_tls_slot_alloc(ssl);
-    if (h == 0) { mfl_tls_hangup(ssl); return 0; }   /* conn table full */
+    if (h == 0) { mfl_tls_hangup(ssl); mfl_tls_set_err("tls"); return 0; }   /* conn table full */
+    mfl_tls_set_err("");
     return h;
 }
 
@@ -7466,9 +7531,9 @@ static int64_t mfl_tls_client_fd(int64_t fd, const char* host) {
    not consulted, and verification is never skipped. Name is checked against
    CN/SAN. Does not close fd on failure. */
 static int64_t mfl_tls_client_fd_ca(int64_t fd, const char* host, const char* ca_pem) {
-    if (!ca_pem) return 0;
+    if (!ca_pem) { mfl_tls_set_err("ca"); return 0; }
     SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
-    if (!ctx) return 0;
+    if (!ctx) { mfl_tls_set_err("tls"); return 0; }
     BIO* bio = BIO_new_mem_buf(ca_pem, -1);
     X509_STORE* st = SSL_CTX_get_cert_store(ctx);
     int n = 0;
@@ -7480,18 +7545,24 @@ static int64_t mfl_tls_client_fd_ca(int64_t fd, const char* host, const char* ca
         }
     }
     if (bio) BIO_free(bio);
-    if (n == 0) { SSL_CTX_free(ctx); return 0; }
+    if (n == 0) { SSL_CTX_free(ctx); mfl_tls_set_err("ca"); return 0; }
     SSL* ssl = SSL_new(ctx);
     SSL_CTX_free(ctx);   /* ssl holds its own reference */
-    if (!ssl) return 0;
+    if (!ssl) { mfl_tls_set_err("tls"); return 0; }
     SSL_set_fd(ssl, (int)fd);
     SSL_set_tlsext_host_name(ssl, host);
     SSL_set1_host(ssl, host);
     SSL_set_verify(ssl, SSL_VERIFY_PEER, NULL);
-    if (SSL_connect(ssl) != 1) { SSL_free(ssl); return 0; }
+    if (SSL_connect(ssl) != 1) {
+        long v = SSL_get_verify_result(ssl);
+        mfl_tls_set_err(v == X509_V_OK ? "tls" : mfl_tls_verify_errstr(v));
+        SSL_free(ssl);
+        return 0;
+    }
     mfl_conn_tls_register();
     int64_t h = mfl_tls_slot_alloc(ssl);
-    if (h == 0) { mfl_tls_hangup(ssl); return 0; }
+    if (h == 0) { mfl_tls_hangup(ssl); mfl_tls_set_err("tls"); return 0; }
+    mfl_tls_set_err("");
     return h;
 }
 
@@ -7500,25 +7571,25 @@ static int64_t mfl_tls_client_fd_ca(int64_t fd, const char* host, const char* ca
    The chain/name are not checked — the pin IS the trust anchor — but a
    mismatching or absent certificate always fails. Does not close fd on failure. */
 static int64_t mfl_tls_client_fd_pin(int64_t fd, const char* pin) {
-    if (!pin) return 0;
+    if (!pin) { mfl_tls_set_err("pin"); return 0; }
     char want[65]; int n = 0;
     for (const char* p = pin; *p; p++) {
         if (*p == ':' || *p == ' ') continue;
-        if (n >= 64) return 0;
+        if (n >= 64) { mfl_tls_set_err("pin"); return 0; }
         want[n++] = (char)((*p >= 'A' && *p <= 'F') ? *p + 32 : *p);
     }
-    if (n != 64) return 0;
+    if (n != 64) { mfl_tls_set_err("pin"); return 0; }
     want[n] = 0;
     SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
-    if (!ctx) return 0;
+    if (!ctx) { mfl_tls_set_err("tls"); return 0; }
     SSL* ssl = SSL_new(ctx);
     SSL_CTX_free(ctx);
-    if (!ssl) return 0;
+    if (!ssl) { mfl_tls_set_err("tls"); return 0; }
     SSL_set_fd(ssl, (int)fd);
     SSL_set_verify(ssl, SSL_VERIFY_NONE, NULL);
-    if (SSL_connect(ssl) != 1) { SSL_free(ssl); return 0; }
+    if (SSL_connect(ssl) != 1) { mfl_tls_set_err("tls"); SSL_free(ssl); return 0; }
     X509* cert = SSL_get1_peer_certificate(ssl);
-    if (!cert) { SSL_free(ssl); return 0; }
+    if (!cert) { mfl_tls_set_err("pin"); SSL_free(ssl); return 0; }
     unsigned char md[32]; unsigned int mdl = 0;
     int ok = X509_digest(cert, EVP_sha256(), md, &mdl) == 1 && mdl == 32;
     X509_free(cert);
@@ -7527,10 +7598,11 @@ static int64_t mfl_tls_client_fd_pin(int64_t fd, const char* pin) {
         for (int i = 0; i < 32; i++) snprintf(got + 2*i, 3, "%02x", md[i]);
         ok = strcmp(got, want) == 0;
     }
-    if (!ok) { SSL_free(ssl); return 0; }
+    if (!ok) { mfl_tls_set_err("pin"); SSL_free(ssl); return 0; }
     mfl_conn_tls_register();
     int64_t h = mfl_tls_slot_alloc(ssl);
-    if (h == 0) { mfl_tls_hangup(ssl); return 0; }
+    if (h == 0) { mfl_tls_hangup(ssl); mfl_tls_set_err("tls"); return 0; }
+    mfl_tls_set_err("");
     return h;
 }
 
@@ -7561,23 +7633,23 @@ static int64_t mfl_tls_session_reused(int64_t h) {
     return ssl ? (int64_t)SSL_session_reused(ssl) : 0;
 }
 static int64_t mfl_tls_client_fd_resume(int64_t fd, const char* host, const char* ca_pem, const char* sess_hex) {
-    if (!host || !ca_pem || !sess_hex) return 0;
+    if (!host || !ca_pem || !sess_hex) { mfl_tls_set_err("tls"); return 0; }
     size_t hl = strlen(sess_hex);
-    if (hl == 0 || hl % 2) return 0;
+    if (hl == 0 || hl % 2) { mfl_tls_set_err("tls"); return 0; }
     unsigned char* der = malloc(hl / 2);
     for (size_t i = 0; i < hl / 2; i++) {
         unsigned int b;
-        if (sscanf(sess_hex + 2*i, "%2x", &b) != 1) { free(der); return 0; }
+        if (sscanf(sess_hex + 2*i, "%2x", &b) != 1) { free(der); mfl_tls_set_err("tls"); return 0; }
         der[i] = (unsigned char)b;
     }
     const unsigned char* dp = der;
     SSL_SESSION* sess = d2i_SSL_SESSION(NULL, &dp, (long)(hl / 2));
     free(der);
-    if (!sess) return 0;
+    if (!sess) { mfl_tls_set_err("tls"); return 0; }
     SSL_CTX* ctx;
     if (*ca_pem) {
         ctx = SSL_CTX_new(TLS_client_method());
-        if (!ctx) { SSL_SESSION_free(sess); return 0; }
+        if (!ctx) { SSL_SESSION_free(sess); mfl_tls_set_err("tls"); return 0; }
         BIO* bio = BIO_new_mem_buf(ca_pem, -1);
         X509_STORE* st = SSL_CTX_get_cert_store(ctx);
         int n = 0;
@@ -7589,26 +7661,68 @@ static int64_t mfl_tls_client_fd_resume(int64_t fd, const char* host, const char
             }
         }
         if (bio) BIO_free(bio);
-        if (n == 0) { SSL_CTX_free(ctx); SSL_SESSION_free(sess); return 0; }
+        if (n == 0) { SSL_CTX_free(ctx); SSL_SESSION_free(sess); mfl_tls_set_err("ca"); return 0; }
     } else {
         ctx = mfl_ssl_ctx();
-        if (!ctx) { SSL_SESSION_free(sess); return 0; }
+        if (!ctx) { SSL_SESSION_free(sess); mfl_tls_set_err("tls"); return 0; }
         SSL_CTX_up_ref(ctx);
     }
     SSL* ssl = SSL_new(ctx);
     SSL_CTX_free(ctx);
-    if (!ssl) { SSL_SESSION_free(sess); return 0; }
+    if (!ssl) { SSL_SESSION_free(sess); mfl_tls_set_err("tls"); return 0; }
     SSL_set_fd(ssl, (int)fd);
     SSL_set_tlsext_host_name(ssl, host);
     SSL_set1_host(ssl, host);
     SSL_set_verify(ssl, SSL_VERIFY_PEER, NULL);
     SSL_set_session(ssl, sess);
     SSL_SESSION_free(sess);
-    if (SSL_connect(ssl) != 1) { SSL_free(ssl); return 0; }
+    if (SSL_connect(ssl) != 1) {
+        long v = SSL_get_verify_result(ssl);
+        mfl_tls_set_err(v == X509_V_OK ? "tls" : mfl_tls_verify_errstr(v));
+        SSL_free(ssl);
+        return 0;
+    }
     mfl_conn_tls_register();
     int64_t hd = mfl_tls_slot_alloc(ssl);
-    if (hd == 0) { mfl_tls_hangup(ssl); return 0; }
+    if (hd == 0) { mfl_tls_hangup(ssl); mfl_tls_set_err("tls"); return 0; }
+    mfl_tls_set_err("");
     return hd;
+}
+
+/* tls_peer_cert_der (#889): the leaf certificate of an open tls handle, DER
+   encoded — lets the app print the fingerprint (to_hex + sha256_bytes), read
+   the CN, or store a pin for tls_client_fd_pin. Empty bytes when the handle
+   is not a live tls conn or the peer sent no certificate. */
+static mfl_bytes mfl_tls_peer_cert_der(int64_t h) {
+    mfl_bytes b; b.data = (uint8_t*)mfl_alloc(1); b.len = 0;
+    SSL* ssl = mfl_tls_slot_ssl(h);
+    if (!ssl) return b;
+    X509* leaf = MFL_SSL_PEER_CERT(ssl);
+    if (!leaf) return b;
+    int n = i2d_X509(leaf, NULL);
+    if (n > 0) {
+        /* mfl_alloc is arena memory — reclaimed in bulk, never free()d */
+        uint8_t* der = (uint8_t*)mfl_alloc((size_t)n);
+        unsigned char* p = (unsigned char*)der;
+        if (i2d_X509(leaf, &p) == n) { b.data = der; b.len = (int64_t)n; }
+    }
+    X509_free(leaf);
+    return b;
+}
+
+/* tls_error (#889): why the last tls client handshake refused — "" after a
+   success or for a live handle, else "ca"/"name"/"chain"/"expired"/"pin"/"tls".
+   Pass 0 (or the fd) after a failed tls_client_fd family call or dial;
+   agent-first callers use it to say WHY a LAN device refused instead of a
+   bare connect failure. */
+static char* mfl_tls_error(int64_t h) {
+    if (mfl_tls_slot_ssl(h)) return mfl_dup_arena("", 0);
+    char tmp[sizeof(mfl_tls_lasterr)];
+    pthread_mutex_lock(&mfl_tls_err_mu);
+    memcpy(tmp, mfl_tls_lasterr, sizeof(tmp));
+    pthread_mutex_unlock(&mfl_tls_err_mu);
+    tmp[sizeof(tmp) - 1] = 0;
+    return mfl_dup_arena(tmp, strlen(tmp));
 }
 
 /* tls_server_ctx/tls_accept: server-side TLS termination — serve_tls in
@@ -13887,6 +14001,12 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 	case "tls_client_fd_resume":
 		g.usesTLS = true
 		return fmt.Sprintf("mfl_tls_client_fd_resume(%s, %s, %s, %s)", args[0], args[1], args[2], args[3]), nil
+	case "tls_peer_cert_der":
+		g.usesTLS = true
+		return fmt.Sprintf("mfl_tls_peer_cert_der(%s)", args[0]), nil
+	case "tls_error":
+		g.usesTLS = true
+		return fmt.Sprintf("mfl_tls_error(%s)", args[0]), nil
 	case "tls_server_ctx":
 		g.usesTLS = true
 		return fmt.Sprintf("mfl_tls_server_ctx(%s, %s)", args[0], args[1]), nil

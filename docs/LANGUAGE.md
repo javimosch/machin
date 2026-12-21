@@ -547,6 +547,8 @@ first := users[0]                                // value copy
 | `tls_client_fd_pin(fd, sha256_hex)` | accept only the leaf cert whose DER SHA-256 matches — pinning for LAN devices |
 | `tls_session_get(tls)` / `tls_client_fd_resume(fd, host, ca_pem, session)` / `tls_session_reused(tls)` | export a client TLS session (hex) and resume it on another fd (FTPS data connections); `ca_pem` "" = public bundle |
 | `tls_client_fd(fd, hostname)` | upgrade an already-connected, plaintext fd to a verified TLS handle in place (STARTTLS) |
+| `tls_peer_cert_der(h)` | the leaf certificate of an open tls handle, DER `bytes` — fingerprint for a pin (`to_hex(sha256_bytes(der))`) or read the CN |
+| `tls_error(h)` | why the last tls client handshake refused: `""` on success/live handle, else `ca`/`name`/`chain`/`expired`/`pin`/`tls` — pass 0 after a failed `tls_client_fd*` call |
 | `tls_read(h)` / `tls_write(h, s)` | read from / write to a tls handle — mirror `read`/`write` |
 | `tls_read_bytes(h)` / `tls_write_bytes(h, b)` | NUL-safe binary read/write on a tls handle |
 | `tls_close(h)`              | shut down a tls handle and close its underlying fd |

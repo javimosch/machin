@@ -3819,6 +3819,18 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		c.addPair(argSlots[2], c.cString)
 		c.addPair(argSlots[3], c.cString)
 		return c.cInt, nil
+	case "tls_peer_cert_der":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("tls_peer_cert_der: 1 arg (tls int)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cBytes, nil
+	case "tls_error":
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("tls_error: 1 arg (tls int)")
+		}
+		c.addPair(argSlots[0], c.cInt)
+		return c.cString, nil
 	case "tls_server_ctx":
 		if len(argSlots) != 2 {
 			return 0, fmt.Errorf("tls_server_ctx: 2 args (certfile, keyfile — both string)")
