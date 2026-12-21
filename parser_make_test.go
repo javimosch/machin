@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestParseMakeMissingParen(t *testing.T) {
 	_, err := ParseFunc(normalize(`func main() { ch := make chan int }`))
@@ -252,5 +255,12 @@ func TestParseExternTrailingTokens(t *testing.T) {
 	_, err := ParseExtern(normalize(`extern "m" { fn sqrt(float) float } extra`))
 	if err == nil {
 		t.Fatal("expected error for trailing tokens after extern")
+	}
+}
+
+func TestParseMakeChanCapacityHint(t *testing.T) {
+	_, err := ParseFunc(normalize(`func main() { ch := make(chan int, 64) }`))
+	if err == nil || !strings.Contains(err.Error(), "use make(chan T)") {
+		t.Fatalf("want unbounded-channel hint, got %v", err)
 	}
 }

@@ -1269,6 +1269,9 @@ func (p *Parser) parseMake() (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
+		if p.peek().Kind == TPunct && p.peek().Val == "," {
+			return nil, fmt.Errorf("make(chan T, n): channels are unbounded, a capacity argument is not supported; use make(chan T) (at pos %d)", p.peek().Pos)
+		}
 		if _, err := p.expect(TPunct, ")"); err != nil {
 			return nil, err
 		}
