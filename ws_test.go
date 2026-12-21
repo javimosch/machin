@@ -55,7 +55,20 @@ func wsProg(t *testing.T, app string) *Program {
 //
 //	masked "hi": 81 82 | 01020304 (mask) | 69 6b  ('h'^01, 'i'^02)
 //	key "dGhlIHNhbXBsZSBub25jZQ==" -> accept "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" (the RFC example)
-func TestWebSocketEchoRoundTrip(t *testing.T) {
+func TestWebSocketEchoRoundTrip(t *testing.T) { webSocketEchoRoundTrip(t) }
+
+// Same round-trip built with AddressSanitizer. Nightly #893 saw this program abort
+// once with "double free or corruption (out)" and no stack; under ASan a recurrence
+// reports the faulting allocation/free sites. Leak detection is off: the program
+// exits with the echo goroutine still blocked, by design.
+func TestWebSocketEchoRoundTripASan(t *testing.T) {
+	t.Setenv("CC", asanCC(t))
+	t.Setenv("ASAN_OPTIONS", "detect_leaks=0")
+	webSocketEchoRoundTrip(t)
+}
+
+func webSocketEchoRoundTrip(t *testing.T) {
+	t.Helper()
 	app := fmt.Sprintf(`
 func serve_one(srv, handler) { conn := accept(srv)  machweb_handle(conn, handler) }
 func echo(req) (res) {
