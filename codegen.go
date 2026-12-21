@@ -6253,31 +6253,63 @@ static mfl_listen_on_err_result mfl_listen_on_err(const char* host, int64_t port
     }
     return R;
 }
-static int64_t mfl_listen(int64_t port) {
+/* listen_raw: the socket/bind/listen core shared by listen and listen_err.
+   why gets the failure reason and "" on success; the words are the ones the
+   perror line carried after "listen: " ("socket: ...", "bind: ...", or the
+   bare OS text for a listen(2) failure). */
+static int64_t mfl_listen_raw(int64_t port, char* why, size_t whylen) {
     mfl_net_init();
-    /* replay: return the recorded fd without binding a real port (it may be taken, and
-       no bytes flow through it on replay anyway — reads are served from the I/O log). */
-    if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
-    if (port < 0 || port > 65535) { fprintf(stderr, "listen: port out of range\n"); if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
+    why[0] = 0;
+    if (port < 0 || port > 65535) { snprintf(why, whylen, "port out of range"); return -1; }
     int fd = socket(AF_INET, SOCK_STREAM | MFL_SOCK_CLOEXEC, 0);
-    if (fd < 0) { perror("listen: socket"); if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
+    if (fd < 0) { snprintf(why, whylen, "socket: %s", strerror(errno)); return -1; }
     int opt = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
     struct sockaddr_in a; memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET; a.sin_addr.s_addr = INADDR_ANY; a.sin_port = htons((uint16_t)port);
     /* -1 on failure, like dial: "the port is taken" is the caller's to report or recover
-       from. The perror line stays so an unguarded caller still learns why. */
+       from. The perror line stays on listen() so an unguarded caller still learns
+       why; listen_err() hands the reason back instead (#807). */
     if (bind(fd, (struct sockaddr*)&a, sizeof(a)) < 0) {
-        perror("listen: bind"); MFL_CLOSESOCK(fd);
-        if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1);
+        snprintf(why, whylen, "bind: %s", strerror(errno));
+        MFL_CLOSESOCK(fd);
         return -1;
     }
     if (listen(fd, MFL_LISTEN_BACKLOG) < 0) {
-        perror("listen"); MFL_CLOSESOCK(fd);
-        if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1);
+        snprintf(why, whylen, "%s", strerror(errno));
+        MFL_CLOSESOCK(fd);
         return -1;
     }
+    return fd;
+}
+static int64_t mfl_listen(int64_t port) {
+    /* replay: return the recorded fd without binding a real port (it may be taken, and
+       no bytes flow through it on replay anyway — reads are served from the I/O log). */
+    if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
+    char why[128];
+    int64_t fd = mfl_listen_raw(port, why, sizeof(why));
+    if (fd < 0 && *why) fprintf(stderr, "listen: %s\n", why);
     if (mfl_rr_mode == 1) mfl_rr_io_log_i64(fd);
     return fd;
+}
+/* listen_err: listen that prints nothing and hands back the reason — the
+   (fd, err) shape of listen_on_err/dial_timeout, for a caller that reports its
+   own errors and cannot afford the perror line listen() keeps. */
+typedef struct { int64_t fd; char* err; } mfl_listen_err_result;
+static mfl_listen_err_result mfl_listen_err(int64_t port) {
+    mfl_listen_err_result R;
+    if (mfl_rr_mode == 2) {
+        R.fd = mfl_rr_io_pop_i64();
+        { size_t EL; char* e = mfl_hexdec(mfl_io_pop(), &EL); R.err = mfl_dup_arena(e, EL); free(e); }
+        return R;
+    }
+    char why[128];
+    R.fd = mfl_listen_raw(port, why, sizeof(why));
+    R.err = mfl_dup_arena(why, strlen(why));
+    if (mfl_rr_mode == 1) {
+        mfl_rr_io_log_i64(R.fd);
+        mfl_rr_io_log_bytes(why, strlen(why));
+    }
+    return R;
 }
 static int64_t mfl_accept(int64_t fd) {
     /* replay: recorded fd, and crucially DON'T block on a real accept (no client exists). */
@@ -11212,6 +11244,8 @@ func multiRetBuiltinC(name string) (cfn, ctype string, fields []string, needsTLS
 		return "mfl_dial_timeout", "mfl_dial_timeout_result", []string{"fd", "err"}, false, true
 	case "listen_on_err":
 		return "mfl_listen_on_err", "mfl_listen_on_err_result", []string{"fd", "err"}, false, true
+	case "listen_err":
+		return "mfl_listen_err", "mfl_listen_err_result", []string{"fd", "err"}, false, true
 	case "udp_recvfrom":
 		return "mfl_udp_recvfrom", "mfl_udp_result", []string{"data", "addr", "port"}, false, true
 	case "rsa_generate":
@@ -11438,7 +11472,7 @@ func (g *cgen) multiAssign(st *MultiAssign, depth int) error {
 				// a socket program may use nothing else: wasm/windows emit the
 				// net runtime only on demand
 				switch call.Callee {
-				case "sock_read", "dial_timeout", "listen_on_err", "udp_recvfrom":
+				case "sock_read", "dial_timeout", "listen_on_err", "listen_err", "udp_recvfrom":
 					g.usesNet = true
 				}
 				args := make([]string, len(call.Args))

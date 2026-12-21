@@ -53,6 +53,7 @@ machin build examples/complex/primes.mfl --emit-c   # see the generated C
 | `goroutines`      | `go` spawns concurrent workers; `sleep` waits |
 | `channels`        | fan-in worker pool — goroutines communicate over a channel |
 | `http_server`     | concurrent TCP/HTTP server — `go handle(conn)` per request |
+| `listen_err`      | `listen_err(port)` → `(fd, err)` — the quiet `listen`: the bind failure reason as a value, nothing on stderr |
 | `json`            | `json()` serialization of scalars, slices, structs, maps |
 | `json_api`        | JSON-over-HTTP API — each request returns JSON-serialized structs |
 | `json_parse`      | `parse(s, T{})` — JSON into struct/slice/map/scalar, with round-trips |

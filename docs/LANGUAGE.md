@@ -515,6 +515,7 @@ first := users[0]                                // value copy
 | `listen(port)`              | open a TCP listening socket                  |
 | `listen_on(host, port)` | bind a listening TCP socket to a **specific** address → fd (`-1` on error). `listen` hardcodes `INADDR_ANY`, so a server told to serve `127.0.0.1` is still reachable from the whole network; use this wherever the bind address is a security boundary. `""`/`"0.0.0.0"` = every interface |
 | `fd, why := listen_on_err(host, port)` | `listen_on` that prints nothing to stderr: `(fd, "")` or `(-1, reason)` with the OS text (`Address already in use`, ...). Multi-assign only |
+| `fd, why := listen_err(port)` | `listen` that prints nothing to stderr: `(fd, "")` or `(-1, reason)` with the OS text, prefixed with the failed step (`bind: Address already in use`, ...). Multi-assign only |
 | `accept(fd)`                | accept a connection, return its socket fd (accepted sockets get `TCP_NODELAY`) |
 | `dial(host, port)`          | open an outbound TCP connection, return its socket fd |
 | `dial_timeout(host, port, ms)` | connect within `ms` milliseconds → `(fd, "")`, or `-1` with `"refused"`, `"timeout"`, `"unreachable"`, `"dns"` or `"error"`. Bounds the connect, not name resolution. Multi-assign only |
