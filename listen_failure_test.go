@@ -241,3 +241,21 @@ func TestGuideListenEntriesPointAtListenOnErr(t *testing.T) {
 		t.Errorf("listen_on_err entry drifted: %q / %q", e.Sig, e.Summary)
 	}
 }
+
+// A port that cannot be bound (negative) must fail with -1 and a non-empty
+// reason rather than wrapping to some other port or crashing (#807).
+func TestListenOnErrRejectsNegativePort(t *testing.T) {
+	out, err := RunCaptured(progFromSrc(t, `
+func main() {
+    fd, why := listen_on_err("127.0.0.1", -1)
+    if fd >= 0 { close(fd)  println("bound unexpectedly")  return }
+    if len(why) == 0 { println("empty reason")  return }
+    println("rejected")
+}`))
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if !strings.Contains(out, "rejected") {
+		t.Fatalf("negative port should fail with a reason; got:\n%s", out)
+	}
+}
