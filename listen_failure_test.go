@@ -192,3 +192,29 @@ func main() {
 		t.Fatalf("a free port should bind with an empty reason; got:\n%s", out)
 	}
 }
+
+// The guide is where an agent learns that listen/listen_on print a perror line
+// and that listen_on_err is the silent variant (#807). Pin that all three
+// entries point at each other so the discoverability does not rot.
+func TestGuideListenEntriesPointAtListenOnErr(t *testing.T) {
+	by := map[string]guideBuiltin{}
+	for _, b := range machinGuide().Builtins {
+		by[b.Name] = b
+	}
+	for _, name := range []string{"listen", "listen_on"} {
+		b, ok := by[name]
+		if !ok {
+			t.Fatalf("guide has no %s entry", name)
+		}
+		if !strings.Contains(b.Summary, "listen_on_err") || !strings.Contains(b.Summary, "perror") {
+			t.Errorf("%s summary must mention the perror line and listen_on_err: %q", name, b.Summary)
+		}
+	}
+	e, ok := by["listen_on_err"]
+	if !ok {
+		t.Fatal("guide has no listen_on_err entry")
+	}
+	if e.Sig != "(string, int) -> (int, string)" || !strings.Contains(e.Summary, "MULTI-ASSIGN ONLY") {
+		t.Errorf("listen_on_err entry drifted: %q / %q", e.Sig, e.Summary)
+	}
+}
