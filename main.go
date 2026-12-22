@@ -717,8 +717,8 @@ func parseErrContext(cs canonicalSources, err error) error {
 		}
 		out := fmt.Sprintf("%v\n  in %s (declaration starts here)", base, where)
 		var pos int
-		if k := strings.LastIndex(msg, " at pos "); k >= 0 {
-			fmt.Sscanf(msg[k+8:], "%d", &pos)
+		if k := strings.LastIndex(msg, "at pos "); k >= 0 {
+			fmt.Sscanf(msg[k+7:], "%d", &pos)
 		} else if k := strings.LastIndex(msg, " string at "); k >= 0 {
 			fmt.Sscanf(msg[k+11:], "%d", &pos)
 		}
