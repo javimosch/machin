@@ -175,3 +175,20 @@ func main() {
 		t.Fatalf("empty host should report the taken port; got:\n%s", out)
 	}
 }
+
+// On success listen_on_err hands back a usable fd and an empty reason.
+func TestListenOnErrSucceedsWithEmptyReason(t *testing.T) {
+	out, err := RunCaptured(progFromSrc(t, fmt.Sprintf(`
+func main() {
+    fd, why := listen_on_err("127.0.0.1", %d)
+    if fd < 0 { println("failed: " + why)  return }
+    close(fd)
+    println("bound [" + why + "]")
+}`, freeLoopbackPort(t))))
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if !strings.Contains(out, "bound []") {
+		t.Fatalf("a free port should bind with an empty reason; got:\n%s", out)
+	}
+}
