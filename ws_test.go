@@ -59,8 +59,9 @@ func TestWebSocketEchoRoundTrip(t *testing.T) { webSocketEchoRoundTrip(t) }
 
 // Same round-trip built with AddressSanitizer. Nightly #893 saw this program abort
 // once with "double free or corruption (out)" and no stack; under ASan a recurrence
-// reports the faulting allocation/free sites. Leak detection is off: the program
-// exits with the echo goroutine still blocked, by design.
+// reports the faulting allocation/free sites. The server goroutine is now joined before
+// main exits (#898), which removed the abort seen at ecede60. Leak detection is off: the
+// program may still have a goroutine blocked, by design.
 func TestWebSocketEchoRoundTripASan(t *testing.T) {
 	t.Setenv("CC", asanCC(t))
 	t.Setenv("ASAN_OPTIONS", "detect_leaks=0")
