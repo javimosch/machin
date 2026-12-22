@@ -6209,6 +6209,7 @@ static int64_t mfl_listen_on_raw(const char* host, int64_t port, char* why, size
     const char* h = (host && *host && strcmp(host, "0.0.0.0") != 0) ? host : NULL;
     char ps[16]; snprintf(ps, sizeof(ps), "%lld", (long long)port);
     why[0] = 0;
+    if (port < 0 || port > 65535) { snprintf(why, whylen, "port out of range"); return -1; }
     if (mfl_getaddrinfo(h, ps, &hints, &res) != 0) {
         snprintf(why, whylen, "cannot resolve address");
         return -1;
