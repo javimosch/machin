@@ -6258,6 +6258,7 @@ static int64_t mfl_listen(int64_t port) {
     /* replay: return the recorded fd without binding a real port (it may be taken, and
        no bytes flow through it on replay anyway — reads are served from the I/O log). */
     if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
+    if (port < 0 || port > 65535) { fprintf(stderr, "listen: port out of range\n"); if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
     int fd = socket(AF_INET, SOCK_STREAM | MFL_SOCK_CLOEXEC, 0);
     if (fd < 0) { perror("listen: socket"); if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
     int opt = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
