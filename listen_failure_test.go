@@ -193,6 +193,29 @@ func main() {
 	}
 }
 
+// A taken port reports a reason, and once the holder closes, the same call
+// binds again with an empty reason: no stale failure text leaks across calls.
+func TestListenOnErrRetryAfterRelease(t *testing.T) {
+	port := freeLoopbackPort(t)
+	out, err := RunCaptured(progFromSrc(t, fmt.Sprintf(`
+func main() {
+    a, wa := listen_on_err("127.0.0.1", %[1]d)
+    b, wb := listen_on_err("127.0.0.1", %[1]d)
+    if b >= 0 || len(wb) == 0 { println("second bind should fail with a reason")  return }
+    close(a)
+    c, wc := listen_on_err("127.0.0.1", %[1]d)
+    if c < 0 { println("retry failed: " + wc)  return }
+    close(c)
+    println("ok [" + wa + "][" + wc + "]")
+}`, port)))
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if !strings.Contains(out, "ok [][]") {
+		t.Fatalf("retry after release should bind with an empty reason; got:\n%s", out)
+	}
+}
+
 // The guide is where an agent learns that listen/listen_on print a perror line
 // and that listen_on_err is the silent variant (#807). Pin that all three
 // entries point at each other so the discoverability does not rot.
