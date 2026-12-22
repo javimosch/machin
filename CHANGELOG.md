@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.154.0
+
+**Store-grade MongoDB helpers, TLS pinning and session resumption, streaming subprocess pipes, and MQTT, FTPS, MCP and audio frameworks.**
+
+Check before upgrading:
+
+- `listen_on` and `listen_on_err` now reject ports outside 0..65535 (#925).
+- A `go` spawn gets its own box for captured strings (#885): a correctness fix for
+  strings captured by goroutines, with no source change needed.
+
+- MongoDB client (`framework/mongo.src`): `mupdate` (update and upsert; `$set`,
+  `$setOnInsert`, `$inc`, so idempotent insert and compare-and-swap), `mindex`
+  (`createIndexes`), `mfindx` (sort and limit, following `getMore` past the first batch),
+  `mserver` (wire version and server version) and error helpers (`mongo_errtext`,
+  `mongo_errcode`, with the `_err` variants returning the server text, e.g. `11000` for a
+  duplicate key). `mfind` and `mfindx` return `[]` on a server error, so use `mfindx_err`
+  (or `mongo_find_sorted_err`) to tell an error from an empty result; a failing `getMore`
+  returns `[]` plus the error instead of a truncated list. Plain TCP and SCRAM-SHA-256
+  only (#924).
+- Builtins for streaming subprocess pipes: `proc_spawn`, `proc_write`, `proc_read_line`,
+  `proc_kill`, `proc_wait` (#880); image decode, encode, resize and diff over vendored stb (#865).
+- `listen_on_err` returns the bind failure reason without writing a stderr line (#876).
+- TLS: `tls_client_fd_ca` verifies a peer against a caller-supplied CA (#901),
+  `tls_client_fd_pin` accepts a peer by leaf-certificate SHA-256 pin (#904), and TLS
+  sessions can be exported and resumed with `tls_session_get` and `tls_client_fd_resume` (#907).
+- Frameworks: `mqtt.src`, a minimal MQTT 3.1.1 client (#895), with `mqtt_connect_tls` over a
+  TLS handle (#910); `ftps.src`, an explicit-TLS FTPS client with data-session resumption (#909);
+  `keychain.src`, a macOS secret store through the `security` CLI (#878); `audio.src`, miniaudio
+  playback and microphone capture (#866); partial-JSON extraction for streaming input in
+  `json.src` (#870); and an MCP server library over stdio JSON-RPC (#872).
+- Errors: `encode` and `build` parse errors show file:line, a caret and hints for Go-isms (#886);
+  `make(chan T, n)` gets a hint that channels are unbounded (#906).
+- Docs and CI: macOS cross-compile and C-ABI shim recipes (#877, #881), sharing a read-only value
+  through a package global (#882), `listen_on` / `listen_on_err` and the `proc_*` builtins in SPEC
+  (#913, #920), and an informational macOS arm64 smoke job (#879). Example: `freefall_brain`, a
+  clean-room voice and screen agent brain spike (#874).
+
 ## v0.153.0
 
 Check before upgrading: `serve`, `serve_on` and `serve_tls` now keep HTTP/1.1
