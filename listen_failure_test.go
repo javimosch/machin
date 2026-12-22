@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"net"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -95,5 +98,38 @@ func main() {
 	}
 	if !strings.Contains(out, "-1\n") || !strings.Contains(strings.ToLower(out), "in use") || !strings.Contains(out, "ok:\n") {
 		t.Fatalf("unexpected output:\n%s", out)
+	}
+}
+
+// The point of listen_on_err (#807) is that a failed bind prints NOTHING to
+// stderr, unlike listen_on, which still writes its perror line. Pin both sides
+// so the silent variant cannot regress into the noisy one.
+func TestListenOnErrIsSilentOnStderr(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("no loopback available: %v", err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	stderrOf := func(body string) string {
+		bin := filepath.Join(t.TempDir(), "prog")
+		if err := BuildBinary(progFromSrc(t, "func main() {\n"+body+"\n}"), bin, false); err != nil {
+			t.Fatal(err)
+		}
+		var se bytes.Buffer
+		cmd := exec.Command(bin)
+		cmd.Stderr = &se
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("run: %v\n%s", err, se.String())
+		}
+		return se.String()
+	}
+	if got := stderrOf(fmt.Sprintf(`_, why := listen_on_err("127.0.0.1", %d)
+    println(why)`, port)); got != "" {
+		t.Fatalf("listen_on_err wrote to stderr: %q", got)
+	}
+	if got := stderrOf(fmt.Sprintf(`println(listen_on("127.0.0.1", %d))`, port)); got == "" {
+		t.Fatalf("listen_on is documented to print a perror line on failure")
 	}
 }
