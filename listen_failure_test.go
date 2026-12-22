@@ -133,3 +133,20 @@ func TestListenOnErrIsSilentOnStderr(t *testing.T) {
 		t.Fatalf("listen_on is documented to print a perror line on failure")
 	}
 }
+
+// A host that cannot be resolved also fails with -1 and a non-empty reason,
+// not just an address-in-use bind failure (#807).
+func TestListenOnErrReportsUnresolvableHost(t *testing.T) {
+	out, err := RunCaptured(progFromSrc(t, `
+func main() {
+    fd, why := listen_on_err("no-such-host.invalid", 0)
+    println(fd)
+    if len(why) > 0 { println("reason") }
+}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "-1\nreason\n" {
+		t.Fatalf("unexpected output:\n%q", out)
+	}
+}
