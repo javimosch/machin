@@ -1,0 +1,114 @@
+// mongo_test — pure tests (no server) for framework/mongo.src's command construction
+// and error-text helpers. Run from the repo root:
+//   machin test framework/bson.src framework/mongo.src framework/tests/mongo_test.src
+// bson.src and mongo.src MUST be listed explicitly (see bson_test.src). Live-server
+// behaviour is covered by the gated TestMongoStore (MACHIN_MONGO_TEST=1, mongo_store_test.go).
+
+func jg(j, path) (v) { v, _ = json_get(j, path) }
+
+func test_update_cmd_shape() {
+    flt := bson_finish(bson_str(bson_new(), "_id", "a"))
+    upd := bson_finish(bson_subdoc(bson_new(), "$set", bson_finish(bson_i32(bson_new(), "x", 1))))
+    j := bson_to_json(mupdate_cmd("d", "c", flt, upd, 1))
+    assert_eq_str(jg(j, ".update"), "\"c\"", "update names the collection first")
+    assert_eq_str(jg(j, ".$db"), "\"d\"", "$db")
+    assert_eq_str(jg(j, ".updates[0].q._id"), "\"a\"", "q is the filter")
+    assert_eq_str(jg(j, ".updates[0].u.$set.x"), "1", "u is the update doc")
+    assert_eq_str(jg(j, ".updates[0].upsert"), "true", "upsert flag")
+    assert_eq_str(jg(j, ".updates[0].multi"), "false", "single-document update")
+    j2 := bson_to_json(mupdate_cmd("d", "c", flt, upd, 0))
+    assert_eq_str(jg(j2, ".updates[0].upsert"), "false", "upsert off")
+    // the command name must be the FIRST key or the server rejects it
+    assert_eq_int(index(j, "\"update\""), 1, "update is the first field")
+}
+
+func test_update_cmd_operators() {
+    sets := bson_finish(bson_str(bson_new(), "name", "n"))
+    inc := bson_finish(bson_i32(bson_new(), "rev", 1))
+    soi := bson_finish(bson_str(bson_new(), "first", "y"))
+    u := bson_subdoc(bson_new(), "$set", sets)
+    u = bson_subdoc(u, "$inc", inc)
+    u = bson_subdoc(u, "$setOnInsert", soi)
+    j := bson_to_json(mupdate_cmd("d", "c", bson_finish(bson_new()), bson_finish(u), 0))
+    assert_eq_str(jg(j, ".updates[0].u.$set.name"), "\"n\"", "$set")
+    assert_eq_str(jg(j, ".updates[0].u.$inc.rev"), "1", "$inc")
+    assert_eq_str(jg(j, ".updates[0].u.$setOnInsert.first"), "\"y\"", "$setOnInsert")
+}
+
+func test_index_cmd_shape() {
+    keys := bson_finish(bson_i32(bson_new(), "cve", 1))
+    j := bson_to_json(mindex_cmd("d", "c", "cve_1", keys, 1))
+    assert_eq_str(jg(j, ".createIndexes"), "\"c\"", "createIndexes first")
+    assert_eq_str(jg(j, ".$db"), "\"d\"", "$db")
+    assert_eq_str(jg(j, ".indexes[0].key.cve"), "1", "key spec")
+    assert_eq_str(jg(j, ".indexes[0].name"), "\"cve_1\"", "name")
+    assert_eq_str(jg(j, ".indexes[0].unique"), "true", "unique")
+    j2 := bson_to_json(mindex_cmd("d", "c", "cve_1", keys, 0))
+    assert_eq_str(jg(j2, ".indexes[0].unique"), "", "non-unique omits the flag")
+}
+
+func test_find_cmd_shape() {
+    flt := bson_finish(bson_str(bson_new(), "k", "v"))
+    srt := bson_finish(bson_i32(bson_new(), "ts", -1))
+    j := bson_to_json(mfindx_cmd("d", "c", flt, srt, 5))
+    assert_eq_str(jg(j, ".find"), "\"c\"", "find first")
+    assert_eq_str(jg(j, ".filter.k"), "\"v\"", "filter")
+    assert_eq_str(jg(j, ".sort.ts"), "-1", "sort (signed int32)")
+    assert_eq_str(jg(j, ".limit"), "5", "limit")
+    j2 := bson_to_json(mfindx_cmd("d", "c", flt, bson_finish(bson_new()), 0))
+    assert_eq_str(jg(j2, ".sort"), "", "empty sort is omitted")
+    assert_eq_str(jg(j2, ".limit"), "", "limit 0 = all, field omitted")
+}
+
+func test_unesc() {
+    assert_eq_str(m_unesc("\"a\\nb\""), "a\nb", "newline escape")
+    assert_eq_str(m_unesc("\"x\\u0009y\""), "x" + bytes_str(from_hex("09")) + "y", "control char as u00XX")
+    assert_eq_str(m_unesc("\"a\\\\b\""), "a\\b", "escaped backslash")
+    assert_eq_str(m_unesc("\"say \\\"hi\\\"\""), "say \"hi\"", "escaped quote")
+    assert_eq_str(m_unesc("\"\\\\nx\""), "\\nx", "backslash then n is not a newline")
+    assert_eq_str(mongo_errtext("{\"ok\":0,\"code\":9,\"errmsg\":\"line1\\nline2\"}"), "9: line1\nline2", "errmsg with a newline")
+}
+
+func test_errtext_ok_and_errors() {
+    assert_eq_str(mongo_errtext("{\"ok\":1,\"n\":1}"), "", "ok reply has no error")
+    assert_eq_str(mongo_errtext(""), "0: empty or malformed reply", "empty reply")
+    dup := "{\"n\":0,\"writeErrors\":[{\"index\":0,\"code\":11000,\"errmsg\":\"E11000 duplicate key error: { x: \\\"a\\\" }\"}],\"ok\":1}"
+    t := mongo_errtext(dup)
+    assert_eq_int(mongo_errcode(t), 11000, "duplicate key code from writeErrors")
+    assert_eq_int(index(t, "duplicate key"), 14, "message text kept")
+    assert_eq_int(index(t, "x: \"a\""), 37, "escapes decoded")
+    top := mongo_errtext("{\"ok\":0,\"errmsg\":\"Authentication failed.\",\"code\":18,\"codeName\":\"AuthenticationFailed\"}")
+    assert_eq_str(top, "18: Authentication failed.", "top-level ok:0")
+    assert_eq_int(mongo_errcode(top), 18, "code 18")
+    assert_eq_str(mongo_errtext("{\"ok\":0.0,\"errmsg\":\"boom\"}"), "0: boom", "no code -> 0")
+    assert_eq_int(mongo_errcode(""), 0, "no error -> code 0")
+}
+
+func test_errtext_from_real_bson() {
+    // the real decode path: a BSON reply with ok as a double, as servers send it
+    r := bson_double(bson_new(), "ok", 0.0)
+    r = bson_str(r, "errmsg", "bad")
+    r = bson_i32(r, "code", 85)
+    t := mongo_errtext(bson_to_json(bson_finish(r)))
+    assert_eq_str(t, "85: bad", "double ok:0 reply")
+    ok := bson_double(bson_new(), "ok", 1.0)
+    assert_eq_str(mongo_errtext(bson_to_json(bson_finish(ok))), "", "double ok:1 reply")
+}
+
+func test_timestamp_decodes() {
+    // type 17 (replica-set replies carry it); must not desync the decoder
+    b := from_hex("17000000" + "11" + "74" + "00" + "0100000002000000" + "10" + "7a" + "00" + "07000000" + "00")
+    assert_eq_str(bson_to_json(b), "{\"t\":8589934593,\"z\":7}", "timestamp then int32")
+}
+
+func main() {
+    test_update_cmd_shape()
+    test_update_cmd_operators()
+    test_index_cmd_shape()
+    test_find_cmd_shape()
+    test_unesc()
+    test_errtext_ok_and_errors()
+    test_errtext_from_real_bson()
+    test_timestamp_decodes()
+    test_summary()
+}

@@ -1,6 +1,18 @@
 // mongo.src — a pure-MFL MongoDB client (OP_MSG wire protocol, opcode 2013) on top of
 // bson.src. Commands are BSON documents; replies decode to JSON (json_get / parse).
-// SCRAM-SHA-256 auth, doubles, cursor pagination, query/delete by _id.
+// SCRAM-SHA-256 auth, doubles, cursor pagination, query/delete by _id, plus the
+// store-grade helpers: update/upsert (mupdate), createIndexes (mindex), sorted+limited
+// find (mfindx), server probe (mserver) and server-error text (mongo_errtext).
+// Plain TCP only (no TLS, SRV, replica sets, transactions). SCRAM-SHA-256 needs a user
+// created with that mechanism.
+//
+// Errors: every *_err variant returns the server's text "<code>: <errmsg>" ("" = ok);
+// mongo_errcode(text) -> the code (11000 = duplicate key, 85/86 = index conflict).
+//
+// Idempotent insert (upsert by _id, no duplicate on retry):
+//     n := mupdate(c, db, coll, flt, upd, 1)   // flt={_id:X}  upd={$setOnInsert:{...}}
+// Compare-and-swap (n==1 you won, n==0 you lost the race):
+//     n := mupdate(c, db, coll, {_id:X, rev:N}, {$set:{...}, $inc:{rev:1}}, 0)
 //
 // Two ways to use it:
 //
@@ -89,9 +101,16 @@ func m_attr(s, key) (v) {
 }
 
 // mauth authenticates connection c with SCRAM-SHA-256. authdb is where the user lives
-// (usually "admin"). Returns ok (1/0).
+// (usually "admin"). Returns ok (1/0). mauth_err returns the server's error text instead
+// ("" = authenticated), e.g. "18: Authentication failed.".
 func mauth(c, authdb, user, password) (ok) {
+    e := mauth_err(c, authdb, user, password)
     ok = 0
+    if e == "" { ok = 1 }
+}
+
+func mauth_err(c, authdb, user, password) (err) {
+    err = ""
     nonce := base64_encode_bytes(rand_bytes(18))
     cfirst_bare := "n=" + user + ",r=" + nonce
     s1 := bson_i32(bson_new(), "saslStart", 1)
@@ -99,6 +118,8 @@ func mauth(c, authdb, user, password) (ok) {
     s1 = bson_binary(s1, "payload", bytes("n,," + cfirst_bare))
     s1 = bson_str(s1, "$db", authdb)
     r1 := mcmd(c, bson_finish(s1))
+    e1 := mongo_errtext(r1)
+    if e1 != "" { err = e1  return }
     convid, _ := json_get(r1, ".conversationId")
     sfp, _ := json_get(r1, ".payload")
     sf := m_unq(sfp)
@@ -117,54 +138,235 @@ func mauth(c, authdb, user, password) (ok) {
     s2 = bson_binary(s2, "payload", bytes(cfinal_bare + ",p=" + proof))
     s2 = bson_str(s2, "$db", authdb)
     r2 := mcmd(c, bson_finish(s2))
-    okv, _ := json_get(r2, ".ok")
-    if okv == "1" { ok = 1 }
+    err = mongo_errtext(r2)
     done2, _ := json_get(r2, ".done")
-    if done2 != "true" {
+    if err == "" && done2 != "true" {
         s3 := bson_i32(bson_new(), "saslContinue", 1)
         s3 = bson_i32(s3, "conversationId", parse_int(convid))
         s3 = bson_binary(s3, "payload", bytes(""))
         s3 = bson_str(s3, "$db", authdb)
         r3 := mcmd(c, bson_finish(s3))
+        err = mongo_errtext(r3)
     }
+}
+
+// ---- server errors ----
+
+func m_unesc(s) (r) {
+    q := m_unq(s)
+    r = ""
+    n := len(q)
+    i := 0
+    while i < n {
+        ch := charat(q, i)
+        if ch == "\\" && i + 1 < n {
+            d := charat(q, i + 1)
+            i = i + 2
+            h := 0
+            if d == "n" { r = r + "\n"  h = 1 }
+            if d == "t" { r = r + bytes_str(from_hex("09"))  h = 1 }
+            if d == "r" { r = r + bytes_str(from_hex("0d"))  h = 1 }
+            if d == "b" { r = r + bytes_str(from_hex("08"))  h = 1 }
+            if d == "f" { r = r + bytes_str(from_hex("0c"))  h = 1 }
+            if d == "/" { r = r + d  h = 1 }
+            if d == "\"" { r = r + d  h = 1 }
+            if d == "\\" { r = r + d  h = 1 }
+            if d == "u" && i + 4 <= n {
+                if substr(q, i, i + 2) == "00" {
+                    r = r + bytes_str(from_hex(substr(q, i + 2, i + 4)))
+                    i = i + 4
+                    h = 1
+                }
+            }
+            if h == 0 { r = r + "\\" + d }
+        } else {
+            r = r + ch
+            i = i + 1
+        }
+    }
+}
+
+// mongo_errtext reads a reply JSON: "" when it succeeded, else "<code>: <errmsg>" for
+// ok:0, the first writeErrors entry, or a writeConcernError. Code is 0 when unknown.
+func mongo_errtext(reply) (t) {
+    t = ""
+    okv, _ := json_get(reply, ".ok")
+    if okv == "" { t = "0: empty or malformed reply"  return }
+    we, e1 := json_get(reply, ".writeErrors[0]")
+    if e1 == "" {
+        code, _ := json_get(we, ".code")
+        msg, _ := json_get(we, ".errmsg")
+        t = code + ": " + m_unesc(msg)
+        return
+    }
+    if okv != "1" {
+        code, _ := json_get(reply, ".code")
+        msg, _ := json_get(reply, ".errmsg")
+        if code == "" { code = "0" }
+        t = code + ": " + m_unesc(msg)
+        return
+    }
+    wc, e2 := json_get(reply, ".writeConcernError")
+    if e2 == "" {
+        code, _ := json_get(wc, ".code")
+        msg, _ := json_get(wc, ".errmsg")
+        t = code + ": " + m_unesc(msg)
+    }
+}
+
+// mongo_errcode: the numeric code of a mongo_errtext string (0 for "" or unknown).
+func mongo_errcode(t) (code) {
+    code = 0
+    i := index(t, ":")
+    if i > 0 { code = parse_int(substr(t, 0, i)) }
 }
 
 // ---- handle-based operations ----
 
 func mins(c, db, coll, doc) (ok) {
+    e := minserr(c, db, coll, doc)
+    ok = 0
+    if e == "" { ok = 1 }
+}
+
+// minserr inserts one document; "" on success, else the server error text
+// (11000 = duplicate key).
+func minserr(c, db, coll, doc) (err) {
     docs := bson_finish(bson_subdoc(bson_new(), "0", doc))
     cmd := bson_str(bson_new(), "insert", coll)
     cmd = bson_subarr(cmd, "documents", docs)
     cmd = bson_str(cmd, "$db", db)
     reply := mcmd(c, bson_finish(cmd))
+    err = mongo_errtext(reply)
     n, _ := json_get(reply, ".n")
-    ok = 0
-    if n == "1" { ok = 1 }
+    if err == "" { if n != "1" { err = "0: insert not acknowledged" } }
 }
 
 func mfind(c, db, coll, filter) (docs) {
     cmd := bson_str(bson_new(), "find", coll)
     cmd = bson_subdoc(cmd, "filter", filter)
     cmd = bson_str(cmd, "$db", db)
-    reply := mcmd(c, bson_finish(cmd))
+    docs, _ = mfetch(c, db, coll, bson_finish(cmd))
+}
+
+// mfetch_more: one getMore step. inner = the batch's documents (comma-joined JSON),
+// next = the next cursor id ("0" when exhausted), err = the server error text or "".
+func mfetch_more(c, db, coll, cid) (inner, next, err) {
+    g := bson_i64(bson_new(), "getMore", parse_int(cid))
+    g = bson_str(g, "collection", coll)
+    g = bson_str(g, "$db", db)
+    rep := mcmd(c, bson_finish(g))
+    err = mongo_errtext(rep)
+    nb, _ := json_get(rep, ".cursor.nextBatch")
+    next, _ = json_get(rep, ".cursor.id")
+    inner = mongo_inner(nb)
+}
+
+// mfetch runs a find command (finished BSON) and follows the cursor with getMore.
+// Returns the JSON array of all docs; on a server error (the find or any getMore) docs is
+// "[]" and err has the text: never a truncated list that looks complete.
+func mfetch(c, db, coll, cmd) (docs, err) {
+    reply := mcmd(c, cmd)
+    err = mongo_errtext(reply)
     batch, _ := json_get(reply, ".cursor.firstBatch")
     cid, _ := json_get(reply, ".cursor.id")
     inner := mongo_inner(batch)
     while cid != "0" {
         if cid == "" { cid = "0" } else {
-            g := bson_i64(bson_new(), "getMore", parse_int(cid))
-            g = bson_str(g, "collection", coll)
-            g = bson_str(g, "$db", db)
-            rep := mcmd(c, bson_finish(g))
-            nb, _ := json_get(rep, ".cursor.nextBatch")
-            cid, _ = json_get(rep, ".cursor.id")
-            ni := mongo_inner(nb)
+            ni, nx, ge := mfetch_more(c, db, coll, cid)
+            if ge != "" {
+                err = ge
+                docs = "[]"
+                return
+            }
+            cid = nx
             if ni != "" {
                 if inner == "" { inner = ni } else { inner = inner + "," + ni }
             }
         }
     }
     docs = "[" + inner + "]"
+}
+
+// mfindx_cmd builds a find with a sort document (an empty sort = natural order) and a
+// limit (0 = all).
+func mfindx_cmd(db, coll, filter, sort, limit) (cmd) {
+    b := bson_str(bson_new(), "find", coll)
+    b = bson_subdoc(b, "filter", filter)
+    if len(sort) > 5 { b = bson_subdoc(b, "sort", sort) }
+    if limit > 0 { b = bson_i32(b, "limit", limit) }
+    b = bson_str(b, "$db", db)
+    cmd = bson_finish(b)
+}
+
+// mfindx: find with sort + limit; same getMore loop as mfind (so >101 docs paginate).
+// sort is a finished BSON doc, e.g. bson_finish(bson_i32(bson_new(), "ts", -1)).
+func mfindx(c, db, coll, filter, sort, limit) (docs) {
+    docs, _ = mfindx_err(c, db, coll, filter, sort, limit)
+}
+func mfindx_err(c, db, coll, filter, sort, limit) (docs, err) {
+    docs, err = mfetch(c, db, coll, mfindx_cmd(db, coll, filter, sort, limit))
+}
+
+// mupdate_cmd: one update statement (q, u, upsert, multi:false).
+func mupdate_cmd(db, coll, filter, update, upsert) (cmd) {
+    u := bson_subdoc(bson_new(), "q", filter)
+    u = bson_subdoc(u, "u", update)
+    u = bson_bool(u, "upsert", upsert)
+    u = bson_bool(u, "multi", 0)
+    arr := bson_finish(bson_subdoc(bson_new(), "0", bson_finish(u)))
+    b := bson_subarr(bson_str(bson_new(), "update", coll), "updates", arr)
+    b = bson_str(b, "$db", db)
+    cmd = bson_finish(b)
+}
+
+// mupdate updates ONE document matching filter with an update doc ($set, $setOnInsert,
+// $inc ... built by the caller). upsert 1 = insert when none matches. Returns matched +
+// upserted (the reply n), or -1 on a server error (use mupdate_err for the text).
+func mupdate(c, db, coll, filter, update, upsert) (n) {
+    n, _ = mupdate_err(c, db, coll, filter, update, upsert)
+}
+func mupdate_err(c, db, coll, filter, update, upsert) (n, err) {
+    reply := mcmd(c, mupdate_cmd(db, coll, filter, update, upsert))
+    err = mongo_errtext(reply)
+    nv, _ := json_get(reply, ".n")
+    n = parse_int(nv)
+    if err != "" { n = -1 }
+}
+
+// mindex_cmd: createIndexes for one index. keys is a finished doc like {field: 1}.
+func mindex_cmd(db, coll, name, keys, unique) (cmd) {
+    ix := bson_str(bson_subdoc(bson_new(), "key", keys), "name", name)
+    if unique != 0 { ix = bson_bool(ix, "unique", 1) }
+    arr := bson_finish(bson_subdoc(bson_new(), "0", bson_finish(ix)))
+    b := bson_subarr(bson_str(bson_new(), "createIndexes", coll), "indexes", arr)
+    b = bson_str(b, "$db", db)
+    cmd = bson_finish(b)
+}
+
+// mindex creates an index; idempotent (an identical existing index is success).
+// ok 1/0; mindex_err returns the error text ("" = ok), e.g. 85/86 = same name, other spec.
+func mindex(c, db, coll, name, keys, unique) (ok) {
+    e := mindex_err(c, db, coll, name, keys, unique)
+    ok = 0
+    if e == "" { ok = 1 }
+}
+func mindex_err(c, db, coll, name, keys, unique) (err) {
+    err = mongo_errtext(mcmd(c, mindex_cmd(db, coll, name, keys, unique)))
+}
+
+// mserver probes the server: isMaster (maxWireVersion; 8 = 4.2, higher = newer) then
+// buildInfo (version string, e.g. "4.2.1"). Fail-soft: maxWire 0 / version "" when refused.
+func mserver(c) (maxWire, version) {
+    a := bson_str(bson_i32(bson_new(), "isMaster", 1), "$db", "admin")
+    r := mcmd(c, bson_finish(a))
+    w, _ := json_get(r, ".maxWireVersion")
+    maxWire = parse_int(w)
+    b := bson_str(bson_i32(bson_new(), "buildInfo", 1), "$db", "admin")
+    r2 := mcmd(c, bson_finish(b))
+    v, _ := json_get(r2, ".version")
+    version = ""
+    if mongo_errtext(r2) == "" { version = m_unq(v) }
 }
 
 func mfindall(c, db, coll) (docs) { docs = mfind(c, db, coll, bson_finish(bson_new())) }
@@ -240,3 +442,13 @@ func mongo_delete(db, coll, filter) (n) { n = mdel(mongo_default, db, coll, filt
 func mongo_delete_by_id(db, coll, idhex) (n) { n = mdelid(mongo_default, db, coll, idhex) }
 func mongo_count(db, coll) (n) { n = mcount(mongo_default, db, coll) }
 func mongo_drop(db, coll) { mdrop(mongo_default, db, coll) }
+
+func mongo_insert_err(db, coll, doc) (err) { err = minserr(mongo_default, db, coll, doc) }
+func mongo_auth_err(authdb, user, password) (err) { err = mauth_err(mongo_default, authdb, user, password) }
+func mongo_update(db, coll, filter, update, upsert) (n) { n = mupdate(mongo_default, db, coll, filter, update, upsert) }
+func mongo_update_err(db, coll, filter, update, upsert) (n, err) { n, err = mupdate_err(mongo_default, db, coll, filter, update, upsert) }
+func mongo_index(db, coll, name, keys, unique) (ok) { ok = mindex(mongo_default, db, coll, name, keys, unique) }
+func mongo_index_err(db, coll, name, keys, unique) (err) { err = mindex_err(mongo_default, db, coll, name, keys, unique) }
+func mongo_find_sorted(db, coll, filter, sort, limit) (docs) { docs = mfindx(mongo_default, db, coll, filter, sort, limit) }
+func mongo_find_sorted_err(db, coll, filter, sort, limit) (docs, err) { docs, err = mfindx_err(mongo_default, db, coll, filter, sort, limit) }
+func mongo_server() (maxWire, version) { maxWire, version = mserver(mongo_default) }

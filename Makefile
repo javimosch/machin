@@ -32,6 +32,7 @@ mfl-test: build
 	$(BIN) test framework/json.src framework/tests/json_test.src
 	$(BIN) test framework/json.src framework/mcp.src framework/tests/mcp_test.src
 	$(BIN) test framework/bson.src framework/tests/bson_test.src
+	$(BIN) test framework/bson.src framework/mongo.src framework/tests/mongo_test.src
 	$(BIN) test framework/xml.src framework/tests/xml_test.src
 	$(BIN) test framework/reactive.src framework/tests/reactive_test.src
 	$(BIN) test framework/reactive.src framework/router.src framework/tests/router_test.src

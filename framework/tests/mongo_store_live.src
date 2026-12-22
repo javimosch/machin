@@ -1,0 +1,152 @@
+// mongo_store_live — live-server checks for the store-grade helpers in mongo.src
+// (mupdate/mindex/mfindx/mserver/errors). NEEDS a throwaway MongoDB: it creates and drops
+// the database "machin_store_live". Compose with the framework and run as a program:
+//   cat framework/bson.src framework/mongo.src framework/tests/mongo_store_live.src > /tmp/x.src
+//   machin encode /tmp/x.src > /tmp/x.mfl && machin run /tmp/x.mfl
+// Env: MONGO_HOST (127.0.0.1) MONGO_PORT (27017) MONGO_USER/MONGO_PASS (SCRAM-SHA-256 user
+// in "admin"; empty = no auth) MONGO_WIRE_MIN (0). Prints "PASS name" / "FAIL name ...";
+// exit code 1 on any failure. Wired into `go test` as the gated TestMongoStore.
+
+var live_fail = 0
+
+func chk(name, cond) {
+    if cond { println("PASS " + name) } else { println("FAIL " + name)  live_fail = live_fail + 1 }
+}
+
+func lv_doc(id, ts, tag) (d) {
+    b := bson_str(bson_new(), "_id", id)
+    b = bson_i32(b, "ts", ts)
+    b = bson_str(b, "tag", tag)
+    d = bson_finish(b)
+}
+
+func lv_id(id) (f) { f = bson_finish(bson_str(bson_new(), "_id", id)) }
+
+func main() {
+    host := env("MONGO_HOST")
+    if host == "" { host = "127.0.0.1" }
+    ps := env("MONGO_PORT")
+    if ps == "" { ps = "27017" }
+    user := env("MONGO_USER")
+    pass := env("MONGO_PASS")
+    wmin := parse_int(env("MONGO_WIRE_MIN"))
+    db := "machin_store_live"
+    c := mongo_open(host, parse_int(ps), "", "")
+    chk("connected", c.fd >= 0)
+
+    // server probe works without auth (fail-soft)
+    w, ver := mserver(c)
+    println("server wire=" + str(w) + " version=" + ver)
+    chk("server wire >= expected", w >= wmin && w > 0)
+    chk("server version non-empty", len(ver) > 0)
+
+    if user != "" {
+        // a wrong password must fail with a clear text, on a fresh connection
+        bad := mongo_open(host, parse_int(ps), "", "")
+        be := mauth_err(bad, "admin", user, pass + "x")
+        println("wrong password -> " + be)
+        chk("wrong password rejected", len(be) > 0)
+        chk("wrong password code 18", mongo_errcode(be) == 18)
+        chk("mauth wrong password returns 0", mauth(bad, "admin", user, pass + "x") == 0)
+        close(bad.fd)
+        ae := mauth_err(c, "admin", user, pass)
+        println("auth -> [" + ae + "]")
+        chk("SCRAM-SHA-256 login", ae == "")
+    }
+
+    mdrop(c, db, "t")
+    mdrop(c, db, "q")
+
+    // idempotent insert: upsert by _id with $setOnInsert, twice -> one document
+    soi := bson_finish(bson_subdoc(bson_new(), "$setOnInsert", bson_finish(bson_i32(bson_new(), "v", 7))))
+    n1 := mupdate(c, db, "t", lv_id("a"), soi, 1)
+    n2 := mupdate(c, db, "t", lv_id("a"), soi, 1)
+    chk("upsert 1st n==1", n1 == 1)
+    chk("upsert 2nd n==1 (matched)", n2 == 1)
+    chk("upsert twice -> one doc", mcount(c, db, "t") == 1)
+
+    // $set / $inc / CAS
+    s0 := bson_subdoc(bson_new(), "$set", bson_finish(bson_i32(bson_new(), "rev", 0)))
+    mupdate(c, db, "t", lv_id("cas"), bson_finish(s0), 1)
+    f := bson_finish(bson_i32(bson_str(bson_new(), "_id", "cas"), "rev", 0))
+    u := bson_finish(bson_subdoc(bson_new(), "$inc", bson_finish(bson_i32(bson_new(), "rev", 1))))
+    chk("CAS first wins n==1", mupdate(c, db, "t", f, u, 0) == 1)
+    chk("CAS second loses n==0", mupdate(c, db, "t", f, u, 0) == 0)
+    got := mfindid_s(c, db, "t", "cas")
+    chk("CAS rev incremented once", json_get_s(got, ".rev") == "1")
+
+    // update with an invalid operator -> -1 and error text
+    badu := bson_finish(bson_subdoc(bson_new(), "$bogus", bson_finish(bson_i32(bson_new(), "x", 1))))
+    nb, eb := mupdate_err(c, db, "t", lv_id("a"), badu, 0)
+    println("bad update -> " + str(nb) + " " + eb)
+    chk("server error -> -1", nb == -1)
+    chk("server error text non-empty", len(eb) > 0)
+
+    // unique index + duplicate key
+    keys := bson_finish(bson_i32(bson_new(), "tag", 1))
+    chk("mindex create", mindex(c, db, "q", "tag_1", keys, 1) == 1)
+    chk("mindex idempotent", mindex(c, db, "q", "tag_1", keys, 1) == 1)
+    chk("mindex same name other spec fails", mindex_err(c, db, "q", "tag_1", bson_finish(bson_i32(bson_new(), "ts", 1)), 0) != "")
+    chk("insert 1", minserr(c, db, "q", lv_doc("q1", 1, "dup")) == "")
+    de := minserr(c, db, "q", lv_doc("q2", 2, "dup"))
+    println("dup insert -> " + de)
+    chk("duplicate key code 11000 (insert)", mongo_errcode(de) == 11000)
+    dn, de2 := mupdate_err(c, db, "q", lv_id("q3"), bson_finish(bson_subdoc(bson_new(), "$set", bson_finish(bson_str(bson_new(), "tag", "dup")))), 1)
+    chk("duplicate key code 11000 (upsert)", mongo_errcode(de2) == 11000 && dn == -1)
+
+    // sorted + limited find
+    i := 0
+    while i < 250 {
+        mins(c, db, "t", lv_doc("d" + str(1000 + i), (i * 7) % 250, "x"))
+        i = i + 1
+    }
+    tsd := bson_finish(bson_i32(bson_new(), "ts", -1))
+    tag := bson_finish(bson_str(bson_new(), "tag", "x"))
+    top := mfindx(c, db, "t", tag, tsd, 3)
+    chk("limit 3 returns 3", json_len(top) == 3)
+    chk("sorted desc first ts=249", json_get_s(top, "[0].ts") == "249")
+    chk("sorted desc third ts=247", json_get_s(top, "[2].ts") == "247")
+    all := mfindx(c, db, "t", tag, bson_finish(bson_i32(bson_new(), "ts", 1)), 0)
+    chk("sorted find across getMore returns 250", json_len(all) == 250)
+    chk("sorted asc first ts=0", json_get_s(all, "[0].ts") == "0")
+    chk("sorted asc last ts=249 (past 101-doc batch)", json_get_s(all, "[249].ts") == "249")
+    lim := mfindx(c, db, "t", tag, tsd, 150)
+    chk("limit 150 (>101) returns 150", json_len(lim) == 150)
+    chk("limit 150 last ts=100", json_get_s(lim, "[149].ts") == "100")
+    _, fe := mfindx_err(c, db, "t", bson_finish(bson_subdoc(bson_new(), "$bogus", bson_finish(bson_new()))), tsd, 0)
+    chk("find error surfaced", len(fe) > 0)
+
+    // getMore on a killed cursor must surface the error, not look like a short list
+    fb := bson_str(bson_new(), "find", "t")
+    fb = bson_subdoc(fb, "filter", tag)
+    fb = bson_i32(fb, "batchSize", 5)
+    fb = bson_str(fb, "$db", db)
+    fr := mcmd(c, bson_finish(fb))
+    fcid, _ := json_get(fr, ".cursor.id")
+    chk("open cursor has an id", fcid != "" && fcid != "0")
+    kb := bson_str(bson_new(), "killCursors", "t")
+    kb = bson_subarr(kb, "cursors", bson_finish(bson_i64(bson_new(), "0", parse_int(fcid))))
+    kb = bson_str(kb, "$db", db)
+    mcmd(c, bson_finish(kb))
+    _, _, ge := mfetch_more(c, db, "t", fcid)
+    println("getMore on dead cursor -> " + ge)
+    chk("getMore error surfaced", len(ge) > 0)
+    chk("getMore CursorNotFound code 43", mongo_errcode(ge) == 43)
+
+    mdrop(c, db, "t")
+    mdrop(c, db, "q")
+    close(c.fd)
+    println("failures=" + str(live_fail))
+    if live_fail > 0 { exit(1) }
+}
+
+func json_get_s(j, path) (v) { v, _ = json_get(j, path) }
+type LvDoc struct { ts int }
+func json_len(arr) (n) {
+    rs := parse(arr, []LvDoc{})
+    n = len(rs)
+}
+func mfindid_s(c, db, coll, id) (doc) {
+    arr := mfind(c, db, coll, lv_id(id))
+    doc, _ = json_get(arr, "[0]")
+}
