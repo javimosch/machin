@@ -13,9 +13,16 @@
 // Payloads are bytes (NUL-safe). Set a read timeout with socket_timeout(fd, ms) so
 // mqtt_next returns err "timeout" instead of blocking. Incoming QoS 1 messages are
 // acknowledged automatically. For TLS (port 8883) the caller supplies the byte stream;
-// this client speaks over a plain fd.
+// use mqtt_connect_tls(fd, h, ...) with h from tls_client_fd_ca(fd, host, ca_pem). A TLS
+// read has no timeout reason: an empty read is reported as "eof".
 
-type MqttConn struct { fd int  buf []bytes }
+type MqttConn struct { fd int  tls int  buf []bytes }
+
+// write to the TLS handle when there is one, else the plain fd
+func mq_send(c, b) (n) {
+    if c.tls != 0 { n = tls_write_bytes(c.tls, b) return }
+    n = write_bytes(c.fd, b)
+}
 
 func mq_hexd(n) (s) {
     s = substr("0123456789abcdef", n, n + 1)
@@ -58,7 +65,9 @@ func mq_packet(first, body) (b) {
 func mq_fill(c, need) (why) {
     why = ""
     while len(c.buf[0]) < need {
-        chunk, w := sock_read(c.fd)
+        chunk := bytes("")
+        w := ""
+        if c.tls != 0 { chunk = tls_read_bytes(c.tls) } else { chunk, w = sock_read(c.fd) }
         if len(chunk) == 0 {
             why = w
             if why == "" { why = "eof" }
@@ -98,12 +107,29 @@ func mq_read(c) (first, body, why) {
 func mqtt_attach(fd) (c) {
     bx := []bytes{}
     bx = append(bx, bytes(""))
-    c = MqttConn{fd: fd, buf: bx}
+    c = MqttConn{fd: fd, tls: 0, buf: bx}
+}
+
+// mqtt_attach_tls: like mqtt_attach over a tls handle from tls_client_fd / tls_client_fd_ca
+// (port 8883). Call mqtt_connect_tls instead of mqtt_connect to handshake in one step.
+func mqtt_attach_tls(fd, h) (c) {
+    c = mqtt_attach(fd)
+    c.tls = h
 }
 
 // CONNECT -> (conn, rc). rc 0 = accepted; 1..5 = the broker's refusal code; -1 = no CONNACK.
 func mqtt_connect(fd, client_id, user, pass, keepalive) (c, rc) {
     c = mqtt_attach(fd)
+    rc = mqtt_hello(c, client_id, user, pass, keepalive)
+}
+
+// mqtt_connect_tls: CONNECT over a TLS handle h (the fd it wraps stays the owner of the socket)
+func mqtt_connect_tls(fd, h, client_id, user, pass, keepalive) (c, rc) {
+    c = mqtt_attach_tls(fd, h)
+    rc = mqtt_hello(c, client_id, user, pass, keepalive)
+}
+
+func mqtt_hello(c, client_id, user, pass, keepalive) (rc) {
     flags := 2
     if user != "" { flags = flags + 128 }
     if user != "" && pass != "" { flags = flags + 64 }
@@ -113,7 +139,7 @@ func mqtt_connect(fd, client_id, user, pass, keepalive) (c, rc) {
     body = bytes_concat(body, mq_field(client_id))
     if user != "" { body = bytes_concat(body, mq_field(user)) }
     if user != "" && pass != "" { body = bytes_concat(body, mq_field(pass)) }
-    write_bytes(fd, mq_packet(16, body))
+    mq_send(c, mq_packet(16, body))
     rc = 0 - 1
     first, rb, why := mq_read(c)
     if why != "" { return }
@@ -126,7 +152,7 @@ func mqtt_subscribe(c, topic, qos) (granted) {
     granted = 0 - 1
     body := bytes_concat(mq_u16(1), mq_field(topic))
     body = bytes_concat(body, mq_u8(qos))
-    write_bytes(c.fd, mq_packet(130, body))
+    mq_send(c, mq_packet(130, body))
     i := 0
     while i < 64 {
         first, rb, why := mq_read(c)
@@ -143,7 +169,7 @@ func mqtt_subscribe(c, topic, qos) (granted) {
 func mqtt_unsubscribe(c, topic) (ok) {
     ok = 0
     body := bytes_concat(mq_u16(2), mq_field(topic))
-    write_bytes(c.fd, mq_packet(162, body))
+    mq_send(c, mq_packet(162, body))
     i := 0
     while i < 64 {
         first, rb, why := mq_read(c)
@@ -156,14 +182,14 @@ func mqtt_unsubscribe(c, topic) (ok) {
 // PUBLISH at QoS 0 (fire and forget) -> bytes written, <0 on error
 func mqtt_publish(c, topic, payload) (n) {
     body := bytes_concat(mq_field(topic), payload)
-    n = write_bytes(c.fd, mq_packet(48, body))
+    n = mq_send(c, mq_packet(48, body))
 }
 
 // PUBLISH at QoS 1 with packet id `id` (1..65535); waits for the PUBACK -> 1 acked, 0 not
 func mqtt_publish1(c, topic, payload, id) (ok) {
     ok = 0
     body := bytes_concat(bytes_concat(mq_field(topic), mq_u16(id)), payload)
-    write_bytes(c.fd, mq_packet(50, body))
+    mq_send(c, mq_packet(50, body))
     i := 0
     while i < 64 {
         first, rb, why := mq_read(c)
@@ -189,7 +215,7 @@ func mqtt_next(c) (topic, payload, err) {
             qos := (first / 2) % 4
             if qos > 0 {
                 if len(rb) < at + 2 { err = "malformed"  return }
-                write_bytes(c.fd, mq_packet(64, bytes_sub(rb, at, at + 2)))
+                mq_send(c, mq_packet(64, bytes_sub(rb, at, at + 2)))
                 at = at + 2
             }
             payload = bytes_sub(rb, at, len(rb))
@@ -201,10 +227,11 @@ func mqtt_next(c) (topic, payload, err) {
 
 // PINGREQ (keep-alive); call it more often than the keepalive passed to mqtt_connect
 func mqtt_ping(c) (n) {
-    n = write_bytes(c.fd, mq_packet(192, bytes("")))
+    n = mq_send(c, mq_packet(192, bytes("")))
 }
 
 func mqtt_disconnect(c) {
-    write_bytes(c.fd, mq_packet(224, bytes("")))
+    mq_send(c, mq_packet(224, bytes("")))
+    if c.tls != 0 { tls_close(c.tls) return }
     close(c.fd)
 }
