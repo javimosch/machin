@@ -1,0 +1,197 @@
+// ftps.src — a minimal explicit-TLS FTPS client (RFC 4217) whose data connections resume
+// the control connection's TLS session, as servers with require_ssl_reuse=YES demand.
+//
+//   f, err := ftps_connect(host, port, ca_pem, user, pass)   // err "" on success
+//   data, err := ftps_retr(f, path)                          // download a file
+//   err := ftps_stor(f, path, data)                          // upload a file
+//   ftps_close(f)
+//
+// ca_pem "" verifies against the public CA bundle, else only the given PEM CA(s).
+// Passive mode only (EPSV, falling back to PASV); the data host is the control host.
+
+type Ftps struct {
+    tls  int
+    host string
+    ca   string
+    sess string
+    buf  []bytes
+}
+
+func ftps_fill(f) (ok) {
+    chunk := tls_read_bytes(f.tls)
+    if len(chunk) == 0 { ok = 0 } else {
+        f.buf[0] = bytes_concat(f.buf[0], chunk)
+        ok = 1
+    }
+}
+
+// ftps_line returns the next CRLF-terminated line from the control channel, ok=0 on EOF.
+func ftps_line(f) (line, ok) {
+    line = ""
+    ok = 0
+    while 1 == 1 {
+        idx := bytes_index(f.buf[0], bytes("\n"), 0)
+        if idx >= 0 {
+            line = trim(bytes_str(bytes_sub(f.buf[0], 0, idx)))
+            f.buf[0] = bytes_sub(f.buf[0], idx + 1, len(f.buf[0]))
+            ok = 1
+            return
+        }
+        if ftps_fill(f) == 0 { return }
+    }
+}
+
+// ftps_reply reads a (possibly multi-line) reply -> (code, text).
+func ftps_reply(f) (code, text) {
+    code = 0
+    text = ""
+    line, ok := ftps_line(f)
+    if ok == 0 { return }
+    if len(line) < 3 { return }
+    code = parse_int(substr(line, 0, 3))
+    text = line
+    if len(line) > 3 {
+        if charat(line, 3) == "-" {
+            while 1 == 1 {
+                l2, ok2 := ftps_line(f)
+                if ok2 == 0 { return }
+                if len(l2) >= 4 {
+                    if substr(l2, 0, 3) == substr(line, 0, 3) {
+                        if charat(l2, 3) == " " { text = l2 return }
+                    }
+                }
+            }
+        }
+    }
+}
+
+func ftps_cmd(f, c) (code, text) {
+    tls_write(f.tls, c + "\r\n")
+    code, text = ftps_reply(f)
+}
+
+// ftps_connect dials, upgrades with AUTH TLS, then logs in with PBSZ 0 / PROT P.
+func ftps_connect(host, port, ca_pem, user, pass) (f, err) {
+    fd := dial(host, port)
+    f = Ftps{tls: 0, host: host, ca: ca_pem, sess: "", buf: []bytes{bytes("")}}
+    err = ""
+    if fd < 0 { err = "dial failed" return }
+    // the greeting and AUTH TLS are plaintext; read byte-wise up to the first newline
+    g := ""
+    while 1 == 1 {
+        c := read_bytes(fd)
+        if len(c) == 0 { close(fd) err = "no greeting" return }
+        g = g + bytes_str(c)
+        if contains(g, "\n") { break }
+    }
+    if substr(g, 0, 3) != "220" { close(fd) err = "greeting: " + trim(g) return }
+    write(fd, "AUTH TLS\r\n")
+    a := ""
+    while 1 == 1 {
+        c := read_bytes(fd)
+        if len(c) == 0 { close(fd) err = "no AUTH reply" return }
+        a = a + bytes_str(c)
+        if contains(a, "\n") { break }
+    }
+    if substr(a, 0, 3) != "234" { close(fd) err = "AUTH TLS: " + trim(a) return }
+    h := 0
+    if ca_pem == "" { h = tls_client_fd(fd, host) } else { h = tls_client_fd_ca(fd, host, ca_pem) }
+    if h == 0 { close(fd) err = "TLS handshake failed" return }
+    f.tls = h
+    code, text := ftps_cmd(f, "USER " + user)
+    if code == 331 {
+        code, text = ftps_cmd(f, "PASS " + pass)
+    }
+    if code != 230 { err = "login: " + text return }
+    code, text = ftps_cmd(f, "PBSZ 0")
+    if code != 200 { err = "PBSZ: " + text return }
+    code, text = ftps_cmd(f, "PROT P")
+    if code != 200 { err = "PROT P: " + text return }
+    code, text = ftps_cmd(f, "TYPE I")
+    if code != 200 { err = "TYPE I: " + text return }
+    // the control channel's session, for the data connections to resume
+    f.sess = tls_session_get(h)
+}
+
+// ftps_pasv_port extracts the data port from a 227 (a,b,c,d,p1,p2) or 229 (|||port|) reply.
+func ftps_pasv_port(code, text) (port) {
+    port = -1
+    if code == 229 {
+        i := index(text, "(")
+        if i < 0 { return }
+        parts := split(substr(text, i + 1, len(text)), "|")
+        if len(parts) < 4 { return }
+        port = parse_int(parts[3])
+        return
+    }
+    if code == 227 {
+        i := index(text, "(")
+        if i < 0 { return }
+        j := index(text, ")")
+        if j < i { return }
+        n := split(substr(text, i + 1, j), ",")
+        if len(n) != 6 { return }
+        port = parse_int(n[4]) * 256 + parse_int(n[5])
+    }
+}
+
+// ftps_data opens a passive data connection that resumes the control session -> tls handle (0 on fail).
+func ftps_data(f) (h, err) {
+    h = 0
+    err = ""
+    code, text := ftps_cmd(f, "EPSV")
+    if code != 229 { code, text = ftps_cmd(f, "PASV") }
+    port := ftps_pasv_port(code, text)
+    if port < 0 { err = "passive mode: " + text return }
+    fd := dial(f.host, port)
+    if fd < 0 { err = "data dial failed" return }
+    // the data command must be issued before the TLS handshake on some servers; callers do
+    h = fd
+}
+
+// ftps_retr downloads path -> (data, err).
+func ftps_retr(f, path) (data, err) {
+    data = bytes("")
+    fd, err := ftps_data(f)
+    if err != "" { return }
+    code, text := ftps_cmd(f, "RETR " + path)
+    if code != 150 {
+        if code != 125 { close(fd) err = "RETR: " + text return }
+    }
+    dh := tls_client_fd_resume(fd, f.host, f.ca, f.sess)
+    if dh == 0 { close(fd) err = "data TLS handshake failed" return }
+    while 1 == 1 {
+        c := tls_read_bytes(dh)
+        if len(c) == 0 { break }
+        data = bytes_concat(data, c)
+    }
+    tls_close(dh)
+    code, text = ftps_reply(f)
+    if code != 226 { err = "transfer: " + text }
+}
+
+// ftps_stor uploads data to path -> err.
+func ftps_stor(f, path, data) (err) {
+    fd, e := ftps_data(f)
+    if e != "" { err = e return }
+    code, text := ftps_cmd(f, "STOR " + path)
+    if code != 150 {
+        if code != 125 { close(fd) err = "STOR: " + text return }
+    }
+    dh := tls_client_fd_resume(fd, f.host, f.ca, f.sess)
+    if dh == 0 { close(fd) err = "data TLS handshake failed" return }
+    n := tls_write_bytes(dh, data)
+    if n < 0 { tls_close(dh) err = "data write failed" return }
+    // TLS 1.3 session tickets sit unread in our receive buffer; closing at once turns into a
+    // TCP RST that can discard the tail of the upload on the server, so give it time to drain.
+    sleep(100)
+    tls_close(dh)
+    code, text = ftps_reply(f)
+    err = ""
+    if code != 226 { err = "transfer: " + text }
+}
+
+func ftps_close(f) {
+    tls_write(f.tls, "QUIT\r\n")
+    tls_close(f.tls)
+}
