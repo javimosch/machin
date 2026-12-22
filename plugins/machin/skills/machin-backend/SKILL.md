@@ -59,6 +59,16 @@ finalize with `bson_finish`. `_id` ObjectIds decode to a hex string; query by it
 `mongo_find_by_id`. SCRAM-SHA-256 auth, doubles, and cursor pagination (`getMore`) are all
 handled.
 
+**Store-grade Mongo helpers** (single-document writes; plain TCP, no TLS/SRV/replica sets/
+transactions; SCRAM-SHA-256 needs a user created with that mechanism):
+`mupdate(c,db,coll,filter,update,upsert) -> n` (one update; n = matched+upserted, -1 on error),
+`mindex(c,db,coll,name,keys,unique)` (idempotent createIndexes), `mfindx(c,db,coll,filter,sort,limit)`
+(sort doc + limit, 0 = all, getMore-paginated), `mserver(c) -> (maxWire, version)` (wire 8 = 4.2),
+twins `mongo_update/mongo_index/mongo_find_sorted/mongo_server`. Errors: `minserr`/`mupdate_err`/
+`mindex_err`/`mfindx_err`/`mauth_err` return `"<code>: <errmsg>"` (`""` = ok) and
+`mongo_errcode(text) == 11000` means duplicate key. Idempotent insert = upsert by `_id` with
+`$setOnInsert`; compare-and-swap = filter `{_id, rev:N}` + `$inc rev` (n==1 won, n==0 lost).
+
 ## Connection pooling (a concurrent server)
 
 machweb runs each request in its own goroutine, so a **shared single connection would

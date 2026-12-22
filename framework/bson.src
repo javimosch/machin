@@ -103,6 +103,7 @@ func bs_val(b, i, t) (vj, nxt) {
     if t == 8  { vj = "false"  if byte_at(b, i) == 1 { vj = "true" }  nxt = i + 1 }
     if t == 10 { vj = "null"  nxt = i }                          // null
     if t == 7  { vj = bs_jstr(to_hex(bytes_sub(b, i, i + 12)))  nxt = i + 12 }  // ObjectId -> hex
+    if t == 17 { vj = str(bs_le64(b, i))  nxt = i + 8 }          // timestamp -> number
     if t == 1  { vj = str(f64_from_bits(bs_le64(b, i)))  nxt = i + 8 }          // double
     if t == 5  {                                                 // binary (subtype byte then data)
         blen := bs_le32(b, i)
