@@ -60,6 +60,15 @@ func test_find_cmd_shape() {
     assert_eq_str(jg(j2, ".limit"), "", "limit 0 = all, field omitted")
 }
 
+func test_unesc() {
+    assert_eq_str(m_unesc("\"a\\nb\""), "a\nb", "newline escape")
+    assert_eq_str(m_unesc("\"x\\u0009y\""), "x" + bytes_str(from_hex("09")) + "y", "control char as u00XX")
+    assert_eq_str(m_unesc("\"a\\\\b\""), "a\\b", "escaped backslash")
+    assert_eq_str(m_unesc("\"say \\\"hi\\\"\""), "say \"hi\"", "escaped quote")
+    assert_eq_str(m_unesc("\"\\\\nx\""), "\\nx", "backslash then n is not a newline")
+    assert_eq_str(mongo_errtext("{\"ok\":0,\"code\":9,\"errmsg\":\"line1\\nline2\"}"), "9: line1\nline2", "errmsg with a newline")
+}
+
 func test_errtext_ok_and_errors() {
     assert_eq_str(mongo_errtext("{\"ok\":1,\"n\":1}"), "", "ok reply has no error")
     assert_eq_str(mongo_errtext(""), "0: empty or malformed reply", "empty reply")
@@ -97,6 +106,7 @@ func main() {
     test_update_cmd_operators()
     test_index_cmd_shape()
     test_find_cmd_shape()
+    test_unesc()
     test_errtext_ok_and_errors()
     test_errtext_from_real_bson()
     test_timestamp_decodes()

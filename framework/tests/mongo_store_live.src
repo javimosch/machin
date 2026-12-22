@@ -116,6 +116,23 @@ func main() {
     _, fe := mfindx_err(c, db, "t", bson_finish(bson_subdoc(bson_new(), "$bogus", bson_finish(bson_new()))), tsd, 0)
     chk("find error surfaced", len(fe) > 0)
 
+    // getMore on a killed cursor must surface the error, not look like a short list
+    fb := bson_str(bson_new(), "find", "t")
+    fb = bson_subdoc(fb, "filter", tag)
+    fb = bson_i32(fb, "batchSize", 5)
+    fb = bson_str(fb, "$db", db)
+    fr := mcmd(c, bson_finish(fb))
+    fcid, _ := json_get(fr, ".cursor.id")
+    chk("open cursor has an id", fcid != "" && fcid != "0")
+    kb := bson_str(bson_new(), "killCursors", "t")
+    kb = bson_subarr(kb, "cursors", bson_finish(bson_i64(bson_new(), "0", parse_int(fcid))))
+    kb = bson_str(kb, "$db", db)
+    mcmd(c, bson_finish(kb))
+    _, _, ge := mfetch_more(c, db, "t", fcid)
+    println("getMore on dead cursor -> " + ge)
+    chk("getMore error surfaced", len(ge) > 0)
+    chk("getMore CursorNotFound code 43", mongo_errcode(ge) == 43)
+
     mdrop(c, db, "t")
     mdrop(c, db, "q")
     close(c.fd)

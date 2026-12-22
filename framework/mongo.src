@@ -140,21 +140,50 @@ func mauth_err(c, authdb, user, password) (err) {
     r2 := mcmd(c, bson_finish(s2))
     err = mongo_errtext(r2)
     done2, _ := json_get(r2, ".done")
-    if done2 != "true" {
+    if err == "" && done2 != "true" {
         s3 := bson_i32(bson_new(), "saslContinue", 1)
         s3 = bson_i32(s3, "conversationId", parse_int(convid))
         s3 = bson_binary(s3, "payload", bytes(""))
         s3 = bson_str(s3, "$db", authdb)
         r3 := mcmd(c, bson_finish(s3))
+        err = mongo_errtext(r3)
     }
 }
 
 // ---- server errors ----
 
 func m_unesc(s) (r) {
-    r = m_unq(s)
-    r = replace(r, "\\\"", "\"")
-    r = replace(r, "\\\\", "\\")
+    q := m_unq(s)
+    r = ""
+    n := len(q)
+    i := 0
+    while i < n {
+        ch := charat(q, i)
+        if ch == "\\" && i + 1 < n {
+            d := charat(q, i + 1)
+            i = i + 2
+            h := 0
+            if d == "n" { r = r + "\n"  h = 1 }
+            if d == "t" { r = r + bytes_str(from_hex("09"))  h = 1 }
+            if d == "r" { r = r + bytes_str(from_hex("0d"))  h = 1 }
+            if d == "b" { r = r + bytes_str(from_hex("08"))  h = 1 }
+            if d == "f" { r = r + bytes_str(from_hex("0c"))  h = 1 }
+            if d == "/" { r = r + d  h = 1 }
+            if d == "\"" { r = r + d  h = 1 }
+            if d == "\\" { r = r + d  h = 1 }
+            if d == "u" && i + 4 <= n {
+                if substr(q, i, i + 2) == "00" {
+                    r = r + bytes_str(from_hex(substr(q, i + 2, i + 4)))
+                    i = i + 4
+                    h = 1
+                }
+            }
+            if h == 0 { r = r + "\\" + d }
+        } else {
+            r = r + ch
+            i = i + 1
+        }
+    }
 }
 
 // mongo_errtext reads a reply JSON: "" when it succeeded, else "<code>: <errmsg>" for
@@ -220,8 +249,22 @@ func mfind(c, db, coll, filter) (docs) {
     docs, _ = mfetch(c, db, coll, bson_finish(cmd))
 }
 
+// mfetch_more: one getMore step. inner = the batch's documents (comma-joined JSON),
+// next = the next cursor id ("0" when exhausted), err = the server error text or "".
+func mfetch_more(c, db, coll, cid) (inner, next, err) {
+    g := bson_i64(bson_new(), "getMore", parse_int(cid))
+    g = bson_str(g, "collection", coll)
+    g = bson_str(g, "$db", db)
+    rep := mcmd(c, bson_finish(g))
+    err = mongo_errtext(rep)
+    nb, _ := json_get(rep, ".cursor.nextBatch")
+    next, _ = json_get(rep, ".cursor.id")
+    inner = mongo_inner(nb)
+}
+
 // mfetch runs a find command (finished BSON) and follows the cursor with getMore.
-// Returns the JSON array of all docs; on a server error docs is "[]" and err has the text.
+// Returns the JSON array of all docs; on a server error (the find or any getMore) docs is
+// "[]" and err has the text: never a truncated list that looks complete.
 func mfetch(c, db, coll, cmd) (docs, err) {
     reply := mcmd(c, cmd)
     err = mongo_errtext(reply)
@@ -230,13 +273,13 @@ func mfetch(c, db, coll, cmd) (docs, err) {
     inner := mongo_inner(batch)
     while cid != "0" {
         if cid == "" { cid = "0" } else {
-            g := bson_i64(bson_new(), "getMore", parse_int(cid))
-            g = bson_str(g, "collection", coll)
-            g = bson_str(g, "$db", db)
-            rep := mcmd(c, bson_finish(g))
-            nb, _ := json_get(rep, ".cursor.nextBatch")
-            cid, _ = json_get(rep, ".cursor.id")
-            ni := mongo_inner(nb)
+            ni, nx, ge := mfetch_more(c, db, coll, cid)
+            if ge != "" {
+                err = ge
+                docs = "[]"
+                return
+            }
+            cid = nx
             if ni != "" {
                 if inner == "" { inner = ni } else { inner = inner + "," + ni }
             }

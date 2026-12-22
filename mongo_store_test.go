@@ -32,7 +32,7 @@ func TestMongoStore(t *testing.T) {
 	for _, f := range []string{"framework/bson.src", "framework/mongo.src", "framework/tests/mongo_store_live.src"} {
 		b, err := os.ReadFile(f)
 		if err != nil {
-			t.Skip(f + " not found")
+			t.Fatalf("MACHIN_MONGO_TEST is set but %s cannot be read: %v", f, err)
 		}
 		src.Write(b)
 		src.WriteString("\n")
