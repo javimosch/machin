@@ -150,3 +150,28 @@ func main() {
 		t.Fatalf("unexpected output:\n%q", out)
 	}
 }
+
+// The guide tells callers of listen(port) to use listen_on_err("", port) when
+// they want the failure reason (#807). The empty host means every interface, so
+// it must collide with a wildcard holder exactly as listen(port) would.
+func TestListenOnErrEmptyHostMatchesListen(t *testing.T) {
+	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Skipf("no loopback available: %v", err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	out, err := RunCaptured(progFromSrc(t, fmt.Sprintf(`
+func main() {
+    fd, why := listen_on_err("", %d)
+    println(fd)
+    println(why)
+}`, port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "-1\n") || !strings.Contains(strings.ToLower(out), "in use") {
+		t.Fatalf("empty host should report the taken port; got:\n%s", out)
+	}
+}
