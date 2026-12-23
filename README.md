@@ -100,7 +100,7 @@ by default — set `CC` to override it, e.g. `CC=clang machin build app.mfl -o a
 web apps? See the [`machin-web` skill](skills/machin-web/SKILL.md).
 
 Prefer to fetch the binary yourself? Every [release](https://github.com/javimosch/machin/releases)
-ships static `linux`/`darwin` × `amd64`/`arm64` binaries plus a `SHA256SUMS.txt`:
+ships static `linux` `amd64`/`arm64` binaries plus a `SHA256SUMS.txt`:
 
 ```bash
 curl -fsSLO https://github.com/javimosch/machin/releases/latest/download/machin-<tag>-<os>-<arch>

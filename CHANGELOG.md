@@ -6,6 +6,8 @@
 
 Check before upgrading:
 
+- Releases now ship Linux binaries only (`linux` `amd64` and `arm64` plus
+  `SHA256SUMS.txt`). The `darwin` and `windows` assets are no longer built.
 - `listen_on` and `listen_on_err` now reject ports outside 0..65535 (#925).
 - A `go` spawn gets its own box for captured strings (#885): a correctness fix for
   strings captured by goroutines, with no source change needed.
