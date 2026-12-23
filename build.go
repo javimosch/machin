@@ -413,6 +413,9 @@ func BuildBinaryLinked(prog *Program, outPath string, safe, static bool, link Li
 	}
 
 	args = append(args, link.CFlags...)
+	if usesTLS || usesCrypto || usesSodium {
+		args = append(args, darwinOpenSSLFlags(runtime.GOOS, os.Getenv, fileExists)...)
+	}
 
 	var libs []string
 	for _, ed := range prog.Externs {
@@ -781,4 +784,27 @@ func RunCaptured(prog *Program) (string, error) {
 		err = fmt.Errorf("%w; stderr:\n%s", err, strings.TrimRight(string(ee.Stderr), "\n"))
 	}
 	return string(out), err
+}
+
+// darwinOpenSSLFlags returns -I/-L flags for a keg-only Homebrew OpenSSL (#852).
+// On macOS the default cc search path does not contain openssl@3, so -lssl
+// fails to link. OPENSSL_PREFIX / OPENSSL_DIR win, then the Homebrew prefixes.
+// It is a no-op off darwin and when no prefix has include/openssl/ssl.h.
+func darwinOpenSSLFlags(goos string, getenv func(string) string, exists func(string) bool) []string {
+	if goos != "darwin" {
+		return nil
+	}
+	var prefixes []string
+	for _, k := range []string{"OPENSSL_PREFIX", "OPENSSL_DIR"} {
+		if v := getenv(k); v != "" {
+			prefixes = append(prefixes, v)
+		}
+	}
+	prefixes = append(prefixes, "/opt/homebrew/opt/openssl@3", "/usr/local/opt/openssl@3")
+	for _, p := range prefixes {
+		if exists(p + "/include/openssl/ssl.h") {
+			return []string{"-I" + p + "/include", "-L" + p + "/lib"}
+		}
+	}
+	return nil
 }
