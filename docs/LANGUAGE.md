@@ -1072,7 +1072,8 @@ no ObjC objects cross the boundary. Hand results back through return values or
 out-parameters, not callbacks, when you can. If a framework delivers results on
 its own thread, have the shim queue them and expose a polling function that
 machin calls from its own goroutine, rather than calling into machin from a
-foreign thread. This recipe is untested on a macOS runner so far (see #852).
+foreign thread. CI runs an informational macOS arm64 smoke job (hello world +
+core tests); the shim recipe itself is not exercised there yet (see #852).
 
 ---
 
