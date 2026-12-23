@@ -351,6 +351,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: install OpenSSL (keg-only on Homebrew)
+        run: brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
       - name: build the compiler
         run: go build -o /tmp/machin .
       - name: compile and run hello world natively
@@ -364,7 +366,7 @@ jobs:
       # which Go <=1.22's internal linker does not emit (golang/go#68678);
       # linking through clang adds it.
       - name: core tests
-        run: go test -count=1 -timeout 4m -run 'TestExamples|TestCheck|TestParse' -ldflags=-linkmode=external .
+        run: go test -count=1 -timeout 4m -run 'TestDarwinOpenSSL|TestTLS|TestExamples|TestCheck|TestParse' -ldflags=-linkmode=external .
 
   # The required status check. always() matters: a job skipped because a
   # dependency failed would count as a PASSING required check.
