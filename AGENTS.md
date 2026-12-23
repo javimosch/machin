@@ -289,9 +289,8 @@ GitHub release.
    git tag -a vX.Y.Z -m "MFL vX.Y.Z" && git push origin vX.Y.Z
    ```
 
-4. The workflow builds `machin-vX.Y.Z-<os>-<arch>` for **linux/{amd64,arm64}**,
-   **darwin/{amd64,arm64}**, and **windows/amd64** (`.exe`), plus
-   `SHA256SUMS.txt`, and publishes them. Watch it:
+4. The workflow builds `machin-vX.Y.Z-<os>-<arch>` for **linux/{amd64,arm64}** (Linux is the only
+   release target), plus `SHA256SUMS.txt`, and publishes them. Watch it:
    ```bash
    gh run list --workflow=release.yml --limit 1
    gh run watch <run-id> --exit-status
