@@ -318,6 +318,10 @@ const cRuntime = `#define _GNU_SOURCE
 #if !defined(__wasm__) && !defined(_WIN32)
 #include <sys/mman.h>   /* mmap_file / madvise_free — POSIX-only; wasi-libc has no mmap (#463), Windows has no mmap (#517) */
 #include <sys/wait.h>   /* WEXITSTATUS — Windows system() returns the exit code directly */
+#include <spawn.h>      /* posix_spawn — process spawning that skips pthread_atfork handlers (#954) */
+#if defined(__APPLE__)
+#include <crt_externs.h> /* _NSGetEnviron — the macOS SDK never declares environ */
+#endif
 #endif
 #ifndef __wasm__
 #include <signal.h>     /* mingw-w64 ships signal.h; SIGPIPE just doesn't exist there (guarded at use) */
@@ -5010,6 +5014,46 @@ static int64_t mfl_fsync(const char* path) {
 #include <sys/wait.h>
 #define MFL_MAXPROC 64
 static struct { pid_t pid; int wfd, rfd; char buf[4096]; int pos, n; } mfl_procs[MFL_MAXPROC + 1];
+/* environ for posix_spawn's envp: the BSD/macOS SDKs do not declare it (the
+   symbol lives in the main executable there), so resolve it via _NSGetEnviron;
+   elsewhere the unistd.h declaration (or this extern) provides it. */
+static char** mfl_environ(void) {
+#if defined(__APPLE__)
+    return *_NSGetEnviron();
+#else
+    extern char **environ;
+    return environ;
+#endif
+}
+/* Process spawning goes through posix_spawn + waitpid, never system()/fork():
+   POSIX requires posix_spawn NOT to run pthread_atfork child handlers while
+   fork() does, and in a threaded host process (an SDL window, a JVM-embedded
+   library) a child handler that touches a lock a sibling thread held at fork
+   time wedges the child before exec — the spawner then waits on it forever.
+   That is #954: exec()/system() inside a goroutine never returned on the SDL
+   host while the same call on the main thread did. The child is /bin/sh -c,
+   exactly what system() runs; the return is the raw wait status system()
+   returns, or -1 when the spawn or the wait itself fails. */
+static int mfl_spawn_wait(char* const argv[]) {
+    posix_spawnattr_t attr;
+    posix_spawnattr_t* ap = NULL;
+    if (posix_spawnattr_init(&attr) == 0) {
+        sigset_t defs;
+        sigemptyset(&defs);
+        sigaddset(&defs, SIGCHLD); /* the child's own children must not be auto-reaped */
+        posix_spawnattr_setsigdefault(&attr, &defs);
+        posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+        ap = &attr;
+    }
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, "/bin/sh", NULL, ap, argv, mfl_environ());
+    if (ap) posix_spawnattr_destroy(&attr);
+    if (rc != 0) return -1;
+    int st = 0;
+    pid_t w;
+    do { w = waitpid(pid, &st, 0); } while (w < 0 && errno == EINTR);
+    return w < 0 ? -1 : st;
+}
 static int64_t mfl_proc_spawn(const char* cmd) {
     int h = 1;
     while (h <= MFL_MAXPROC && mfl_procs[h].pid) h++;
@@ -5019,15 +5063,30 @@ static int64_t mfl_proc_spawn(const char* cmd) {
     if (pipe(out) < 0) { close(in[0]); close(in[1]); return -1; }
     signal(SIGPIPE, SIG_IGN);
     fflush(NULL);
-    pid_t pid = fork();
-    if (pid < 0) { close(in[0]); close(in[1]); close(out[0]); close(out[1]); return -1; }
-    if (pid == 0) {
-        dup2(in[0], 0); dup2(out[1], 1);
-        close(in[0]); close(in[1]); close(out[0]); close(out[1]);
-        for (int i = 1; i <= MFL_MAXPROC; i++) if (mfl_procs[i].pid) { close(mfl_procs[i].wfd); close(mfl_procs[i].rfd); }
-        execl("/bin/sh", "sh", "-c", cmd, (char*)NULL);
-        _exit(127);
+    /* File actions give the child the fd layout the fork+dup2 child had:
+       stdin=in[0], stdout=out[1], every other pipe end and every live proc's
+       fds closed. */
+    posix_spawn_file_actions_t fa;
+    if (posix_spawn_file_actions_init(&fa) != 0) {
+        close(in[0]); close(in[1]); close(out[0]); close(out[1]); return -1;
     }
+    posix_spawn_file_actions_adddup2(&fa, in[0], 0);
+    posix_spawn_file_actions_adddup2(&fa, out[1], 1);
+    posix_spawn_file_actions_addclose(&fa, in[0]);
+    posix_spawn_file_actions_addclose(&fa, in[1]);
+    posix_spawn_file_actions_addclose(&fa, out[0]);
+    posix_spawn_file_actions_addclose(&fa, out[1]);
+    for (int i = 1; i <= MFL_MAXPROC; i++) {
+        if (mfl_procs[i].pid) {
+            posix_spawn_file_actions_addclose(&fa, mfl_procs[i].wfd);
+            posix_spawn_file_actions_addclose(&fa, mfl_procs[i].rfd);
+        }
+    }
+    char* av[] = { "sh", "-c", (char*)cmd, NULL };
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, "/bin/sh", &fa, NULL, av, mfl_environ());
+    posix_spawn_file_actions_destroy(&fa);
+    if (rc != 0) { close(in[0]); close(in[1]); close(out[0]); close(out[1]); return -1; }
     close(in[0]); close(out[1]);
     mfl_procs[h].pid = pid; mfl_procs[h].wfd = in[1]; mfl_procs[h].rfd = out[0];
     mfl_procs[h].pos = mfl_procs[h].n = 0;
@@ -5219,14 +5278,19 @@ static int mfl_is_symlink(const char* path) {
 }
 #ifndef __wasm__
 /* run a shell command, return its exit code (-1 if it could not be launched). For
-   process orchestration — e.g. spawning a detached daemon with a trailing "&". */
+   process orchestration — e.g. spawning a detached daemon with a trailing "&".
+   POSIX goes through mfl_spawn_wait (posix_spawn), not system(): see its comment
+   for why fork-based spawning can wedge inside a threaded host (#954). */
 static int64_t mfl_system(const char* cmd) {
+#ifdef _WIN32
     int r = system(cmd);
     if (r == -1) return -1;
-#ifdef _WIN32
     return (int64_t)r;                 /* Windows system() returns the exit code directly (no wait-status encoding) */
 #else
-    return (int64_t)WEXITSTATUS(r);
+    char* av[] = { "sh", "-c", (char*)cmd, NULL };
+    int st = mfl_spawn_wait(av);
+    if (st < 0) return -1;
+    return (int64_t)WEXITSTATUS(st);
 #endif
 }
 /* run a shell command and capture its output: returns (exit_code, stdout, stderr).
@@ -5278,11 +5342,13 @@ static mfl_exec_result mfl_exec(const char* cmd) {
     char* full = qo && qe ? (char*)malloc(n) : NULL;
     if (full) {
         snprintf(full, n, "( %s ) >%s 2>%s", cmd, qo, qe);
-        int r = system(full);
 #ifdef _WIN32
+        int r = system(full);
         R.code = (r == -1) ? -1 : (int64_t)r;
 #else
-        R.code = (r == -1) ? -1 : (int64_t)WEXITSTATUS(r);
+        char* av[] = { "sh", "-c", full, NULL };
+        int st = mfl_spawn_wait(av);
+        R.code = (st < 0) ? -1 : (int64_t)WEXITSTATUS(st);
 #endif
         R.out = mfl_read_file(op);
         R.err = mfl_read_file(ep);
