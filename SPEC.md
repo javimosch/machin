@@ -792,8 +792,12 @@ extern "m" { header "math.h" link "m" fn sqrt(float) float fn pow(float, float) 
   are emitted in declaration order (e.g. `link "raylib" link "GL" link "m"` for a
   library with transitive dependencies). `link ":libname.a"` forces a static
   archive over a shared `.so`.
-- `cflags "..."` — passes extra flags (e.g. `-I`/`-L` paths) to the C compiler.
-  Machine-specific paths belong on the command line instead, so the source stays
+- `cflags "..."` — passes extra flags (e.g. `-I`/`-L` paths) to the C compiler,
+  verbatim and before the generated C file — so it can also carry `-framework
+  Name` (macOS; `link` only emits `-l`) and extra source files (a `.m` path is
+  compiled as Objective-C — the shim recipe for frameworks like
+  ScreenCaptureKit, see `docs/LANGUAGE.md`). Machine-specific paths belong on
+  the command line instead, so the source stays
   portable: `machin build --cflags "-I<dir>" --ldflags "-L<dir>"` (repeatable;
   values split on spaces; `CFLAGS`/`LDFLAGS` environment variables are not read).
   A glibc `--static` binary resolves hostnames itself, without NSS (`/etc/hosts`,
@@ -833,7 +837,12 @@ extern "m" { header "math.h" link "m" fn sqrt(float) float fn pow(float, float) 
   and **`T*`** (`T` a declared `cstruct`) — **inout**: the MFL argument is a
   cstruct *variable*, marshaled to a C temporary, passed **by pointer**, and the
   modified struct **written back** after the call (`fn UploadMesh(Mesh*, bool)`).
-  (To pass a raw pointer itself, use `ptr`.)
+  (To pass a raw pointer itself, use `ptr`.) A **`cb(t,…)ret`** parameter type
+  declares a C function pointer (Phase 4a of #305): the MFL argument must be a
+  **captureless function literal**, emitted as a raw C fn pointer of the
+  declared signature — a captured closure has no environment slot and is a
+  compile error. Callback params/returns are FFI scalars only; empty `ret`
+  means `void`.
 - A `cstruct` **field** may also be **`ptr`** — a pointer, held as an `int` in MFL
   and cast through `void*` at the boundary (which C converts to the real field
   type, `float*` etc.). This lets MFL declare a struct like raylib's `Mesh`
@@ -876,11 +885,15 @@ marshaled into the C layout (struct returns are converted back, `string`
 results copied, `ptr` returns held as an `int`). The call
 is type-checked against the declared arity/types like any other.
 
-Phases 1–3 (scalars, **by-value structs**, **opaque handles/pointers**) are
-implemented. Callbacks (passing an MFL closure as a C function pointer) are a
-future phase. The FFI boundary is unchecked C: a value an MFL string passes to C
-is arena-allocated, so a C function that retains the pointer past the arena's
-lifetime would dangle — pass copies or keep it in scope.
+Phases 1–4a (scalars, **by-value structs**, **opaque handles/pointers**,
+**captureless callbacks**) are implemented. The FFI boundary is unchecked C: a
+value an MFL string passes to C is arena-allocated, so a C function that
+retains the pointer past the arena's lifetime would dangle — pass copies or
+keep it in scope. A callback C invokes on a **thread machin did not create**
+(framework delegate queues — the macOS shim recipe, #853) runs with fresh
+thread-local runtime state: keep it allocation-free and non-blocking (the
+first `mfl_alloc` there lands in the shared, unsynchronized main arena), and a
+panic on it exits the process — bounce real work back through a channel.
 
 ---
 
@@ -889,9 +902,10 @@ lifetime would dangle — pass copies or keep it in scope.
 Implemented: the entire surface above, including arena memory management with
 scoped `arena { }` blocks (§12), named return values (§9), variadic parameters
 (§5.2), by-reference closure capture (§11.1), opt-in bounds/overflow checks
-(`--safe`), and C FFI scalars + by-value structs + opaque handles (§15). Not yet
-implemented: polymorphic recursion, an automatic tracing GC, and FFI callbacks
-(MFL closures as C function pointers). `nil` is reserved and parses as a
+(`--safe`), and C FFI scalars + by-value structs + opaque handles + captureless
+callbacks (§15). Not yet implemented: polymorphic recursion, an automatic
+tracing GC, and *capturing* FFI callbacks (a raw C fn pointer has no environment
+slot). `nil` is reserved and parses as a
 literal (§6) but is **not implemented**: it is rejected at type-check, reserved
 for future slice/map/chan/func-optional support. These are refinements, not
 core gaps.
