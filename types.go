@@ -138,6 +138,31 @@ type Checker struct {
 	// redeclared, so a mismatch error only appends the "does not shadow" hint
 	// when a redeclaration is genuinely involved, instead of on every local.
 	redeclared []int // slots that a `:=` actually redeclared (reused an existing name)
+
+	// instance reuse (#957): a finished instance whose parameter AND return
+	// types came out fully concrete is recorded in reuseBySig; a later call
+	// site with identically-typed arguments reuses it instead of generating
+	// the whole body again. Without this, nested helper chains cost one
+	// instantiation per call PATH — exponential in the call depth — even
+	// though finalizeMono would collapse every copy to a single C function.
+	reuseBySig map[string][]reuseCand
+
+	// eagerErr is the first union failure seen while addPair applied
+	// constraints eagerly (kinds must be known during instantiation for the
+	// reuse above to fire at all). solve reports it before re-walking pairs.
+	eagerErr error
+	eagerA   int
+	eagerB   int
+	eagerSrc Expr
+	eagerFn  string
+}
+
+// reuseCand is a finished instance eligible for call-site reuse: paramKey is
+// the rigid (fully concrete) rendering of its parameter types; eligibility
+// already required rigid returns too — see registerReuse.
+type reuseCand struct {
+	paramKey string
+	inst     string
 }
 
 // isRedeclared reports whether any slot marked as `:=`-redeclared now belongs to
@@ -299,6 +324,12 @@ func newFuncSlot(c *Checker, sig *funcSig) int {
 func (c *Checker) funcOf(slot, arity int) (*funcSig, error) {
 	r := c.find(slot)
 	if c.kind[r] == KFunc && c.fsig[r] != nil {
+		// Now that pairs union eagerly a slot can already be KFunc here; an
+		// arity mismatch must still be an error, not an out-of-range params
+		// access in the caller (previously only reachable via deferred solve).
+		if len(c.fsig[r].params) != arity {
+			return nil, fmt.Errorf("function arity mismatch: %d vs %d", arity, len(c.fsig[r].params))
+		}
 		return c.fsig[r], nil
 	}
 	params := make([]int, arity)
@@ -701,8 +732,23 @@ func (c *Checker) instantiateExport(name string) (string, error) {
 // call reuses the in-progress instance (monomorphic recursion). The caller
 // unifies the call arguments with the instance's parameters.
 func (c *Checker) instantiate(name string) (string, error) {
+	return c.instantiateArgs(name, nil, false)
+}
+
+// instantiateArgs is instantiate plus call-site awareness (#957). When the
+// caller's argument slots are passed (preunify), they are unified with the
+// new instance's parameters BEFORE the body is generated — so kinds flow
+// into nested calls instead of arriving only after the whole subtree has
+// been checked — and a finished instance with an identical rigid signature
+// is reused instead of re-checking the body once per call path.
+func (c *Checker) instantiateArgs(name string, argSlots []int, preunify bool) (string, error) {
 	if cur, ok := c.instStack[name]; ok {
 		return cur, nil
+	}
+	if preunify && len(argSlots) > 0 {
+		if inst, ok := c.reusableInstance(name, argSlots); ok {
+			return inst, nil
+		}
 	}
 	fn := c.funcs[name]
 	inst := fmt.Sprintf("%s$%d", name, c.instCounter)
@@ -736,6 +782,19 @@ func (c *Checker) instantiate(name string) (string, error) {
 	c.callInst[inst] = map[*Call]string{}
 	c.closureInst[inst] = map[*MakeClosure]string{}
 
+	// Pin the parameters to the call's argument types up front: the caller
+	// records the same constraint via addPair after we return, so this early
+	// union changes only WHEN kinds are known, never the constraint set.
+	// (Params are fresh KVar slots, so the union cannot fail here.)
+	if preunify && len(argSlots) == len(params) {
+		for i := range params {
+			if _, err := c.union(params[i], argSlots[i]); err != nil && c.eagerErr == nil {
+				c.eagerErr = err
+				c.eagerA, c.eagerB, c.eagerSrc, c.eagerFn = params[i], argSlots[i], c.curExpr, c.curFn
+			}
+		}
+	}
+
 	prev, had := c.instStack[name]
 	c.instStack[name] = inst
 	prevFn := c.curFn
@@ -753,7 +812,146 @@ func (c *Checker) instantiate(name string) (string, error) {
 	} else {
 		delete(c.instStack, name)
 	}
+	c.registerReuse(inst, fn.Name, params, rets)
 	return inst, nil
+}
+
+// rigidTypeString renders a slot's type only when it is fully concrete — no
+// KVar or KNum reachable anywhere inside — and "" otherwise. Instance reuse
+// (#957) keys on this: a signature that is not rigid can still be refined by
+// a later call's context, which is precisely the polymorphism
+// monomorphization exists for, so only rigid signatures may be shared.
+func (c *Checker) rigidTypeString(slot int) string {
+	r := c.find(slot)
+	switch c.kind[r] {
+	case KInt:
+		return "int"
+	case KFloat:
+		return "float"
+	case KBool:
+		return "bool"
+	case KString:
+		return "string"
+	case KBytes:
+		return "bytes"
+	case KVoid:
+		return "void"
+	case KStruct:
+		if c.sname[r] == "" {
+			return ""
+		}
+		return c.sname[r]
+	case KSlice:
+		if c.elem[r] >= 0 {
+			if e := c.rigidTypeString(c.elem[r]); e != "" {
+				return "[]" + e
+			}
+		}
+	case KChan:
+		if c.elem[r] >= 0 {
+			if e := c.rigidTypeString(c.elem[r]); e != "" {
+				return "chan " + e
+			}
+		}
+	case KMap:
+		if c.mkey[r] >= 0 && c.mval[r] >= 0 {
+			if k := c.rigidTypeString(c.mkey[r]); k != "" {
+				if v := c.rigidTypeString(c.mval[r]); v != "" {
+					return "map[" + k + "]" + v
+				}
+			}
+		}
+	case KFunc:
+		sig := c.fsig[r]
+		if sig == nil {
+			return ""
+		}
+		var b strings.Builder
+		b.WriteString("func(")
+		for i, p := range sig.params {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			s := c.rigidTypeString(p)
+			if s == "" {
+				return ""
+			}
+			b.WriteString(s)
+		}
+		b.WriteByte(')')
+		if sig.ret >= 0 {
+			s := c.rigidTypeString(sig.ret)
+			if s == "" {
+				return ""
+			}
+			b.WriteString("->" + s)
+		}
+		return b.String()
+	}
+	return ""
+}
+
+// registerReuse records a finished instance for call-site reuse (#957) when
+// its whole signature — parameters AND returns — is fully concrete. Anything
+// less could still be refined by a later call's context; reusing it would
+// merge constraints that fresh instances keep apart (e.g. a return type each
+// caller pins differently), so only rigid signatures qualify.
+func (c *Checker) registerReuse(inst, src string, params, rets []int) {
+	var b strings.Builder
+	b.WriteByte('(')
+	for i, p := range params {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		s := c.rigidTypeString(p)
+		if s == "" {
+			return
+		}
+		b.WriteString(s)
+	}
+	b.WriteByte(')')
+	paramKey := b.String()
+	b.WriteString("->(")
+	for i, r := range rets {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		s := c.rigidTypeString(r)
+		if s == "" {
+			return
+		}
+		b.WriteString(s)
+	}
+	b.WriteByte(')')
+	c.reuseBySig[src] = append(c.reuseBySig[src], reuseCand{paramKey: paramKey, inst: inst})
+}
+
+// reusableInstance returns a completed instance of name whose rigid parameter
+// signature equals the call's argument types, if one exists. The caller still
+// unifies the arguments with the instance's parameters and reads its returns,
+// exactly as for a fresh instance — reuse only skips re-generating the body,
+// which finalizeMono would have deduplicated anyway.
+func (c *Checker) reusableInstance(name string, argSlots []int) (string, bool) {
+	var b strings.Builder
+	b.WriteByte('(')
+	for i, a := range argSlots {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		s := c.rigidTypeString(a)
+		if s == "" {
+			return "", false
+		}
+		b.WriteString(s)
+	}
+	b.WriteByte(')')
+	key := b.String()
+	for _, cand := range c.reuseBySig[name] {
+		if cand.paramKey == key {
+			return cand.inst, true
+		}
+	}
+	return "", false
 }
 
 // Check infers types for the program, returning an error on a type clash.
@@ -792,6 +990,7 @@ func checkMode(p *Program, allRoots, surface bool) (*Checker, error) {
 		structs:      map[string]*TypeDecl{},
 		instFn:       map[string]*FuncDecl{},
 		instStack:    map[string]string{},
+		reuseBySig:   map[string][]reuseCand{},
 		callInst:     map[string]map[*Call]string{},
 		closureInst:  map[string]map[*MakeClosure]string{},
 		externs:      map[string]*ExternFunc{},
@@ -1086,6 +1285,16 @@ func (c *Checker) addPair(a, b int) {
 	c.pairs = append(c.pairs, a, b)
 	c.pairSrc = append(c.pairSrc, c.curExpr)
 	c.pairFn = append(c.pairFn, c.curFn)
+	// Apply the equality now too: slot kinds must be known while function
+	// bodies are still being instantiated, both for call-site instance reuse
+	// (#957) and so nested calls see the types their arguments already have.
+	// solve() re-walks the same pairs — a no-op for the ones unioned here —
+	// and still owns the deferred `+`/index/field fixpoint. The first failure
+	// is recorded and reported by solve, exactly as the deferred walk would.
+	if _, err := c.union(a, b); err != nil && c.eagerErr == nil {
+		c.eagerErr = err
+		c.eagerA, c.eagerB, c.eagerSrc, c.eagerFn = a, b, c.curExpr, c.curFn
+	}
 }
 
 // checkTypeName validates that a declared type string is known.
@@ -1574,7 +1783,29 @@ func causeSuffix(src Expr) string {
 	return ""
 }
 
+// tryPlus resolves a `+` constraint immediately when the operand kinds are
+// already decidable — the same test solve() applies on every fixpoint round
+// (either side string, or either side numeric). Undecidable operands stay in
+// c.plus for solve(); resolving there again is a no-op.
+func (c *Checker) tryPlus(l, r, res int, src Expr) {
+	kl, kr := c.kindOf(l), c.kindOf(r)
+	if kl != KString && kr != KString && !isNumeric(kl) && !isNumeric(kr) {
+		return
+	}
+	if _, err := c.union(l, r); err != nil && c.eagerErr == nil {
+		c.eagerErr = err
+		c.eagerA, c.eagerB, c.eagerSrc, c.eagerFn = l, r, src, c.curFn
+	}
+	if _, err := c.union(res, l); err != nil && c.eagerErr == nil {
+		c.eagerErr = err
+		c.eagerA, c.eagerB, c.eagerSrc, c.eagerFn = res, l, src, c.curFn
+	}
+}
+
 func (c *Checker) solve() error {
+	if c.eagerErr != nil {
+		return c.annotateMismatch(c.eagerErr, c.eagerA, c.eagerB, c.eagerSrc, c.eagerFn)
+	}
 	for {
 		changed := false
 		for i := 0; i+1 < len(c.pairs); i += 2 {
@@ -2094,6 +2325,7 @@ func (c *Checker) genBinary(fn *FuncDecl, ex *Binary) (int, error) {
 	case "+":
 		res := newSlot(c, KVar)
 		c.plus = append(c.plus, plusCons{l: ls, r: rs, res: res, src: ex, fn: c.curFn})
+		c.tryPlus(ls, rs, res, ex)
 		return res, nil
 	case "-", "*", "/":
 		c.addPair(ls, rs)
@@ -2228,7 +2460,7 @@ func (c *Checker) genMultiAssign(fn *FuncDecl, st *MultiAssign) error {
 					}
 					argSlots[i] = as
 				}
-				inst, err := c.instantiate(call.Callee)
+				inst, err := c.instantiateArgs(call.Callee, argSlots, !srcFn.Variadic)
 				if err != nil {
 					return err
 				}
@@ -3894,8 +4126,10 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		}
 		return 0, fmt.Errorf("%s: call to undefined function %q", fn.Name, ex.Callee)
 	}
-	// instantiate a fresh specialization of the callee for this call site
-	inst, err := c.instantiate(ex.Callee)
+	// instantiate a specialization of the callee for this call site; non-
+	// variadic calls also pre-unify the argument types and may reuse a
+	// finished instance with an identical rigid signature (#957)
+	inst, err := c.instantiateArgs(ex.Callee, argSlots, !c.funcs[ex.Callee].Variadic)
 	if err != nil {
 		return 0, err
 	}
