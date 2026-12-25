@@ -241,3 +241,41 @@ func TestGuideListenEntriesPointAtListenOnErr(t *testing.T) {
 		t.Errorf("listen_on_err entry drifted: %q / %q", e.Sig, e.Summary)
 	}
 }
+
+// listen_err is the same quiet (fd, err) shape for the INADDR_ANY bind that
+// listen(port) hardcodes (#807): the reason comes back as a value, nothing
+// reaches stderr.
+func TestListenErrReturnsReason(t *testing.T) {
+	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Skipf("no loopback available: %v", err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	out, err := RunCaptured(progFromSrc(t, fmt.Sprintf(`
+func main() {
+    fd, why := listen_err(%d)
+    println(fd)
+    println(why)
+    fd2, why2 := listen_err(0)
+    if fd2 >= 0 { println("ok:" + why2)  close(fd2) }
+}`, port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "-1\n") || !strings.Contains(strings.ToLower(out), "in use") || !strings.Contains(out, "ok:\n") {
+		t.Fatalf("unexpected output:\n%s", out)
+	}
+}
+
+// listen_err returns two values, so a single-value position must be rejected
+// with the same guidance the other multi-return builtins give.
+func TestListenErrIsMultiAssignOnly(t *testing.T) {
+	fn, _ := ParseFunc(normalize(`func main() { srv := listen_err(8080)  println(str(srv)) }`))
+	if _, err := Check(&Program{Funcs: []*FuncDecl{fn}}); err == nil {
+		t.Fatal("listen_err in single-value position should be rejected")
+	} else if !strings.Contains(err.Error(), "listen_err returns 2 values") {
+		t.Fatalf("the error should name the fix; got: %v", err)
+	}
+}
