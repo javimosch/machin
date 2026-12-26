@@ -601,6 +601,21 @@ func main() {
 EOF
 run "$T/h29.src"
 
+# h30 — bool items are 4-byte ints: a []bool literal and the keys of a
+# bool-keyed map (keys, range) must be laid out that way in both compilers.
+cat > "$T/h30.src" <<'EOF'
+func main() {
+    a := []bool{true, false, true}
+    println(a[0], a[1], a[2], len([]bool{}))
+    m := make(map[bool]int)
+    m[true] = 1
+    for k, v := range m { println(k, v) }
+    ks := keys(m)
+    println(ks[0])
+}
+EOF
+run "$T/h30.src"
+
 # SELF-APPLICATION: the MFL codegen emits byte-identical C for the compiler's OWN
 # source (checker + full codegen) — the fixpoint-adjacent milestone.
 $N "$MACHIN" encode selfhost/lex.src selfhost/parse.src selfhost/check.src \

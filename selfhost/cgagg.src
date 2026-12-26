@@ -194,7 +194,7 @@ func json_serializer(t) (name) {
         keyjson := "mfl_json_str(mfl_str_i(_k))"
         getcall := "mfl_map_get(v, _k, NULL, &_val);"
         if kt == "string" { keyjson = "mfl_json_str(_k)"  getcall = "mfl_map_get(v, 0, _k, &_val);" }
-        body = "mfl_slice _ks = mfl_map_keys(v);\n    mfl_sb sb; mfl_sb_init(&sb); mfl_sb_puts(&sb, \"{\");\n    for (int64_t i = 0; i < _ks.len; i++) {\n        if (i) mfl_sb_puts(&sb, \",\");\n        " + kct + " _k = ((" + kct + "*)_ks.data)[i];\n        " + vct + " _val; " + getcall + "\n        mfl_sb_puts(&sb, " + keyjson + ");\n        mfl_sb_puts(&sb, \":\");\n        mfl_sb_puts(&sb, " + vs + "(_val));\n    }\n    mfl_sb_puts(&sb, \"}\");\n    return mfl_sb_done(&sb);"
+        body = "mfl_slice _ks = " + map_keys_fn(kt == "bool") + "(v);\n    mfl_sb sb; mfl_sb_init(&sb); mfl_sb_puts(&sb, \"{\");\n    for (int64_t i = 0; i < _ks.len; i++) {\n        if (i) mfl_sb_puts(&sb, \",\");\n        " + kct + " _k = ((" + kct + "*)_ks.data)[i];\n        " + vct + " _val; " + getcall + "\n        mfl_sb_puts(&sb, " + keyjson + ");\n        mfl_sb_puts(&sb, \":\");\n        mfl_sb_puts(&sb, " + vs + "(_val));\n    }\n    mfl_sb_puts(&sb, \"}\");\n    return mfl_sb_done(&sb);"
     }
     if body == "" {
         di := struct_def_idx(t)
@@ -406,6 +406,12 @@ func map_val_ctype(iid, idx) (s) {
     s = "int64_t"
     if r >= 0 { if g_kind[r] == 10 && g_mval[r] >= 0 { s = ctype_slot(g_mval[r]) } }
 }
+// map_keys_fn: port of codegen.go's mapKeysFn. An int key's C type is int64_t,
+// so "int" means a bool key.
+func map_keys_fn(boolkey) (s) {
+    s = "mfl_map_keys"
+    if boolkey { s = "mfl_map_keys_bool" }
+}
 func map_key_ctype(iid, idx) (s) {
     r := node_slot_of(iid, idx)
     s = "int64_t"
@@ -465,12 +471,12 @@ func cg_slice_lit(iid, idx) (out) {
     n := nodes[idx]
     if len(n.kids) == 0 { out = "(mfl_slice){0}"  return out }
     ek := elem_kind_of(iid, idx)
-    if ek != 2 && ek != 3 && ek != 4 && ek != 5 { out = cg_array_slice_lit(iid, idx)  return out }
+    if ek != 2 && ek != 3 && ek != 5 { out = cg_array_slice_lit(iid, idx)  return out }
     builder := ""
     cast := ""
     if ek == 3 { builder = "mfl_lit_f64"  cast = "double" } else {
     if ek == 5 { builder = "mfl_lit_str"  cast = "char*" } else {
-    if ek == 2 || ek == 4 { builder = "mfl_lit_i64"  cast = "int64_t" } else {
+    if ek == 2 { builder = "mfl_lit_i64"  cast = "int64_t" } else {
         g_cg_unsup = 1  out = "0"  return out
     }}}
     names, decls, wrapped := seq_operands(iid, n.kids)
@@ -481,7 +487,7 @@ func cg_slice_lit(iid, idx) (out) {
     if wrapped == 1 { out = "({ " + decls + body + "; })" } else { out = body }
 }
 
-// Port of codegen.go's arraySliceLit: struct / slice / map / ... elements.
+// Port of codegen.go's arraySliceLit: bool / struct / slice / map / ... elements.
 func cg_array_slice_lit(iid, idx) (out) {
     n := nodes[idx]
     ct := elem_ctype(iid, idx)
@@ -694,7 +700,7 @@ func cg_range(iid, idx, depth) {
         sk := "NULL"
         if map_key_is_str(iid, n.a) == 1 { ik = "0"  sk = "_k" + ids }
         indent(depth + 1)  cemit("mfl_map* _m" + ids + " = " + x + ";\n")
-        indent(depth + 1)  cemit("mfl_slice _ks" + ids + " = mfl_map_keys(_m" + ids + ");\n")
+        indent(depth + 1)  cemit("mfl_slice _ks" + ids + " = " + map_keys_fn(kct == "int") + "(_m" + ids + ");\n")
         indent(depth + 1)  cemit("for (int64_t _i" + ids + " = 0; _i" + ids + " < _ks" + ids + ".len; _i" + ids + "++) {\n")
         indent(depth + 2)  cemit(kct + " _k" + ids + " = ((" + kct + "*)_ks" + ids + ".data)[_i" + ids + "];\n")
         if haskey == 1 { indent(depth + 2)  cemit(var_ref(iid, n.s) + " = _k" + ids + ";\n") }

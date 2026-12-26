@@ -1832,6 +1832,13 @@ static mfl_slice mfl_map_keys(mfl_map* m) {
         }
     return s;
 }
+/* A bool is a 4-byte int, but map keys are stored and collected 8 bytes wide:
+   narrow them in place, so the []bool is laid out like any other. */
+static mfl_slice mfl_map_keys_bool(mfl_map* m) {
+    mfl_slice s = mfl_map_keys(m);
+    for (int64_t i = 0; i < s.len; i++) ((int*)s.data)[i] = (int)((int64_t*)s.data)[i];
+    return s;
+}
 
 // A string's zero value is "" — but an auto-zeroed string slot (an omitted struct
 // literal field, a grown slice element, a default map value) is a NULL char*. So
@@ -11588,7 +11595,7 @@ func (g *cgen) rangeStmt(st *RangeStmt, depth int) error {
 		indentC(&g.buf, depth+1)
 		fmt.Fprintf(&g.buf, "mfl_map* _m%d = %s;\n", id, x)
 		indentC(&g.buf, depth+1)
-		fmt.Fprintf(&g.buf, "mfl_slice _ks%d = mfl_map_keys(_m%d);\n", id, id)
+		fmt.Fprintf(&g.buf, "mfl_slice _ks%d = %s(_m%d);\n", id, mapKeysFn(g.c.MapKeyKind(g.curFn, st.X) == KBool), id)
 		indentC(&g.buf, depth+1)
 		fmt.Fprintf(&g.buf, "for (int64_t _i%d = 0; _i%d < _ks%d.len; _i%d++) {\n", id, id, id, id)
 		indentC(&g.buf, depth+2)
@@ -12280,6 +12287,14 @@ func (g *cgen) boundsIdx(idx, sliceExpr string) string {
 	return fmt.Sprintf("mfl_bounds(%s, (%s).len)", idx, sliceExpr)
 }
 
+// mapKeysFn names the runtime function that collects a map's keys as a slice.
+func mapKeysFn(boolKey bool) string {
+	if boolKey {
+		return "mfl_map_keys_bool"
+	}
+	return "mfl_map_keys"
+}
+
 func (g *cgen) sliceLit(ex *SliceLit) (string, error) {
 	if len(ex.Elems) == 0 {
 		return "(mfl_slice){0}", nil
@@ -12291,9 +12306,9 @@ func (g *cgen) sliceLit(ex *SliceLit) (string, error) {
 		builder, cast = "mfl_lit_f64", "double"
 	case KString:
 		builder, cast = "mfl_lit_str", "char*"
-	case KInt, KBool:
+	case KInt:
 		builder, cast = "mfl_lit_i64", "int64_t"
-	default: // struct, slice, map, chan, func, ...: assigned one element at a time
+	default: // bool (a 4-byte int: the 8-byte builder would misplace it), struct, slice, map, chan, func, ...: assigned one element at a time
 		return g.arraySliceLit(ex)
 	}
 	return g.seqExprs(ex.Elems, func(names []string) (string, error) {
@@ -12306,7 +12321,7 @@ func (g *cgen) sliceLit(ex *SliceLit) (string, error) {
 }
 
 // arraySliceLit builds a non-empty []T literal whose element T has no variadic
-// builder (struct, slice, map, ...): an arena-backed T array sized to the literal, filled one element per
+// builder (bool, struct, slice, map, ...): an arena-backed T array sized to the literal, filled one element per
 // assignment (the same shape the append-based workaround writes by hand),
 // wrapped in an mfl_slice.
 func (g *cgen) arraySliceLit(ex *SliceLit) (string, error) {
@@ -12712,14 +12727,14 @@ func (g *cgen) deepCopier(typeStr string) (string, error) {
 			deep = fmt.Sprintf("_val = %s(_val);", vp)
 		}
 		body = fmt.Sprintf(`mfl_map* m = mfl_make_map(%d, sizeof(%s));
-    mfl_slice _ks = mfl_map_keys(v);
+    mfl_slice _ks = %s(v);
     for (int64_t i = 0; i < _ks.len; i++) {
         %s _k = ((%s*)_ks.data)[i];
         %s _val; %s
         %s
         %s
     }
-    return m;`, keyIsStr, vct, kct, kct, vct, getCall, deep, setCall)
+    return m;`, keyIsStr, vct, mapKeysFn(kt == "bool"), kct, kct, vct, getCall, deep, setCall)
 	default:
 		td, ok := g.c.StructTypes()[typeStr]
 		if !ok {
@@ -12933,7 +12948,7 @@ func (g *cgen) jsonSerializer(typeStr string) (string, error) {
 			keyJSON = "mfl_json_str(mfl_str_i(_k))"
 			getCall = "mfl_map_get(v, _k, NULL, &_val);"
 		}
-		body = fmt.Sprintf(`mfl_slice _ks = mfl_map_keys(v);
+		body = fmt.Sprintf(`mfl_slice _ks = %s(v);
     mfl_sb sb; mfl_sb_init(&sb); mfl_sb_puts(&sb, "{");
     for (int64_t i = 0; i < _ks.len; i++) {
         if (i) mfl_sb_puts(&sb, ",");
@@ -12944,7 +12959,7 @@ func (g *cgen) jsonSerializer(typeStr string) (string, error) {
         mfl_sb_puts(&sb, %s(_val));
     }
     mfl_sb_puts(&sb, "}");
-    return mfl_sb_done(&sb);`, kct, kct, vct, getCall, keyJSON, vs)
+    return mfl_sb_done(&sb);`, mapKeysFn(kt == "bool"), kct, kct, vct, getCall, keyJSON, vs)
 	default:
 		td, ok := g.c.StructTypes()[typeStr]
 		if !ok {
@@ -13390,7 +13405,7 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 	case "map_free":
 		return fmt.Sprintf("mfl_map_free(%s)", args[0]), nil
 	case "keys":
-		return fmt.Sprintf("mfl_map_keys(%s)", args[0]), nil
+		return fmt.Sprintf("%s(%s)", mapKeysFn(g.c.MapKeyKind(g.curFn, ex.Args[0]) == KBool), args[0]), nil
 	case "json":
 		name, err := g.jsonSerializer(g.c.TypeString(g.curFn, ex.Args[0]))
 		if err != nil {

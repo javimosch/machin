@@ -232,6 +232,7 @@ func cg_builtin(iid, call_idx, callee, names) (out) {
         out = "((int64_t)strlen(mfl_s(" + names[0] + ")))"
         return out
     }
+    if callee == "keys" { out = map_keys_fn(map_key_ctype(iid, argn[0]) == "int") + "(" + names[0] + ")"  return out }
     if callee == "str" {
         k := node_kind(iid, argn[0])
         if k == 3 { out = "mfl_str_d(" + names[0] + ")"  return out }
