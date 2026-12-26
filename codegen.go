@@ -384,6 +384,14 @@ struct mfl_chan;  /* fwd: channels made inside a scoped arena are reclaimed with
 typedef struct { mfl_blk* head; size_t bytes; int scoped; int warned; struct mfl_chan** chans; int nchans, capchans; } mfl_arena;
 static mfl_arena mfl_main_arena = { NULL };
 static _Thread_local mfl_arena* mfl_arena_cur = NULL;
+/* The main arena is the ONE arena shared across threads: every goroutine gets
+   a private root arena (mfl_go_run_*), but promote (#648), freeze (#873) and
+   escape switch mfl_arena_cur to &mfl_main_arena so payloads outlive their
+   allocator. Two workers promoting at once — or one racing the main thread's
+   own allocations — would corrupt the block list, so pushes/reallocs onto the
+   main arena take mfl_main_arena_mu. Per-goroutine arenas stay lock-free:
+   they are only ever touched by their owning thread. */
+static pthread_mutex_t mfl_main_arena_mu = PTHREAD_MUTEX_INITIALIZER;
 /* Arena growth tripwire (#660). A root arena is reclaimed only when its goroutine exits, so
    a long loop of ordinary temporaries (substr, concatenation, a per-item slice) grows it
    without bound — a correct program that dies to the OOM killer with no trace of why. When a
@@ -404,9 +412,18 @@ static void* mfl_alloc(size_t sz) {
     if (!mfl_arena_cur) mfl_arena_cur = &mfl_main_arena;
     if (sz == 0) sz = 1;
     mfl_blk* b = malloc(sizeof(mfl_blk) + sz);
-    b->size = sz; b->next = mfl_arena_cur->head; mfl_arena_cur->head = b;
-    mfl_arena_cur->bytes += sz;
-    if (!mfl_arena_cur->scoped && !mfl_arena_cur->warned && mfl_arena_cur->bytes > mfl_arena_warn_bytes) mfl_arena_warn(mfl_arena_cur);
+    b->size = sz;
+    if (mfl_arena_cur == &mfl_main_arena) {
+        pthread_mutex_lock(&mfl_main_arena_mu);
+        b->next = mfl_main_arena.head; mfl_main_arena.head = b;
+        mfl_main_arena.bytes += sz;
+        if (!mfl_main_arena.warned && mfl_main_arena.bytes > mfl_arena_warn_bytes) mfl_arena_warn(&mfl_main_arena);
+        pthread_mutex_unlock(&mfl_main_arena_mu);
+    } else {
+        b->next = mfl_arena_cur->head; mfl_arena_cur->head = b;
+        mfl_arena_cur->bytes += sz;
+        if (!mfl_arena_cur->scoped && !mfl_arena_cur->warned && mfl_arena_cur->bytes > mfl_arena_warn_bytes) mfl_arena_warn(mfl_arena_cur);
+    }
     return (void*)(b + 1);
 }
 /* mfl_calloc is only ever used to box a local captured by a nested closure
@@ -570,18 +587,39 @@ static void* mfl_realloc_owned(void* old, size_t sz) {
     if (sz == 0) sz = 1;
     if (old) {
         if (!mfl_arena_cur) mfl_arena_cur = &mfl_main_arena;
-        mfl_blk* b = (mfl_blk*)old - 1;
-        if (mfl_arena_cur->head == b) {
-            size_t oldsz = b->size;
-            mfl_blk* nb = (mfl_blk*)realloc(b, sizeof(mfl_blk) + sz);
-            if (nb) {
-                nb->size = sz;
-                mfl_arena_cur->head = nb;
-                mfl_arena_cur->bytes = mfl_arena_cur->bytes - oldsz + sz;
-                mfl_strlen_cache_s = NULL; /* see guard 2 above */
-                return (void*)(nb + 1);
+        if (mfl_arena_cur == &mfl_main_arena) {
+            /* shared arena: the head check, the realloc and the list update
+               must be atomic w.r.t. other threads' mfl_alloc pushes */
+            pthread_mutex_lock(&mfl_main_arena_mu);
+            mfl_blk* b = (mfl_blk*)old - 1;
+            if (mfl_main_arena.head == b) {
+                size_t oldsz = b->size;
+                mfl_blk* nb = (mfl_blk*)realloc(b, sizeof(mfl_blk) + sz);
+                if (nb) {
+                    nb->size = sz;
+                    mfl_main_arena.head = nb;
+                    mfl_main_arena.bytes = mfl_main_arena.bytes - oldsz + sz;
+                    mfl_strlen_cache_s = NULL; /* see guard 2 above */
+                    pthread_mutex_unlock(&mfl_main_arena_mu);
+                    return (void*)(nb + 1);
+                }
+                /* realloc failed: b is still valid, fall through to the copy path */
             }
-            /* realloc failed: b is still valid, fall through to the copy path */
+            pthread_mutex_unlock(&mfl_main_arena_mu);
+        } else {
+            mfl_blk* b = (mfl_blk*)old - 1;
+            if (mfl_arena_cur->head == b) {
+                size_t oldsz = b->size;
+                mfl_blk* nb = (mfl_blk*)realloc(b, sizeof(mfl_blk) + sz);
+                if (nb) {
+                    nb->size = sz;
+                    mfl_arena_cur->head = nb;
+                    mfl_arena_cur->bytes = mfl_arena_cur->bytes - oldsz + sz;
+                    mfl_strlen_cache_s = NULL; /* see guard 2 above */
+                    return (void*)(nb + 1);
+                }
+                /* realloc failed: b is still valid, fall through to the copy path */
+            }
         }
     }
     void* p = mfl_alloc(sz);
