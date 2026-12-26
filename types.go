@@ -151,6 +151,7 @@ type Checker struct {
 	// constraints eagerly (kinds must be known during instantiation for the
 	// reuse above to fire at all). solve reports it before re-walking pairs.
 	eagerErr error
+	noEager  bool // legacy mode: no eager unions, no instance reuse
 	eagerA   int
 	eagerB   int
 	eagerSrc Expr
@@ -745,6 +746,7 @@ func (c *Checker) instantiateArgs(name string, argSlots []int, preunify bool) (s
 	if cur, ok := c.instStack[name]; ok {
 		return cur, nil
 	}
+	preunify = preunify && !c.noEager
 	if preunify && len(argSlots) > 0 {
 		if inst, ok := c.reusableInstance(name, argSlots); ok {
 			return inst, nil
@@ -979,7 +981,19 @@ func checkSurface(p *Program) (*Checker, error) {
 }
 
 func checkMode(p *Program, allRoots, surface bool) (*Checker, error) {
+	c, err := checkModeEager(p, allRoots, surface, true)
+	if err != nil {
+		// The eager path (#957) unions constraints in a different order than
+		// the deferred walk, so its diagnostics can name a different pair.
+		// Errors are rare: redo the check the legacy way for stable messages.
+		return checkModeEager(p, allRoots, surface, false)
+	}
+	return c, err
+}
+
+func checkModeEager(p *Program, allRoots, surface, eager bool) (*Checker, error) {
 	c := &Checker{
+		noEager:      !eager,
 		free:         map[int]bool{},
 		funcs:        map[string]*FuncDecl{},
 		funcParam:    map[string][]int{},
@@ -1285,6 +1299,9 @@ func (c *Checker) addPair(a, b int) {
 	c.pairs = append(c.pairs, a, b)
 	c.pairSrc = append(c.pairSrc, c.curExpr)
 	c.pairFn = append(c.pairFn, c.curFn)
+	if c.noEager {
+		return
+	}
 	// Apply the equality now too: slot kinds must be known while function
 	// bodies are still being instantiated, both for call-site instance reuse
 	// (#957) and so nested calls see the types their arguments already have.
@@ -1788,6 +1805,9 @@ func causeSuffix(src Expr) string {
 // (either side string, or either side numeric). Undecidable operands stay in
 // c.plus for solve(); resolving there again is a no-op.
 func (c *Checker) tryPlus(l, r, res int, src Expr) {
+	if c.noEager {
+		return
+	}
 	kl, kr := c.kindOf(l), c.kindOf(r)
 	if kl != KString && kr != KString && !isNumeric(kl) && !isNumeric(kr) {
 		return
