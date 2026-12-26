@@ -267,6 +267,13 @@ const (
 	targetAndroidLib = "android-lib"
 	// targetWasmFreestanding is a runtime-less wasm object (freestanding.go).
 	targetWasmFreestanding = "wasm-freestanding"
+	// targetMacOSArm64 / targetMacOSX86_64 cross-compile to macOS via
+	// `zig cc -target <arch>-macos` (#858). They emit the SAME C as the native
+	// target — the prelude's __APPLE__ branches do the platform work under the
+	// C compiler — so no cgen predicate keys on them; only the link step in
+	// build.go differs.
+	targetMacOSArm64  = "macos-arm64"
+	targetMacOSX86_64 = "macos-x86_64"
 )
 
 // library: the program is a guest in a host process (see MFL_LIBRARY).

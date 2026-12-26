@@ -757,6 +757,183 @@ func windowsLinkLibs(usesTLS, usesOpenSSL, usesSodium, usesNet bool, sslDir, sod
 	return args
 }
 
+// macosZigTriple maps a macOS build target to its `zig cc -target` triple.
+func macosZigTriple(target string) string {
+	if target == targetMacOSX86_64 {
+		return "x86_64-macos"
+	}
+	return "aarch64-macos"
+}
+
+// BuildMacOS cross-compiles the program to a macOS executable via
+// `zig cc -target <arch>-macos` (aarch64 for macos-arm64, x86_64 for
+// macos-x86_64). zig ships a macOS SDK sysroot (libSystem.tbd + the Libc
+// headers), so NO Apple SDK or Xcode is needed —
+// the issue's original blocker (#858). The emitted C is the native target's:
+// the prelude's __APPLE__ branches (accept fallback, stack measurement, ...) do
+// the platform work under the C compiler, so this function only owns the link.
+//
+// What the sysroot does NOT ship, handled like the windows target:
+//   - SQLite and zlib are compiled in from the same vendored sources (no
+//     libsqlite3/libz tbd exists in the sysroot).
+//   - TLS/crypto/XEdDSA link OpenSSL/libsodium built for macOS, supplied via
+//     MACHIN_MACOS_OPENSSL / MACHIN_MACOS_SODIUM (dirs with include/ and lib/ —
+//     e.g. Homebrew's keg-only /opt/homebrew/opt/openssl@3 on arm64 or
+//     /usr/local/opt/openssl@3 on Intel). Missing libraries produce a clear
+//     error naming the requirement, not a cryptic link fail.
+//   - The CA root bundle is compiled in for TLS (macOS's keychain is not an
+//     OpenSSL trust store), via -DMFL_HAS_CABUNDLE.
+//
+// regex uses the sysroot's own <regex.h> (BSD regex — the same POSIX ERE
+// surface the native build's regexec gives), math lives in libSystem, and
+// sockets/termios/select are plain BSD — nothing extra to link. --static is
+// rejected in cmdBuild: ld64 cannot statically link libSystem. Override the
+// zig binary with $ZIG.
+func BuildMacOS(prog *Program, outPath string, safe bool, target string) error {
+	return BuildMacOSLinked(prog, outPath, safe, target, LinkOptions{})
+}
+
+// BuildMacOSLinked is BuildMacOS plus the per-machine link inputs (#810):
+// --cflags/--ldflags and each extern block's own cflags/link reach the
+// `zig cc` command line in the same positions the native build gives them.
+// --static-link stays native-only: its archive probe asks the host cc's
+// search path, which knows nothing of the macOS library dirs.
+func BuildMacOSLinked(prog *Program, outPath string, safe bool, target string, link LinkOptions) error {
+	if len(link.StaticLinks) > 0 {
+		return fmt.Errorf("the macOS target does not support --static-link (pass the library's directory with --cflags/-L or --ldflags)")
+	}
+	csrc, _, err := CompileToCTarget(prog, safe, target)
+	if err != nil {
+		return err
+	}
+
+	usesTLS := strings.Contains(csrc, "mfl_tls_dial")
+	usesCrypto := strings.Contains(csrc, "mfl_crypto_")
+	usesSodium := strings.Contains(csrc, "mfl_xeddsa_")
+	usesOpenSSL := usesTLS || usesCrypto || usesSodium
+	usesSqlite := strings.Contains(csrc, "mfl_sqlite_")
+	usesZlib := strings.Contains(csrc, "mfl_zlib_")
+
+	// TLS/crypto/XEdDSA need OpenSSL/libsodium built for macOS, supplied out
+	// of band — zig's sysroot has neither.
+	sslDir := os.Getenv("MACHIN_MACOS_OPENSSL")
+	if usesOpenSSL && sslDir == "" {
+		return fmt.Errorf("the macOS target needs an OpenSSL built for macOS to link this program's TLS/crypto/XEdDSA: set MACHIN_MACOS_OPENSSL=/path to a macOS OpenSSL (a dir with include/ and lib/ — e.g. Homebrew's keg-only /opt/homebrew/opt/openssl@3 on arm64 or /usr/local/opt/openssl@3 on Intel). See issue #858")
+	}
+	sodiumDir := ""
+	if usesSodium {
+		sodiumDir = os.Getenv("MACHIN_MACOS_SODIUM")
+		if sodiumDir == "" {
+			return fmt.Errorf("the macOS target needs a libsodium built for macOS to link this program's XEdDSA builtins: set MACHIN_MACOS_SODIUM=/path to a macOS libsodium (a dir with lib/ holding libsodium — e.g. Homebrew's libsodium). See issue #858")
+		}
+	}
+
+	tmp, err := os.CreateTemp("", "mfl-*.c")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.WriteString(csrc); err != nil {
+		return err
+	}
+	tmp.Close()
+
+	// -fwrapv: signed overflow wraps two's-complement (matching Go's spec)
+	// instead of being UB that -O2 is free to fold into a constant.
+	args := []string{"cc", "-target", macosZigTriple(target), "-O2", "-fno-strict-aliasing", "-fwrapv", "-std=c11", "-pthread"}
+	var srcs []string // extra C sources compiled alongside the generated one
+	if usesOpenSSL {
+		args = append(args, "-I"+filepath.Join(sslDir, "include"))
+	}
+	// A TLS program needs a CA root store to verify certificates; compile the
+	// vendored bundle in (as the windows target does) and tell mfl_ssl_ctx via
+	// -DMFL_HAS_CABUNDLE — the macOS keychain is not an OpenSSL trust store.
+	if usesTLS {
+		dir, err := os.MkdirTemp("", "mfl-mac-ca-*")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(dir)
+		pem, err := gunzip(caBundleGz)
+		if err != nil {
+			return fmt.Errorf("ca bundle: %w", err)
+		}
+		cpath := filepath.Join(dir, "mfl_cabundle.c")
+		if err := os.WriteFile(cpath, []byte("#include <stddef.h>\n"+cBytesLiteral("mfl_ca_bundle_pem", pem)), 0o644); err != nil {
+			return err
+		}
+		args = append(args, "-DMFL_HAS_CABUNDLE")
+		srcs = append(srcs, cpath)
+	}
+	// SQLite: the same bundled amalgamation the windows/--static builds use —
+	// the sysroot has no libsqlite3.tbd, and the amalgamation is portable C.
+	if usesSqlite {
+		dir, cpath, err := unpackSqliteAmalgamation()
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(dir)
+		args = append(args, sqliteBundleFlags(dir)...)
+		srcs = append(srcs, cpath)
+	}
+	// zlib: the vendored deflate/inflate subset, compiled in — no libz.tbd.
+	if usesZlib {
+		dir, csrcs, err := unpackZlibSources()
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(dir)
+		args = append(args, "-I"+dir)
+		srcs = append(srcs, csrcs...)
+	}
+	// foreign linkage, same positions as the native/windows builds: --cflags
+	// first (they win the include search), then each extern block's own
+	// cflags; `link` names become -l flags after the sources, --ldflags last.
+	args = append(args, link.CFlags...)
+	var libs []string
+	for _, ed := range prog.Externs {
+		if ed.CFlags != "" {
+			args = append(args, strings.Fields(ed.CFlags)...)
+		}
+		for _, l := range ed.Links {
+			libs = append(libs, "-l"+l)
+		}
+	}
+	args = append(args, "-o", outPath, tmp.Name())
+	args = append(args, srcs...)
+	args = append(args, libs...)
+	args = append(args, macosLinkLibs(usesTLS, usesOpenSSL, usesSodium, sslDir, sodiumDir)...)
+	args = append(args, link.LDFlags...)
+	cmd := exec.Command(zigPath(), args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%s failed: %v\n%s", zigPath(), err, out)
+	}
+	return nil
+}
+
+// macosLinkLibs returns the -L/-l/-rpath tail of the `zig cc` command for a
+// macOS build. -lssl is only added when TLS is actually used: crypto/XEdDSA
+// need libcrypto alone. The rpath entries let a binary find a keg-only
+// Homebrew dylib (its @rpath install name) on the target Mac; an absolute
+// install name needs nothing. libm/libpthread/dl are all inside libSystem —
+// no -l needed.
+func macosLinkLibs(usesTLS, usesOpenSSL, usesSodium bool, sslDir, sodiumDir string) []string {
+	var args []string
+	if usesOpenSSL {
+		libdir := filepath.Join(sslDir, "lib")
+		args = append(args, "-L"+libdir, "-Wl,-rpath,"+libdir)
+		if usesTLS {
+			args = append(args, "-lssl")
+		}
+		args = append(args, "-lcrypto")
+	}
+	if usesSodium {
+		libdir := filepath.Join(sodiumDir, "lib")
+		args = append(args, "-L"+libdir, "-Wl,-rpath,"+libdir, "-lsodium")
+	}
+	return args
+}
+
 // RunCaptured builds the program to a temp binary, runs it, and returns stdout.
 func RunCaptured(prog *Program) (string, error) {
 	bin, err := os.CreateTemp("", "mfl-bin-*")
