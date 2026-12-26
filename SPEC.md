@@ -338,6 +338,7 @@ startup (before `main`; at `_initialize` for a wasm reactor).
 | `has`, `delete` | `(map, K) -> bool` / `-> ` | membership / removal |
 | `keys` | `(map[K]V) -> []K` | a map's keys |
 | `copy` | `(T) -> T` | a value sharing no backing storage with its argument. Slices, maps and structs are rebuilt recursively; scalars and strings are returned as they are (strings are immutable, so a shared pointer is indistinguishable from a private one). A channel or a function value is refused, because a copy of either would be an alias. **The opt-out from §4.2.** |
+| `freeze` | `(T) -> T` | mark a value read-only-shared for `go` arguments (§10): its arena-backed payload is copied once into the main arena, and every goroutine it is passed to shares that one copy instead of deep-copying per worker. Identity at the type level; the compiler tracks which names hold frozen values and skips the argument marshaling for them. Writes through a frozen value — `s[i] = v`, `s.f = v`, `append(s, x)`, `delete(s, k)`, or handing it to a function that writes through the parameter — are compile errors; rebinding the name ends the mark. `freeze` always copies, even from the main arena, so the frozen payload is distinct from every writable alias. Channel sends still copy (§12). |
 | `json` | `(any) -> string` | serialize to JSON; a float is written with the fewest digits that read back as the same value (`str` keeps 6 significant digits) |
 | `parse` | `(string, T{}) -> T` | parse JSON into `T`'s type (witness) |
 | `json_valid` | `(string) -> bool` | strict RFC 8259 check of the whole string: one value, no trailing data, valid UTF-8, nesting ≤ 512. `parse` never fails and `json_get` only scans as far as its path, so check untrusted input with this first. Syntax only, not field types. |
@@ -536,6 +537,24 @@ func divmod(a, b) (q, r) {
 Channels are an unbounded FIFO: sends do not block; a receive blocks until a
 value arrives.
 
+`go` arguments deep-copy heap data across the arena boundary (§12), which is
+the right default for race freedom — but it leaves no way to let several
+goroutines *read* one large immutable value without one copy per worker. For
+that, `freeze(v)` (§8) marks `v` read-only-shared: its payload is promoted into
+the immortal main arena once, and each `go` call that receives it — directly,
+through an alias (`b := a` keeps the mark), a place inside it (`s.field`,
+`s[i]` read), or a frozen capture inside a closure argument — passes the
+pointer instead of marshaling a copy. Read-only sharing cannot race. The
+contract is enforced at compile time: any write the analysis can see through a
+frozen value is an error, and `machin build --race-safe` still applies. A
+closure that writes a captured variable is incompatible with the mark in both
+directions: freezing a name any closure writes through a capture is an error,
+and creating such a closure while the name is frozen drops the mark — every
+later hand-off falls back to copying, so the write hits a private copy. The
+mark does not survive being laundered — a channel receive, a `return`, or a
+fresh aggregate built around it — so a frozen value must stay read-only by
+discipline anywhere the analysis cannot prove it.
+
 ---
 
 ## 11. Functions, closures, and generics
@@ -594,7 +613,11 @@ id(42); id("hi"); id(3.14)   // → three native functions
     goroutine finishes. (Strings take a fast offset-copy path; values containing
     a slice or map go through a JSON round-trip.) Fixed in v0.104.0 for `go`
     arguments — see #310; the argument, not just a later channel send of it, is
-    now safe.
+    now safe. **Exception:** a `go` argument the compiler can prove holds a
+    `freeze()`d (§8, §10) value skips this copy entirely — its payload already
+    lives in the immortal main arena, so every worker shares the one copy.
+    Channel sends always copy: the frozen mark cannot survive a receive, and a
+    receiver's write must stay private.
   - **Package-global stores are promoted too:** assigning a `string`, slice,
     map, struct, or `bytes` value to a `var` global — directly, through
     multi-assign, or as an element/field of a global container — copies its
@@ -607,11 +630,13 @@ id(42); id("hi"); id(3.14)   // → three native functions
     referenced. Keep such values in the receiver's scope.
   - **Sharing one large read-only value (#873):** since `go` arguments and
     sends copy, passing a big immutable value (a scene, a table) to N workers
-    makes N copies. Until a `freeze` exists, store it in a package `var`
-    global, assign it once before the `go` statements, and only read it from
-    the workers: a global lives in the main arena for the whole program, is not
-    copied per goroutine, and a write-before-spawn / read-only pattern is
-    race-free under `--race-safe`.
+    makes N copies. `freeze(v)` (§10) is the answer: the payload is promoted
+    into the main arena once and every worker shares that copy. The older
+    workaround still works — store it in a package `var` global, assign it
+    once before the `go` statements, and only read it from the workers: a
+    global lives in the main arena for the whole program, is not copied per
+    goroutine, and a write-before-spawn / read-only pattern is race-free
+    under `--race-safe`.
 - A **scoped arena** block, `arena { ... }`, installs a fresh arena for the
   duration of the block and frees everything allocated inside it when the block
   ends. This bounds the memory of a *single* long-lived goroutine that allocates

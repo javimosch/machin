@@ -354,6 +354,48 @@ the original still pointed at it.
 
 ---
 
+### freeze
+
+`copy` is the opt-out for *private* values. `freeze(v)` is the other direction
+([#873]): a value that many goroutines may *read* but none may write. `go`
+arguments deep-copy heap data across the arena boundary — the right default —
+but it means N workers each reading the same large scene pay N copies. Measured
+in diavolo: ~15× slowdown and 6.5 GB peak for one scene shared by one
+thread-per-view.
+
+```go
+shared := freeze(scene)     // payload copied ONCE into the main arena
+go render(shared, eye1)     // every worker shares that one copy
+go render(shared, eye2)
+```
+
+`freeze` is the identity at the type level — `shared` has `scene`'s type — and
+the compiler tracks which names hold frozen values (aliases keep the mark,
+rebinding drops it). For a frozen `go` argument it emits the argument struct
+field directly instead of the marshal blob, so the spawned function reads the
+same immortal payload. Read-only sharing cannot race, and `--race-safe` still
+applies.
+
+The contract is compile-enforced where the analysis can see it: `s[i] = v`,
+`s.f = v`, `append(s, x)`, `delete(s, k)`, and passing `s` to any function
+that writes through the parameter are all errors. `freeze` **always** copies —
+even when `v` already lives in the main arena (a global, a main-goroutine
+channel receive) — because "already immortal" is not "immutable": the copy is
+what keeps the frozen payload distinct from every writable alias.
+
+Scope: `go` arguments and frozen captures inside closure arguments only.
+Channel sends still deep-copy — a received value loses the mark, and a
+receiver's write must stay private. Scalars and function values pass through
+unchanged (a func value's captures live behind env boxes `freeze` cannot see —
+the same shared-env caveat as any func `go`-argument). The
+mark does not survive laundering — `v := <-ch`, `return shared`, or a fresh
+aggregate written through — so keep frozen values read-only by discipline
+anywhere the analysis cannot prove it, like `arena_reset()`'s contract.
+
+[#873]: https://github.com/javimosch/machin/issues/873
+
+---
+
 ## Maps
 
 A hash map from comparable keys (`int` or `string`) to any value type:
@@ -476,6 +518,7 @@ first := users[0]                                // value copy
 | `delete(m, k)`              | remove key `k` from map `m`                  |
 | `keys(m)`                   | a slice of map `m`'s keys                    |
 | `copy(v)`                   | a value sharing no backing storage with `v` — slices, maps and structs rebuilt recursively |
+| `freeze(v)`                 | mark `v` read-only-shared: `go` args share one main-arena copy instead of deep-copying per worker; writes through it are compile errors |
 | `sort(xs)`                  | ascending sort of an `[]int`/`[]float`/`[]string` → a **new** slice; stable |
 | `sort_by(xs, less)`         | sort by your own `less(a, b) bool` → a **new** slice; stable; the comparator may capture |
 | `json(x)`                   | serialize any value to a JSON string         |

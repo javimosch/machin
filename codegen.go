@@ -384,6 +384,14 @@ struct mfl_chan;  /* fwd: channels made inside a scoped arena are reclaimed with
 typedef struct { mfl_blk* head; size_t bytes; int scoped; int warned; struct mfl_chan** chans; int nchans, capchans; } mfl_arena;
 static mfl_arena mfl_main_arena = { NULL };
 static _Thread_local mfl_arena* mfl_arena_cur = NULL;
+/* The main arena is the ONE arena shared across threads: every goroutine gets
+   a private root arena (mfl_go_run_*), but promote (#648), freeze (#873) and
+   escape switch mfl_arena_cur to &mfl_main_arena so payloads outlive their
+   allocator. Two workers promoting at once — or one racing the main thread's
+   own allocations — would corrupt the block list, so pushes/reallocs onto the
+   main arena take mfl_main_arena_mu. Per-goroutine arenas stay lock-free:
+   they are only ever touched by their owning thread. */
+static pthread_mutex_t mfl_main_arena_mu = PTHREAD_MUTEX_INITIALIZER;
 /* Arena growth tripwire (#660). A root arena is reclaimed only when its goroutine exits, so
    a long loop of ordinary temporaries (substr, concatenation, a per-item slice) grows it
    without bound — a correct program that dies to the OOM killer with no trace of why. When a
@@ -404,9 +412,18 @@ static void* mfl_alloc(size_t sz) {
     if (!mfl_arena_cur) mfl_arena_cur = &mfl_main_arena;
     if (sz == 0) sz = 1;
     mfl_blk* b = malloc(sizeof(mfl_blk) + sz);
-    b->size = sz; b->next = mfl_arena_cur->head; mfl_arena_cur->head = b;
-    mfl_arena_cur->bytes += sz;
-    if (!mfl_arena_cur->scoped && !mfl_arena_cur->warned && mfl_arena_cur->bytes > mfl_arena_warn_bytes) mfl_arena_warn(mfl_arena_cur);
+    b->size = sz;
+    if (mfl_arena_cur == &mfl_main_arena) {
+        pthread_mutex_lock(&mfl_main_arena_mu);
+        b->next = mfl_main_arena.head; mfl_main_arena.head = b;
+        mfl_main_arena.bytes += sz;
+        if (!mfl_main_arena.warned && mfl_main_arena.bytes > mfl_arena_warn_bytes) mfl_arena_warn(&mfl_main_arena);
+        pthread_mutex_unlock(&mfl_main_arena_mu);
+    } else {
+        b->next = mfl_arena_cur->head; mfl_arena_cur->head = b;
+        mfl_arena_cur->bytes += sz;
+        if (!mfl_arena_cur->scoped && !mfl_arena_cur->warned && mfl_arena_cur->bytes > mfl_arena_warn_bytes) mfl_arena_warn(mfl_arena_cur);
+    }
     return (void*)(b + 1);
 }
 /* mfl_calloc is only ever used to box a local captured by a nested closure
@@ -570,18 +587,39 @@ static void* mfl_realloc_owned(void* old, size_t sz) {
     if (sz == 0) sz = 1;
     if (old) {
         if (!mfl_arena_cur) mfl_arena_cur = &mfl_main_arena;
-        mfl_blk* b = (mfl_blk*)old - 1;
-        if (mfl_arena_cur->head == b) {
-            size_t oldsz = b->size;
-            mfl_blk* nb = (mfl_blk*)realloc(b, sizeof(mfl_blk) + sz);
-            if (nb) {
-                nb->size = sz;
-                mfl_arena_cur->head = nb;
-                mfl_arena_cur->bytes = mfl_arena_cur->bytes - oldsz + sz;
-                mfl_strlen_cache_s = NULL; /* see guard 2 above */
-                return (void*)(nb + 1);
+        if (mfl_arena_cur == &mfl_main_arena) {
+            /* shared arena: the head check, the realloc and the list update
+               must be atomic w.r.t. other threads' mfl_alloc pushes */
+            pthread_mutex_lock(&mfl_main_arena_mu);
+            mfl_blk* b = (mfl_blk*)old - 1;
+            if (mfl_main_arena.head == b) {
+                size_t oldsz = b->size;
+                mfl_blk* nb = (mfl_blk*)realloc(b, sizeof(mfl_blk) + sz);
+                if (nb) {
+                    nb->size = sz;
+                    mfl_main_arena.head = nb;
+                    mfl_main_arena.bytes = mfl_main_arena.bytes - oldsz + sz;
+                    mfl_strlen_cache_s = NULL; /* see guard 2 above */
+                    pthread_mutex_unlock(&mfl_main_arena_mu);
+                    return (void*)(nb + 1);
+                }
+                /* realloc failed: b is still valid, fall through to the copy path */
             }
-            /* realloc failed: b is still valid, fall through to the copy path */
+            pthread_mutex_unlock(&mfl_main_arena_mu);
+        } else {
+            mfl_blk* b = (mfl_blk*)old - 1;
+            if (mfl_arena_cur->head == b) {
+                size_t oldsz = b->size;
+                mfl_blk* nb = (mfl_blk*)realloc(b, sizeof(mfl_blk) + sz);
+                if (nb) {
+                    nb->size = sz;
+                    mfl_arena_cur->head = nb;
+                    mfl_arena_cur->bytes = mfl_arena_cur->bytes - oldsz + sz;
+                    mfl_strlen_cache_s = NULL; /* see guard 2 above */
+                    return (void*)(nb + 1);
+                }
+                /* realloc failed: b is still valid, fall through to the copy path */
+            }
         }
     }
     void* p = mfl_alloc(sz);
@@ -10423,6 +10461,30 @@ func (g *cgen) program(p *Program) (string, error) {
 			return "", err
 		}
 	}
+	// Package-global initializers are generated HERE, before the on-demand
+	// helper builders (JSON ser/deser, deep copiers, sort comparators) are
+	// flushed below: an init like `var x = freeze(f())` or `var x = copy(f())`
+	// mints helpers of its own, and generating it after the flush would leave
+	// calls to functions that were never emitted. The ctor text is written out
+	// in declaration order at its usual spot near the end.
+	globalsCtor := ""
+	if len(p.Globals) > 0 && !g.freestanding() {
+		savedFn := g.curFn
+		g.curFn = "$globals"
+		for _, gv := range p.Globals {
+			saved := g.buf
+			g.buf = strings.Builder{}
+			e, err := g.expr(gv.Init)
+			if err != nil {
+				return "", err
+			}
+			helpers := g.buf.String()
+			g.buf = saved
+			globalsCtor += helpers
+			globalsCtor += fmt.Sprintf("    mfl_g_%s = %s;\n", gv.Name, e)
+		}
+		g.curFn = savedFn
+	}
 	var out strings.Builder
 	// bodyOnly (the Stage-4 codegen oracle): skip every static runtime block and emit
 	// only the program-specific C (externs, structs, functions, main). Both the Go and
@@ -10733,28 +10795,15 @@ func (g *cgen) program(p *Program) (string, error) {
 		return out.String(), nil
 	}
 	// package-global initializers run in a C constructor — before main (native) and
-	// at _initialize (wasm reactor). Compile each init into a scratch buffer so any
-	// helper statements land inside the constructor, in declaration order.
+	// at _initialize (wasm reactor). The ctor body was generated right after the
+	// function bodies (see above) so helpers minted by the init expressions are
+	// flushed with the rest.
 	if len(p.Globals) > 0 {
-		g.curFn = "$globals"
-		var ctor strings.Builder
-		for _, gv := range p.Globals {
-			saved := g.buf
-			g.buf = strings.Builder{}
-			e, err := g.expr(gv.Init)
-			if err != nil {
-				return "", err
-			}
-			helpers := g.buf.String()
-			g.buf = saved
-			ctor.WriteString(helpers)
-			fmt.Fprintf(&ctor, "    mfl_g_%s = %s;\n", gv.Name, e)
-		}
 		out.WriteString("__attribute__((constructor)) static void mfl_globals_init(void) {\n")
 		if g.library() { // runs while the host loads the library, in its locale
 			out.WriteString("    locale_t _host = mfl_enter_c_locale();\n")
 		}
-		out.WriteString(ctor.String())
+		out.WriteString(globalsCtor)
 		if g.library() {
 			out.WriteString("    mfl_leave_c_locale(_host);\n")
 		}
@@ -11655,6 +11704,13 @@ func (g *cgen) goStmt(st *GoStmt) error {
 	jsonArgs := make(map[int]jsonArg)
 	var strOffs []string
 	for i, a := range st.Call.Args {
+		// A frozen (freeze()) argument's payload already lives in the main
+		// arena — immortal — so the arg struct can carry the value itself and
+		// every worker shares one copy (issue #873). No JSON round-trip, no
+		// string freeze/thaw: there is nothing arena-bound left to protect.
+		if g.c.FrozenGoArg(st, i) {
+			continue
+		}
 		argType := g.c.TypeString(g.curFn, a)
 		if g.chanNeedsJSON(argType) {
 			ser, err := g.jsonSerializer(argType)
@@ -11703,6 +11759,11 @@ func (g *cgen) goStmt(st *GoStmt) error {
 		}
 		ops := closureOps{env: g.c.ClosureCName(g.curFn, mc) + "_env"}
 		for ci, cap := range mc.Captures {
+			// A frozen capture's data was promoted to the main arena already;
+			// skip its freeze/thaw like a frozen plain argument (#873).
+			if g.c.FrozenGoCapture(st, i, ci) {
+				continue
+			}
 			capType := g.c.VarTypeString(g.curFn, cap)
 			if g.chanNeedsJSON(capType) {
 				ser, err := g.jsonSerializer(capType)
@@ -12535,6 +12596,55 @@ func (g *cgen) promoteGlobal(typeStr, e string) (string, error) {
 	ids := fmt.Sprint(id)
 	return fmt.Sprintf("({ %s _pg%s = %s; mfl_promote_strs(%d, (int[]){%s}, &_pg%s); _pg%s; })",
 		cTypeName(typeStr), ids, e, len(offs), strings.Join(offs, ", "), ids, ids), nil
+}
+
+// freezeValue emits freeze(v) (issue #873): a value whose arena-backed payload
+// is copied into the MAIN arena so `go` arguments can share it read-only
+// instead of deep-copying per worker. Unlike promoteGlobal it copies EVEN WHEN
+// the current arena already IS the main arena: "already immortal" is not
+// "immutable" — a package global or a main-goroutine channel receive lives in
+// the main arena and stays writable through its original name, so reusing its
+// payload would let writes corrupt every frozen sharer. The copy is what makes
+// the frozen value's payload distinct from every mutable alias.
+//
+// String/bytes-only values take the offset-table path unchanged: strings and
+// bytes are immutable in MFL, so sharing their bytes is unobservable, and
+// mfl_promote_strs already copies exactly when the bytes are arena-bound.
+// Scalars, channels and func-less passthroughs return e unchanged.
+func (g *cgen) freezeValue(typeStr, e string) (string, error) {
+	if typeStr == "" {
+		return e, nil
+	}
+	if g.chanNeedsJSON(typeStr) {
+		cp, err := g.promoteCopier(typeStr)
+		if err != nil {
+			return "", err
+		}
+		if cp == "" {
+			return "", fmt.Errorf("freeze: cannot share a value of type %q", typeStr)
+		}
+		id := g.tmpID
+		g.tmpID++
+		ids := fmt.Sprint(id)
+		return fmt.Sprintf("({ %s _fz%s = %s; mfl_arena* _fa%s = mfl_arena_cur; mfl_arena_cur = &mfl_main_arena; _fz%s = %s(_fz%s); mfl_arena_cur = _fa%s; _fz%s; })",
+			cTypeName(typeStr), ids, e,
+			ids,
+			ids, cp, ids,
+			ids, ids), nil
+	}
+	offs := g.chanStrOffsets(typeStr, "")
+	if len(offs) == 0 {
+		return e, nil
+	}
+	// mfl_promote_strs switches to the main arena itself and no-ops there —
+	// correct here because string/bytes payloads are immutable, so an
+	// already-main-arena source needs no copy at all.
+	id := g.tmpID
+	g.tmpID++
+	ids := fmt.Sprint(id)
+	return fmt.Sprintf("({ %s _fz%s = %s; mfl_promote_strs(%d, (int[]){%s}, &_fz%s); _fz%s; })",
+		cTypeName(typeStr), ids, e,
+		len(offs), strings.Join(offs, ", "), ids, ids), nil
 }
 
 // promoteIntoGlobal applies promoteGlobal when the store's container
@@ -13477,6 +13587,15 @@ func (g *cgen) callBody(ex *Call, args []string) (string, error) {
 			return args[0], nil
 		}
 		return fmt.Sprintf("%s(%s)", fn, args[0]), nil
+	case "freeze":
+		// freeze(v) -> v with its arena-backed payload copied into the MAIN
+		// arena, so `go` arguments can share the pointer instead of
+		// deep-copying (issue #873). Same rejection as copy for function
+		// values: a closure's captures live behind env boxes this cannot see.
+		if g.c.NodeCType(g.curFn, ex.Args[0]) == "mfl_closure" {
+			return "", fmt.Errorf("freeze: a function value captures its environment by reference; freezing it would not freeze what it captured")
+		}
+		return g.freezeValue(g.c.TypeString(g.curFn, ex.Args[0]), args[0])
 	case "sleep":
 		return fmt.Sprintf("mfl_sleep(%s)", args[0]), nil
 	case "exit":
