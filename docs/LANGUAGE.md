@@ -385,8 +385,9 @@ what keeps the frozen payload distinct from every writable alias.
 
 Scope: `go` arguments and frozen captures inside closure arguments only.
 Channel sends still deep-copy — a received value loses the mark, and a
-receiver's write must stay private. Scalars pass through; function values are
-refused (a closure's captures live behind env boxes `freeze` cannot see). The
+receiver's write must stay private. Scalars and function values pass through
+unchanged (a func value's captures live behind env boxes `freeze` cannot see —
+the same shared-env caveat as any func `go`-argument). The
 mark does not survive laundering — `v := <-ch`, `return shared`, or a fresh
 aggregate written through — so keep frozen values read-only by discipline
 anywhere the analysis cannot prove it, like `arena_reset()`'s contract.

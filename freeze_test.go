@@ -290,6 +290,96 @@ func main() {
 	}
 }
 
+// A closure that WRITES a captured variable can outlive the freeze() call and
+// mutate the shared payload — freezing such a name is a compile error.
+func TestFreezeRejectsClosureCaptureWrite(t *testing.T) {
+	prog := progFromSrc(t, `
+func runit(f) {
+    f()
+}
+func main() {
+    data := make([]int, 4)
+    shared := freeze(data)
+    f := func() {
+        shared[0] = 1
+    }
+    go runit(f)
+    sleep(10)
+}`)
+	_, err := Check(prog)
+	if err == nil || !strings.Contains(err.Error(), "freeze:") {
+		t.Fatalf("expected freeze capture-write error, got %v", err)
+	}
+}
+
+// The same closure created BEFORE the freeze still poisons it: the capture is
+// a shared box, so `shared = freeze(data)` cannot make the earlier closure's
+// writes safe.
+func TestFreezeRejectsPreExistingClosureWrite(t *testing.T) {
+	prog := progFromSrc(t, `
+func runit(f) {
+    f()
+}
+func main() {
+    data := make([]int, 4)
+    shared := data
+    f := func() {
+        shared[0] = 1
+    }
+    shared = freeze(data)
+    go runit(f)
+    sleep(10)
+}`)
+	_, err := Check(prog)
+	if err == nil || !strings.Contains(err.Error(), "freeze:") {
+		t.Fatalf("expected freeze capture-write error, got %v", err)
+	}
+}
+
+// A frozen package global may only be rebound to another frozen value —
+// rebinding it to a mutable one would leave earlier sharers reading a payload
+// the new value can still alias.
+func TestFreezeRejectsGlobalRebind(t *testing.T) {
+	prog := progFromSrc(t, `
+var g = freeze(make([]int, 4))
+func main() {
+    g = make([]int, 4)
+    println("done")
+}`)
+	_, err := Check(prog)
+	if err == nil || !strings.Contains(err.Error(), "freeze:") {
+		t.Fatalf("expected freeze global-rebind error, got %v", err)
+	}
+}
+
+// A channel receive produces a fresh private copy: the frozen mark does not
+// survive it, so writing the received value is fine even under the same name.
+func TestFreezeRecvUnfreezes(t *testing.T) {
+	prog := progFromSrc(t, `
+func sender(ch, v) {
+    ch <- v
+}
+func main() {
+    data := make([]int, 4)
+    shared := freeze(data)
+    out := make(chan []int)
+    go sender(out, shared)
+    v := <-out
+    v[0] = 9
+    println("ok", v[0], data[0])
+}`)
+	if _, err := Check(prog); err != nil {
+		t.Fatalf("receive should unfreeze: %v", err)
+	}
+	out, err := RunCaptured(prog)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if !strings.Contains(out, "ok 9 0") {
+		t.Fatalf("got %q", out)
+	}
+}
+
 // The emitted go-arg struct for a frozen slice must carry the value itself —
 // no _jN JSON blob, no serializer — while an unfrozen sibling still gets its
 // marshal fields. This is the memory win the issue measured.

@@ -546,7 +546,11 @@ through an alias (`b := a` keeps the mark), a place inside it (`s.field`,
 `s[i]` read), or a frozen capture inside a closure argument — passes the
 pointer instead of marshaling a copy. Read-only sharing cannot race. The
 contract is enforced at compile time: any write the analysis can see through a
-frozen value is an error, and `machin build --race-safe` still applies. The
+frozen value is an error, and `machin build --race-safe` still applies. A
+closure that writes a captured variable is incompatible with the mark in both
+directions: freezing a name any closure writes through a capture is an error,
+and creating such a closure while the name is frozen drops the mark — every
+later hand-off falls back to copying, so the write hits a private copy. The
 mark does not survive being laundered — a channel receive, a `return`, or a
 fresh aggregate built around it — so a frozen value must stay read-only by
 discipline anywhere the analysis cannot prove it.
@@ -626,11 +630,13 @@ id(42); id("hi"); id(3.14)   // → three native functions
     referenced. Keep such values in the receiver's scope.
   - **Sharing one large read-only value (#873):** since `go` arguments and
     sends copy, passing a big immutable value (a scene, a table) to N workers
-    makes N copies. Until a `freeze` exists, store it in a package `var`
-    global, assign it once before the `go` statements, and only read it from
-    the workers: a global lives in the main arena for the whole program, is not
-    copied per goroutine, and a write-before-spawn / read-only pattern is
-    race-free under `--race-safe`.
+    makes N copies. `freeze(v)` (§10) is the answer: the payload is promoted
+    into the main arena once and every worker shares that copy. The older
+    workaround still works — store it in a package `var` global, assign it
+    once before the `go` statements, and only read it from the workers: a
+    global lives in the main arena for the whole program, is not copied per
+    goroutine, and a write-before-spawn / read-only pattern is race-free
+    under `--race-safe`.
 - A **scoped arena** block, `arena { ... }`, installs a fresh arena for the
   duration of the block and frees everything allocated inside it when the block
   ends. This bounds the memory of a *single* long-lived goroutine that allocates

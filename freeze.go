@@ -30,7 +30,11 @@ package main
 // What is NOT covered (documented in SPEC.md): the mark does not survive being
 // laundered through a channel receive or an untyped recomputation — `got :=
 // <-ch` is not frozen even if every send on ch was. Writes hidden behind an
-// FFI pointer are the programmer's contract, like arena_reset().
+// FFI pointer are the programmer's contract, like arena_reset(). A closure
+// that WRITES a captured variable poisons the variable's frozen mark at the
+// closure's creation point, and freezing a name any closure writes through a
+// capture is a compile error — so a missed write can cost a copy, never
+// soundness.
 
 import "fmt"
 
@@ -44,8 +48,51 @@ type frozenAnalysis struct {
 	goCapFrozen map[*GoStmt]map[int][]bool
 	// globals are package-level names bound to freeze() results.
 	globals map[string]bool
+	// lambdaWrites[name] is true when some lifted lambda writes through a
+	// capture of that name — freezing such a name is a compile error, because
+	// the closure may already exist and write the shared payload later.
+	lambdaWrites map[string]bool
+	// lambdas maps a lifted lambda's FuncName to its declaration.
+	lambdas map[string]*FuncDecl
+	// prog is retained so the call-graph access summary and the lambda-write
+	// index can be computed lazily — programs that never call freeze() pay
+	// only for the syntactic scan, not for accessSummary.
+	prog *Program
+	sum  map[string][]paramAcc
+	sumDone bool
+	lambdaWritesDone bool
 	// errs are the contract violations, one per write site.
 	errs []string
+}
+
+// accessSum returns the call graph's parameter-access summary, computing it on
+// first use. Only freeze-using programs ever reach it (calleeWritesFrozen and
+// captureWritten are the sole callers, both gated on frozen values existing).
+func (fa *frozenAnalysis) accessSum() map[string][]paramAcc {
+	if !fa.sumDone {
+		fa.sum = accessSummary(fa.prog)
+		fa.sumDone = true
+	}
+	return fa.sum
+}
+
+// lambdaWriter reports whether any lifted lambda writes through a capture of
+// `name`, computing the index on first use.
+func (fa *frozenAnalysis) lambdaWriter(name string) bool {
+	if !fa.lambdaWritesDone {
+		fa.lambdaWritesDone = true
+		for _, f := range fa.prog.Funcs {
+			if !f.IsLambda {
+				continue
+			}
+			for ci := 0; ci < f.NumCaptures && ci < len(f.Params); ci++ {
+				if captureWritten(f, f.Params[ci], fa, map[string]bool{}) {
+					fa.lambdaWrites[f.Params[ci]] = true
+				}
+			}
+		}
+	}
+	return fa.lambdaWrites[name]
 }
 
 // frozenCallee reports whether e is a call to the freeze builtin.
@@ -62,9 +109,12 @@ func (c *Checker) analyzeFrozen() *frozenAnalysis {
 		return c.frozen
 	}
 	fa := &frozenAnalysis{
-		goArgs:      map[*GoStmt][]bool{},
-		goCapFrozen: map[*GoStmt]map[int][]bool{},
-		globals:     map[string]bool{},
+		goArgs:       map[*GoStmt][]bool{},
+		goCapFrozen:  map[*GoStmt]map[int][]bool{},
+		globals:      map[string]bool{},
+		lambdaWrites: map[string]bool{},
+		lambdas:      map[string]*FuncDecl{},
+		prog:         c.prog,
 	}
 	// package globals: `var x = freeze(e)` freezes the global for every reader.
 	for _, g := range c.prog.Globals {
@@ -74,7 +124,14 @@ func (c *Checker) analyzeFrozen() *frozenAnalysis {
 			fa.globals[g.Name] = true
 		}
 	}
-	sum := accessSummary(c.prog)
+	for _, f := range c.prog.Funcs {
+		if f.IsLambda {
+			fa.lambdas[f.Name] = f
+		}
+	}
+	// The lambda-write index and the access summary are computed lazily on
+	// first use — see lambdaWriter/accessSum. Non-freeze programs never pay
+	// for either.
 	seen := map[*FuncDecl]bool{}
 	for _, inst := range c.reps {
 		f := c.instFn[inst]
@@ -82,7 +139,10 @@ func (c *Checker) analyzeFrozen() *frozenAnalysis {
 			continue
 		}
 		seen[f] = true
-		fs := &frozenFunc{fa: fa, sum: sum, fn: f.Name}
+		fs := &frozenFunc{fa: fa, fn: f.Name, locals: localNames(f.Params, f.Body), errSeen: map[string]bool{}}
+		for _, r := range f.Returns {
+			fs.locals[r] = true // named returns are locals too
+		}
 		fs.scan(f.Body, map[string]bool{})
 	}
 	c.frozen = fa
@@ -93,9 +153,10 @@ func (c *Checker) analyzeFrozen() *frozenAnalysis {
 // name to "definitely frozen at the current program point" and is threaded
 // explicitly through every helper (branch scans would clobber a shared field).
 type frozenFunc struct {
-	fa  *frozenAnalysis
-	sum map[string][]paramAcc
-	fn  string
+	fa      *frozenAnalysis
+	fn      string
+	locals  map[string]bool // names bound in this function (params + declared)
+	errSeen map[string]bool
 }
 
 func cloneFrozen(m map[string]bool) map[string]bool {
@@ -106,13 +167,33 @@ func cloneFrozen(m map[string]bool) map[string]bool {
 	return out
 }
 
+func frozenEq(a, b map[string]bool) bool {
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	for k, v := range b {
+		if a[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
 // mergeFrozen ANDs two branch outcomes: a var stays frozen only if it is
 // frozen on EVERY path — the may-not-have-run direction is the safe one for a
-// copy elision.
+// copy elision. Both maps store explicit false entries for rebound names, so
+// the check must test the values, not just key presence.
 func mergeFrozen(a, b map[string]bool) map[string]bool {
 	out := map[string]bool{}
-	for k := range a {
-		if b[k] {
+	for k, av := range a {
+		if av && b[k] {
+			out[k] = true
+		}
+	}
+	for k, bv := range b {
+		if bv && a[k] {
 			out[k] = true
 		}
 	}
@@ -138,7 +219,8 @@ func frozenRoot(e Expr) (string, bool) {
 
 // isF reports whether expr e holds a frozen value at this point: a freeze()
 // call result, a frozen variable/global, or a place (index/field) inside one —
-// a sub-value of a frozen aggregate shares the same immortal payload.
+// a sub-value of a frozen aggregate shares the same immortal payload. A local
+// name shadows a same-named frozen global: only the local's own mark counts.
 func (s *frozenFunc) isF(fr map[string]bool, e Expr) bool {
 	if e == nil {
 		return false
@@ -147,7 +229,7 @@ func (s *frozenFunc) isF(fr map[string]bool, e Expr) bool {
 		return true
 	}
 	if r, ok := frozenRoot(e); ok {
-		return fr[r] || s.fa.globals[r]
+		return fr[r] || (!s.locals[r] && s.fa.globals[r])
 	}
 	return false
 }
@@ -158,14 +240,19 @@ func (s *frozenFunc) rootFrozen(fr map[string]bool, e Expr) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if fr[r] || s.fa.globals[r] {
+	if fr[r] || (!s.locals[r] && s.fa.globals[r]) {
 		return r, true
 	}
 	return "", false
 }
 
 func (s *frozenFunc) err(format string, args ...interface{}) {
-	s.fa.errs = append(s.fa.errs, fmt.Sprintf(format, args...))
+	msg := fmt.Sprintf(format, args...)
+	if s.errSeen[msg] {
+		return // loop rescans re-report the same site; one diagnostic is enough
+	}
+	s.errSeen[msg] = true
+	s.fa.errs = append(s.fa.errs, msg)
 }
 
 // frozenWriteErr is the shared diagnostic for writes through a frozen value.
@@ -173,11 +260,68 @@ func (s *frozenFunc) frozenWriteErr(what, root string) {
 	s.err("freeze: %s through frozen `%s` in `%s` — it is shared read-only across goroutines; copy() it first if you need a private mutable value", what, root, s.fn)
 }
 
+// freezeBindErr rejects binding a name that a lifted lambda already writes
+// through a capture: the closure can outlive the freeze() call and mutate the
+// shared payload, and earlier `go` sites may already hold it.
+func (s *frozenFunc) freezeBindErr(name string) {
+	if !s.fa.lambdaWriter(name) {
+		return
+	}
+	s.err("freeze: `%s` is written through by a closure capture — the write would hit memory shared read-only across goroutines; rename the captured variable or keep the value mutable", name)
+}
+
+// bindFrozenVal applies the post-assignment frozen fact for one target name,
+// given the RHS's frozenness already evaluated (MultiAssign evaluates every
+// RHS before any destination is rebound, so `x, y = y, x` reads the pre-swap
+// marks for both).
+func (s *frozenFunc) bindFrozenVal(fr map[string]bool, name string, frozen bool) {
+	if name == "_" {
+		return
+	}
+	if s.locals[name] {
+		fr[name] = frozen
+		if frozen {
+			s.freezeBindErr(name)
+		}
+		return
+	}
+	if s.fa.globals[name] {
+		// rebinding a frozen global to a mutable value would leave every
+		// earlier sharer reading a payload the new value can still alias —
+		// refuse; freeze() the new value too if sharing is intended.
+		if !frozen {
+			s.err("freeze: cannot rebind frozen global `%s` to a mutable value — freeze() the new value or use a different global", name)
+		}
+		return
+	}
+	// not bound in this function: an undeclared name the type checker will
+	// reject, or (inside a lifted lambda's own scan) nothing — captures are
+	// params, hence locals. No fact to record.
+}
+
+// bindFrozen evaluates the RHS frozenness, then binds — the single-target
+// form of bindFrozenVal.
+func (s *frozenFunc) bindFrozen(fr map[string]bool, name string, val Expr) {
+	s.bindFrozenVal(fr, name, s.isF(fr, val))
+}
+
 // calleeWritesFrozen checks every arg of a call/go against the callee's access
 // summary: a write through a parameter that aliases a frozen value is a race
 // waiting to happen, so it is a compile error.
 func (s *frozenFunc) calleeWritesFrozen(fr map[string]bool, callee string, args []Expr, site string) {
-	accs, ok := s.sum[callee]
+	// Cheap gate first: only a call that actually receives a frozen value can
+	// violate the contract, and only then is the access summary worth building.
+	hasFrozen := false
+	for _, a := range args {
+		if s.isF(fr, a) {
+			hasFrozen = true
+			break
+		}
+	}
+	if !hasFrozen {
+		return
+	}
+	accs, ok := s.fa.accessSum()[callee]
 	if !ok {
 		return // builtin, extern, or unknown: no summary to violate
 	}
@@ -213,16 +357,18 @@ func (s *frozenFunc) scanStmt(st Stmt, fr map[string]bool) map[string]bool {
 	switch t := st.(type) {
 	case *AssignStmt:
 		s.expr(fr, t.Val)
-		fr[t.Name] = s.isF(fr, t.Val)
+		s.bindFrozen(fr, t.Name, t.Val)
 	case *MultiAssign:
 		for _, e := range t.Rhs {
 			s.expr(fr, e)
 		}
 		if len(t.Rhs) == len(t.Names) {
+			vals := make([]bool, len(t.Rhs))
+			for i, e := range t.Rhs {
+				vals[i] = s.isF(fr, e)
+			}
 			for i, n := range t.Names {
-				if n != "_" {
-					fr[n] = s.isF(fr, t.Rhs[i])
-				}
+				s.bindFrozenVal(fr, n, vals[i])
 			}
 		} else {
 			for _, n := range t.Names {
@@ -254,14 +400,32 @@ func (s *frozenFunc) scanStmt(st Stmt, fr map[string]bool) map[string]bool {
 			if mc, ok := a.(*MakeClosure); ok {
 				cf := make([]bool, len(mc.Captures))
 				for ci, cap := range mc.Captures {
-					cf[ci] = fr[cap] || s.fa.globals[cap]
+					cf[ci] = fr[cap] || (!s.locals[cap] && s.fa.globals[cap])
 				}
 				capFlags[i] = cf
 			}
 		}
+		// A go-site inside a loop body is scanned once per fixpoint round;
+		// AND-merge so an argument is shared only when frozen on EVERY
+		// iteration, not just the first.
+		if old, ok := s.fa.goArgs[t]; ok {
+			for i := range flags {
+				flags[i] = flags[i] && old[i]
+			}
+		}
 		s.fa.goArgs[t] = flags
 		if len(capFlags) > 0 {
-			s.fa.goCapFrozen[t] = capFlags
+			if s.fa.goCapFrozen[t] == nil {
+				s.fa.goCapFrozen[t] = map[int][]bool{}
+			}
+			for i, cf := range capFlags {
+				if old, ok := s.fa.goCapFrozen[t][i]; ok {
+					for ci := range cf {
+						cf[ci] = cf[ci] && old[ci]
+					}
+				}
+				s.fa.goCapFrozen[t][i] = cf
+			}
 		}
 		s.calleeWritesFrozen(fr, t.Call.Callee, t.Call.Args, "the `go` site")
 	case *IfStmt:
@@ -271,23 +435,24 @@ func (s *frozenFunc) scanStmt(st Stmt, fr map[string]bool) map[string]bool {
 		return mergeFrozen(frThen, frElse)
 	case *WhileStmt:
 		s.expr(fr, t.Cond)
-		bodyOut := s.scan(t.Body, cloneFrozen(fr))
-		return mergeFrozen(fr, bodyOut)
+		return s.scanLoop(t.Body, fr, nil)
 	case *RangeStmt:
 		s.expr(fr, t.X)
-		rf := cloneFrozen(fr)
 		fv := s.isF(fr, t.X)
-		if t.Key != "" && t.Key != "_" {
-			rf[t.Key] = fv
-		}
-		if t.Val != "" && t.Val != "_" {
-			rf[t.Val] = fv
-		}
-		bodyOut := s.scan(t.Body, rf)
-		return mergeFrozen(fr, bodyOut)
+		return s.scanLoop(t.Body, fr, func(head map[string]bool) {
+			if t.Key != "" && t.Key != "_" {
+				head[t.Key] = fv
+			}
+			if t.Val != "" && t.Val != "_" {
+				head[t.Val] = fv
+			}
+		})
 	case *SelectStmt:
 		// case channel operands and send values are evaluated in the incoming
 		// state (a select does not sequence its cases); bodies merge AND-wise.
+		// A receive binding gets a FRESH private copy — the frozen mark does
+		// not survive a channel receive, so the binding starts unfrozen even
+		// when it reuses an existing local's name.
 		for i := range t.Cases {
 			sc := &t.Cases[i]
 			if sc.RecvCh != nil {
@@ -299,7 +464,17 @@ func (s *frozenFunc) scanStmt(st Stmt, fr map[string]bool) map[string]bool {
 		}
 		outs := []map[string]bool{}
 		for i := range t.Cases {
-			outs = append(outs, s.scan(t.Cases[i].Body, cloneFrozen(fr)))
+			sc := &t.Cases[i]
+			bfr := cloneFrozen(fr)
+			if sc.RecvCh != nil {
+				if sc.Name != "" && sc.Name != "_" {
+					bfr[sc.Name] = false
+				}
+				if sc.OkName != "" && sc.OkName != "_" {
+					bfr[sc.OkName] = false
+				}
+			}
+			outs = append(outs, s.scan(sc.Body, bfr))
 		}
 		if t.HasDefault {
 			outs = append(outs, s.scan(t.Default, cloneFrozen(fr)))
@@ -321,6 +496,34 @@ func (s *frozenFunc) scanStmt(st Stmt, fr map[string]bool) map[string]bool {
 		}
 	}
 	return fr
+}
+
+// scanLoop scans a loop body to a frozen-facts fixpoint: the head state is
+// AND-merged with each iteration's output until it stops shrinking (it can
+// only lose frozen marks, so this terminates), and go-site flags recorded
+// inside AND-merge across rounds. Without this, `go f(x); x = mutable` in a
+// loop would keep the first iteration's share-the-pointer decision for a
+// value that is mutable on later iterations. The bound is the number of
+// bindable names plus one — each round that changes anything removes at least
+// one frozen mark, so this always reaches the fixpoint.
+func (s *frozenFunc) scanLoop(body []Stmt, fr map[string]bool, bind func(map[string]bool)) map[string]bool {
+	head := cloneFrozen(fr)
+	if bind != nil {
+		bind(head)
+	}
+	for i := 0; i <= len(s.locals)+1; i++ {
+		out := s.scan(body, cloneFrozen(head))
+		merged := mergeFrozen(head, out)
+		if frozenEq(merged, head) {
+			break
+		}
+		head = merged
+	}
+	// Post-loop state: what is frozen on EVERY way out — the pre-loop state
+	// (zero iterations) AND-merged with the fixpoint head (which already ANDs
+	// every iteration's output). Loop bindings do not escape: merging with
+	// the pre-bind fr drops them.
+	return mergeFrozen(fr, head)
 }
 
 // expr scans expressions for contract violations (writes through frozen
@@ -352,6 +555,19 @@ func (s *frozenFunc) expr(fr map[string]bool, e Expr) {
 			s.expr(fr, a)
 		}
 		s.expr(fr, t.Fn)
+	case *MakeClosure:
+		// A closure that WRITES a captured variable poisons the variable's
+		// frozen mark NOW: the closure may be invoked any time after this
+		// point, so every later hand-off must fall back to copying. (Globals
+		// are never captured — a lambda references them directly and the
+		// per-function scan already rejects writes to frozen globals.)
+		if fn := s.fa.lambdas[t.FuncName]; fn != nil {
+			for _, cap := range t.Captures {
+				if fr[cap] && captureWritten(fn, cap, s.fa, map[string]bool{}) {
+					fr[cap] = false
+				}
+			}
+		}
 	case *Index:
 		s.expr(fr, t.X)
 		s.expr(fr, t.Idx)
@@ -374,7 +590,12 @@ func (s *frozenFunc) expr(fr map[string]bool, e Expr) {
 			s.expr(fr, v)
 		}
 	case *FuncLit:
+		// unreachable post-lift (lambdas are MakeClosure by check time), but
+		// keep the scan total for hand-built ASTs in tests.
+		saved := s.locals
+		s.locals = localNames(t.Params, t.Body)
 		s.scan(t.Body, cloneFrozen(fr))
+		s.locals = saved
 	case *Unary:
 		s.expr(fr, t.X)
 	case *Binary:
@@ -383,6 +604,190 @@ func (s *frozenFunc) expr(fr map[string]bool, e Expr) {
 	case *Recv:
 		s.expr(fr, t.Ch)
 	}
+}
+
+// captureWritten reports whether the lifted lambda fn writes through the
+// capture param `name` — its boxed env cell, shared by reference with the
+// enclosing scope. Direct rebinds and index/field writes count, as do
+// append/delete on the container and writes a callee performs through a
+// parameter the capture is passed to (via the access summary). Nested
+// closures that re-capture the same name are followed. `name` doubles as the
+// leading param name inside fn (lift() copies capture names into Params).
+func captureWritten(fn *FuncDecl, name string, fa *frozenAnalysis, seen map[string]bool) bool {
+	if fn == nil || seen[fn.Name] {
+		return false
+	}
+	seen[fn.Name] = true
+
+	var wexpr func(e Expr) bool
+	wexpr = func(e Expr) bool {
+		switch t := e.(type) {
+		case nil:
+			return false
+		case *Call:
+			if len(t.Args) > 0 {
+				switch t.Callee {
+				case "append", "delete":
+					if r, ok := frozenRoot(t.Args[0]); ok && r == name {
+						return true
+					}
+				}
+			}
+			for j, a := range t.Args {
+				r, ok := frozenRoot(a)
+				if !ok || r != name {
+					continue
+				}
+				for _, ca := range fa.accessSum()[t.Callee] {
+					if ca.idx == j && ca.write {
+						return true
+					}
+				}
+			}
+			for _, a := range t.Args {
+				if wexpr(a) {
+					return true
+				}
+			}
+			return false
+		case *CallValue:
+			// an unknown callee may write through anything it is given
+			for _, a := range t.Args {
+				if r, ok := frozenRoot(a); ok && r == name {
+					return true
+				}
+				if wexpr(a) {
+					return true
+				}
+			}
+			return wexpr(t.Fn)
+		case *MakeClosure:
+			for _, c := range t.Captures {
+				if c == name {
+					if nf := fa.lambdas[t.FuncName]; nf != nil && captureWritten(nf, name, fa, seen) {
+						return true
+					}
+				}
+			}
+			return false
+		case *Index:
+			return wexpr(t.X) || wexpr(t.Idx)
+		case *FieldAccess:
+			return wexpr(t.X)
+		case *SliceExpr:
+			if wexpr(t.X) {
+				return true
+			}
+			if t.Lo != nil && wexpr(t.Lo) {
+				return true
+			}
+			return t.Hi != nil && wexpr(t.Hi)
+		case *StructLit:
+			for _, v := range t.Vals {
+				if wexpr(v) {
+					return true
+				}
+			}
+			return false
+		case *SliceLit:
+			for _, v := range t.Elems {
+				if wexpr(v) {
+					return true
+				}
+			}
+			return false
+		case *FuncLit:
+			return false // unreachable post-lift
+		case *Unary:
+			return wexpr(t.X)
+		case *Binary:
+			return wexpr(t.L) || wexpr(t.R)
+		case *Recv:
+			return wexpr(t.Ch)
+		}
+		return false
+	}
+
+	var stmtsWrite func(ss []Stmt) bool
+	var wstmt func(st Stmt) bool
+	wstmt = func(st Stmt) bool {
+		switch t := st.(type) {
+		case *AssignStmt:
+			// any assignment to the capture name writes its box — `:=` can
+			// redeclare into the same slot, `=` writes it directly
+			if t.Name == name {
+				return true
+			}
+			return wexpr(t.Val)
+		case *MultiAssign:
+			for _, n := range t.Names {
+				if n == name {
+					return true
+				}
+			}
+			for _, e := range t.Rhs {
+				if wexpr(e) {
+					return true
+				}
+			}
+			return false
+		case *IndexAssign:
+			if r, ok := frozenRoot(t.Target); ok && r == name {
+				return true
+			}
+			return wexpr(t.Target.Idx) || wexpr(t.Val)
+		case *FieldAssign:
+			if r, ok := frozenRoot(t.Target); ok && r == name {
+				return true
+			}
+			return wexpr(t.Val)
+		case *SendStmt:
+			return wexpr(t.Ch) || wexpr(t.Val)
+		case *GoStmt:
+			return wexpr(t.Call)
+		case *IfStmt:
+			return wexpr(t.Cond) || stmtsWrite(t.Then) || stmtsWrite(t.Else)
+		case *WhileStmt:
+			return wexpr(t.Cond) || stmtsWrite(t.Body)
+		case *RangeStmt:
+			return wexpr(t.X) || stmtsWrite(t.Body)
+		case *ArenaStmt:
+			return stmtsWrite(t.Body)
+		case *SelectStmt:
+			for i := range t.Cases {
+				sc := &t.Cases[i]
+				if sc.RecvCh != nil {
+					if wexpr(sc.RecvCh) {
+						return true
+					}
+				} else if wexpr(sc.SendCh) || wexpr(sc.SendVal) {
+					return true
+				}
+				if stmtsWrite(sc.Body) {
+					return true
+				}
+			}
+			return stmtsWrite(t.Default)
+		case *ExprStmt:
+			return wexpr(t.X)
+		case *ReturnStmt:
+			for _, e := range t.Vals {
+				if wexpr(e) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	stmtsWrite = func(ss []Stmt) bool {
+		for _, s := range ss {
+			if wstmt(s) {
+				return true
+			}
+		}
+		return false
+	}
+	return stmtsWrite(fn.Body)
 }
 
 // Checker accessors for codegen and the race checker.
