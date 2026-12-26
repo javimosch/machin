@@ -1034,6 +1034,35 @@ slice, but cannot construct or field-access it.
 
 See `examples/complex/ffi_ptr.mfl`.
 
+### Callbacks (`cb(...)`)
+
+An extern parameter typed `cb(t1, t2)ret` is a C function pointer: pass a
+**captureless** function literal (or a top-level function name) and the C side
+receives a raw `ret (*)(t1, t2)` it can invoke — including from threads machin
+did not create, which is how macOS framework events (ScreenCaptureKit,
+AVFoundation delegates on dispatch queues) come back into MFL. Capturing a
+local is a compile error; use a package global for shared state (a
+`var q = make(chan int)` works — channel ops are thread-safe, so `q <- v`
+inside the callback marshals the event back to an MFL goroutine).
+
+```go
+extern "shim" { header "shim.h" fn on_each(cb(int), int) }
+
+func main() {
+    on_each(func(n) { println("got", n) }, 3)
+}
+```
+
+Allocations inside a callback land in the shared main arena, string params are
+valid for the call's duration, and a panic on a foreign thread exits the
+process — keep callback bodies small and total. One sharp edge: a callback the
+C side invokes *synchronously on the calling thread* must not round-trip
+through a channel back to that same thread (`q <- v` then `<-q` deadlocks —
+a receiver refuses its own sends, #673); use the return value or a global
+there. For wrapping Objective-C / Swift frameworks behind a C shim
+(ScreenCaptureKit, Accessibility, AVFoundation), see
+[FFI-SHIM.md](FFI-SHIM.md).
+
 ### Multi-`link` and `cflags`
 
 ```go
@@ -1087,3 +1116,6 @@ core tests); the shim recipe itself is not exercised there yet (see #852).
 - `machin encode file.src... > file.mfl` — author readable `.src` text and
   compile it to canonical `.mfl` (see [Authoring](#authoring-machin-encode)
   above); [`../framework/`](../framework/) is a worked example
+- [`FFI-SHIM.md`](FFI-SHIM.md) — the C-ABI shim recipe for calling
+  Objective-C/Swift frameworks (ScreenCaptureKit, Accessibility,
+  AVFoundation) and the threading rules for `cb(...)` callbacks
