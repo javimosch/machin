@@ -5525,6 +5525,7 @@ static void mfl_net_init(void) { static int mfl_ws = 0; if (!mfl_ws) { WSADATA w
 #define MFL_SOCK_WRITE(fd,b,n) send((SOCKET)(fd), (const char*)(b), (int)(n), 0)
 #define MFL_SOCK_CLOEXEC       0
 #define MFL_ACCEPT(fd)         accept((SOCKET)(fd), NULL, NULL)
+#define MFL_SOCKET(d,t,p)      socket((d), (t), (p))
 #ifndef SHUT_RDWR
 #define SHUT_RDWR SD_BOTH      /* winsock names it differently (#847) */
 #endif
@@ -5539,8 +5540,20 @@ static void mfl_net_init(void) {}
    are non-inheritable already, so the flag is POSIX-only. */
 #if defined(SOCK_CLOEXEC)
 #define MFL_SOCK_CLOEXEC       SOCK_CLOEXEC
+#define MFL_SOCKET(d,t,p)      socket((d), (t), (p))
 #else
 #define MFL_SOCK_CLOEXEC       0
+/* no SOCK_CLOEXEC (macOS, the BSDs): socket() itself hands out an inheritable
+   fd, so set FD_CLOEXEC on it directly — the same few-instructions window
+   mfl_accept_cloexec accepts for accept() (#823, #852) */
+static int mfl_socket_cloexec(int d, int t, int p) {
+    int fd = socket(d, t, p);
+#ifdef FD_CLOEXEC
+    if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+    return fd;
+}
+#define MFL_SOCKET(d,t,p)      mfl_socket_cloexec((d), (t), (p))
 #endif
 #if defined(__linux__) || defined(__ANDROID__)
 #define MFL_ACCEPT(fd)         accept4((int)(fd), NULL, NULL, SOCK_CLOEXEC)
@@ -5888,7 +5901,11 @@ static int mfl_dns_ask(int fd, const char* name, uint16_t qtype,
         int64_t left = deadline - mfl_dns_now_ms();
         if (left <= 0 || ++tries > 8) return -1;
         struct pollfd pfd;
-        pfd.fd = fd; pfd.events = POLLIN; pfd.revents = 0;
+        /* POLLHUP|POLLERR ride along everywhere below: POSIX reports them
+           regardless of the events mask, but macOS delivers them only when
+           named (rdar://37537852) — unnamed, a dead socket sleeps out the
+           whole query timeout instead of failing fast. */
+        pfd.fd = fd; pfd.events = POLLIN | POLLHUP | POLLERR; pfd.revents = 0;
         int pr = poll(&pfd, 1, left > MFL_DNS_QUERY_MS ? MFL_DNS_QUERY_MS : (int)left);
         if (pr <= 0) return -1;
         if (!(pfd.revents & POLLIN)) return -1;
@@ -5920,7 +5937,7 @@ static int mfl_dns_open(const mfl_rns* ns) {
         memcpy(&s->sin6_addr, &ns->a6, 16);
         sl = sizeof(*s);
     }
-    int fd = socket(ns->family, SOCK_DGRAM | MFL_SOCK_CLOEXEC, 0);
+    int fd = MFL_SOCKET(ns->family, SOCK_DGRAM | MFL_SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     if (connect(fd, (struct sockaddr*)&sa, sl) != 0) { close(fd); return -1; }
     return fd;
@@ -6216,7 +6233,7 @@ static int64_t mfl_listen_on_raw(const char* host, int64_t port, char* why, size
     }
     int fd = -1;
     for (rp = res; rp; rp = rp->ai_next) {
-        fd = socket(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
+        fd = MFL_SOCKET(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
         if (fd < 0) { snprintf(why, whylen, "%s", strerror(errno)); continue; }
         int opt = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
         if (bind(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0 && listen(fd, MFL_LISTEN_BACKLOG) == 0) break;
@@ -6259,7 +6276,7 @@ static int64_t mfl_listen(int64_t port) {
        no bytes flow through it on replay anyway — reads are served from the I/O log). */
     if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
     if (port < 0 || port > 65535) { fprintf(stderr, "listen: port out of range\n"); if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
-    int fd = socket(AF_INET, SOCK_STREAM | MFL_SOCK_CLOEXEC, 0);
+    int fd = MFL_SOCKET(AF_INET, SOCK_STREAM | MFL_SOCK_CLOEXEC, 0);
     if (fd < 0) { perror("listen: socket"); if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
     int opt = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
     struct sockaddr_in a; memset(&a, 0, sizeof(a));
@@ -6351,7 +6368,7 @@ static int64_t mfl_dial(const char* host, int64_t port) {
     if (mfl_getaddrinfo(host, ps, &hints, &res) != 0) { if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
     int fd = -1;
     for (rp = res; rp; rp = rp->ai_next) {
-        fd = socket(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
+        fd = MFL_SOCKET(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
         if (fd < 0) continue;
         if (connect(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0) break;
         MFL_CLOSESOCK(fd); fd = -1;
@@ -6509,8 +6526,15 @@ static const char* mfl_connect_wait(int fd, int64_t deadline) {
         int n = select(0, NULL, &wr, &ex, left < 0 ? NULL : &tv);
         if (n < 0) return "error";
 #else
-        struct pollfd p; p.fd = fd; p.events = POLLOUT; p.revents = 0;
-        int n = poll(&p, 1, (int)left);
+        /* same macOS caveats as the wss poll wait: a refused/reset connect
+           reports POLLERR/POLLHUP, which poll only delivers when requested —
+           with a -1 deadline (plain dial) an unnamed mask would wait forever —
+           and XNU can lose the wakeup outright, so the wait is bounded at 1s
+           like that one; the loop re-derives left each pass, so a spurious
+           timeout just re-polls and deadline semantics are unchanged. */
+        struct pollfd p; p.fd = fd; p.events = POLLOUT | POLLHUP | POLLERR; p.revents = 0;
+        int tmo = left < 0 || left > 1000 ? 1000 : (int)left;
+        int n = poll(&p, 1, tmo);
         if (n < 0 && errno == EINTR) continue; /* the deadline still stands */
         if (n < 0) return "error";
 #endif
@@ -6549,7 +6573,7 @@ static mfl_dial_timeout_result mfl_dial_timeout(const char* host, int64_t port, 
         if (ms > 0) deadline = mfl_mono_ms() + (ms > 1000000000000LL ? 1000000000000LL : ms);
         for (rp = res; rp; rp = rp->ai_next) {
             if (deadline >= 0 && mfl_mono_ms() >= deadline) { err = "timeout"; break; }
-            fd = (int)socket(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
+            fd = (int)MFL_SOCKET(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
             if (fd < 0) { fd = -1; continue; }
             if (mfl_sock_blocking(fd, 0) != 0) {
                 err = "error";
@@ -6755,7 +6779,7 @@ static void mfl_close(int64_t fd) { mfl_wlock_close(fd); }
 static int64_t mfl_udp_socket(int64_t port) {
     if (mfl_rr_mode == 2) return mfl_rr_io_pop_i64();
     mfl_net_init();
-    int fd = (int)socket(AF_INET, SOCK_DGRAM | MFL_SOCK_CLOEXEC, 0);
+    int fd = (int)MFL_SOCKET(AF_INET, SOCK_DGRAM | MFL_SOCK_CLOEXEC, 0);
     if (fd < 0) { if (mfl_rr_mode == 1) mfl_rr_io_log_i64(-1); return -1; }
     struct sockaddr_in a; memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -7426,7 +7450,7 @@ static SSL* mfl_tls_dial_e(const char* host, int port, const char** stage) {
     if (mfl_getaddrinfo(host, ports, &hints, &res) != 0) { if (stage) *stage = "dns"; return NULL; }
     int fd = -1;
     for (struct addrinfo* a = res; a; a = a->ai_next) {
-        fd = socket(a->ai_family, a->ai_socktype | MFL_SOCK_CLOEXEC, a->ai_protocol);
+        fd = MFL_SOCKET(a->ai_family, a->ai_socktype | MFL_SOCK_CLOEXEC, a->ai_protocol);
         if (fd < 0) continue;
         if (connect(fd, a->ai_addr, (int)a->ai_addrlen) == 0) break;
         MFL_CLOSESOCK(fd);
@@ -7848,7 +7872,7 @@ static int mfl_tcp_dial_e(const char* host, int port, const char** stage, long l
     if (mfl_getaddrinfo(host, ps, &hints, &res) != 0) { if (stage) *stage = "dns"; return -1; }
     int fd = -1, timedout = 0;
     for (rp = res; rp; rp = rp->ai_next) {
-        fd = socket(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
+        fd = MFL_SOCKET(rp->ai_family, rp->ai_socktype | MFL_SOCK_CLOEXEC, rp->ai_protocol);
         if (fd < 0) continue;
         mfl_http_set_timeout(fd, ms);
         if (connect(fd, rp->ai_addr, (int)rp->ai_addrlen) == 0) break;
@@ -8386,10 +8410,17 @@ static void mfl_ws_wait(int fd, int rd, int wr) {
         select(0, rd ? &r : NULL, wr ? &w : NULL, &e, &tv);
         return;
 #else
-        struct pollfd p; p.fd = fd; p.events = 0; p.revents = 0;
+        /* bounded wait, never -1: XNU can lose the wakeup when another thread
+           shutdown()s the fd — poll() is not guaranteed to report it there
+           (the same non-portable assumption MariaDB MDEV-33075 fixed with a
+           self-pipe) — so a parked wss_recv must re-check w->closed under mu
+           periodically rather than trusting the hangup to arrive. 1s bounds
+           the close latency on such a platform; everywhere else shutdown()
+           still wakes poll instantly. */
+        struct pollfd p; p.fd = fd; p.events = POLLERR | POLLHUP; p.revents = 0;
         if (rd) p.events |= POLLIN;
         if (wr) p.events |= POLLOUT;
-        int n = poll(&p, 1, -1);
+        int n = poll(&p, 1, 1000);
         if (n < 0 && errno == EINTR) continue;
         return;
 #endif

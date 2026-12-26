@@ -566,9 +566,6 @@ func TestWindowsHonoursLinkFlags(t *testing.T) {
 	if err := exec.Command(zigPath(), "version").Run(); err != nil {
 		t.Skipf("zig not runnable (%v) — skipping windows FFI link-flag build", err)
 	}
-	if _, err := exec.LookPath("ar"); err != nil {
-		t.Skipf("ar not found: %v", err)
-	}
 	dir := t.TempDir()
 	inc2 := filepath.Join(dir, "inc2")
 	if err := os.Mkdir(inc2, 0o755); err != nil {
@@ -586,9 +583,13 @@ func TestWindowsHonoursLinkFlags(t *testing.T) {
 	c := filepath.Join(dir, "vt.c")
 	write(c, "#include \"vt.h\"\nint vt_val(void){return 42;}\n")
 	obj := filepath.Join(dir, "vt.o")
+	// zig ar, not the host ar: BSD ar's __.SYMDEF index is one lld-link's COFF
+	// reader can misresolve (the archive then looks empty — "undefined symbol"
+	// with no other diagnostic), which is what the macOS shard hit (#852).
+	// llvm-ar's GNU-format index is read identically on every host.
 	for _, cmd := range []*exec.Cmd{
 		exec.Command(zigPath(), "cc", "-target", "x86_64-windows-gnu", "-I"+inc2, "-c", c, "-o", obj),
-		exec.Command("ar", "rcs", filepath.Join(dir, "libvt.a"), obj),
+		exec.Command(zigPath(), "ar", "rcs", filepath.Join(dir, "libvt.a"), obj),
 	} {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Skipf("cannot build the windows fixture archive: %v %s", err, out)
