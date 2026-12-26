@@ -1,0 +1,8 @@
+func handle(ctx,fd){tls:=tls_accept(ctx,fd)if tls==0{close(fd)return}req:=tls_read(tls)tls_write(tls,"echo:"+req)tls_close(tls)}
+
+func serve(ctx,srv){while true{fd:=accept(srv)go handle(ctx,fd)}}
+
+func dial_tls_ca(port,ca,host)(h){c:=dial("127.0.0.1",port)if c<0{return 0}h=tls_client_fd_ca(c,host,ca)if h==0{close(c)}return h}
+
+func main(){port:=17662 ca:=read_file("examples/complex/tls_example_ca.pem")ctx:=tls_server_ctx("examples/complex/tls_example_server.crt","examples/complex/tls_example_server.key")if ctx==0{println("tls_server_ctx failed")return}srv:=listen(port)go serve(ctx,srv)println("== private CA: tls_client_fd_ca ==")t:=dial_tls_ca(port,ca,"localhost")if t==0{println("FAIL: "+tls_error(0))return}der:=tls_peer_cert_der(t)pin:=to_hex(sha256_bytes(der))println("leaf sha256: "+pin)tls_write(t,"ping")println("echo: "+tls_read(t))tls_close(t)println("== wrong name -> tls_error ==")c:=dial("127.0.0.1",port)bad:=tls_client_fd_ca(c,"wrong.example",ca)println("handle="+str(bad)+" err="+tls_error(0))close(c)println("== public bundle rejects private CA -> chain ==")c2:=dial("127.0.0.1",port)bad2:=tls_client_fd(c2,"localhost")println("handle="+str(bad2)+" err="+tls_error(0))close(c2)println("== TOFU pin: tls_client_fd_pin ==")c3:=dial("127.0.0.1",port)p:=tls_client_fd_pin(c3,pin)if p==0{println("FAIL pin: "+tls_error(0))return}tls_write(p,"again")println("echo: "+tls_read(p))tls_close(p)println("== wrong pin ==")c4:=dial("127.0.0.1",port)bad4:=tls_client_fd_pin(c4,"0000000000000000000000000000000000000000000000000000000000000000")println("handle="+str(bad4)+" err="+tls_error(0))close(c4)}
+

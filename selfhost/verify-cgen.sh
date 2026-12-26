@@ -601,6 +601,23 @@ func main() {
 EOF
 run "$T/h29.src"
 
+# h30 — tls client builtins (#889): tls_client_fd/_ca/_pin + tls_peer_cert_der +
+# tls_error must emit identically in both compilers (simple arg-forwarding, but
+# they were a selfhost g_cg_unsup gap before this issue).
+cat > "$T/h30.src" <<'EOF'
+func main() {
+    fd := dial("127.0.0.1", 443)
+    t := tls_client_fd(fd, "example.com")
+    u := tls_client_fd_ca(fd, "printer.local", "-----BEGIN CERTIFICATE-----")
+    v := tls_client_fd_pin(fd, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    d := tls_peer_cert_der(t)
+    println(len(d), to_hex(d), tls_error(0))
+    e := tls_error(u)
+    println(e + str(v))
+}
+EOF
+run "$T/h30.src"
+
 # SELF-APPLICATION: the MFL codegen emits byte-identical C for the compiler's OWN
 # source (checker + full codegen) — the fixpoint-adjacent milestone.
 $N "$MACHIN" encode selfhost/lex.src selfhost/parse.src selfhost/check.src \

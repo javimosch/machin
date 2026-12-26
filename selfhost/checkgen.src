@@ -1269,6 +1269,16 @@ func bspec(name) (s) {
     if name == "wss_send_bin" || name == "ws_send_bin" { s = "iy>i"  return s }
     if name == "wss_recv_bin" || name == "ws_recv_bin" { s = "i>y"  return s }
     if name == "wss_close" || name == "ws_close" { s = "i>i"  return s }
+    // raw TLS conns (tlsCoreRuntime): fd upgrade + handle io + peer cert/error (#889)
+    if name == "tls_client_fd" || name == "tls_client_fd_pin" { s = "is>i"  return s }
+    if name == "tls_client_fd_ca" { s = "iss>i"  return s }
+    if name == "tls_server_ctx" { s = "ss>i"  return s }
+    if name == "tls_accept" { s = "ii>i"  return s }
+    if name == "tls_read" || name == "tls_error" { s = "i>s"  return s }
+    if name == "tls_read_bytes" || name == "tls_peer_cert_der" { s = "i>y"  return s }
+    if name == "tls_write" { s = "is>i"  return s }
+    if name == "tls_write_bytes" { s = "iy>i"  return s }
+    if name == "tls_close" { s = "i>i"  return s }
     if name == "write" { s = "is>i"  return s }
     if name == "sleep" { s = "i>v"  return s }
     s = ""

@@ -450,6 +450,8 @@ An invalid ERE pattern (a `regcomp` failure) is not an error — there's no erro
 | `tls_client_fd_pin` | `(int, string) -> int` | `(fd, sha256_hex)` — accept exactly the leaf certificate whose DER SHA-256 matches; for devices with an unpublished CA (0 on fail) |
 | `tls_session_get` / `tls_client_fd_resume` / `tls_session_reused` | `(int) -> string` / `(int, string, string, string) -> int` / `(int) -> int` | export a client TLS session (hex) and resume it on another fd (FTPS data connections); `ca_pem` "" = public bundle |
 | `tls_client_fd` | `(int, string) -> int` | `(fd, hostname)` — the STARTTLS primitive: upgrade an already-connected, plaintext-negotiated fd to a verified TLS handle in place (0 on fail) |
+| `tls_peer_cert_der` | `(int) -> bytes` | the leaf certificate of an open tls handle, DER-encoded — fingerprint it (`to_hex(sha256_bytes(der))`) for a pin or read the CN; empty bytes on a bad handle |
+| `tls_error` | `(int) -> string` | why the last tls client handshake refused: `""` after a success or for a live handle, else `"ca"` (bad CA PEM), `"name"` (CN/SAN mismatch), `"chain"` (untrusted root), `"expired"`, `"pin"` or `"tls"` — pass 0 (or the fd) after a failed `tls_client_fd*` call |
 | `tls_read` | `(int) -> string` | read one chunk from a tls handle (blocks; `""` at EOF/error) |
 | `tls_read_bytes` | `(int) -> bytes` | read one chunk from a tls handle as raw bytes, NUL-safe |
 | `tls_write` | `(int, string) -> int` | write to a tls handle |
