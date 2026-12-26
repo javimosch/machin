@@ -55,3 +55,28 @@ func TestExecZeroExit(t *testing.T) {
 		t.Fatalf("exec zero exit: got %q, want %q", got, "c=0 o=success e=")
 	}
 }
+
+// #954: exec()/system() inside a `go` worker must return — on the SDL host a
+// fork-based spawn wedged in a pthread_atfork child handler and the goroutine
+// never came back. Process spawning now goes through posix_spawn, which POSIX
+// requires NOT to run atfork handlers.
+func TestExecSystemInsideGoroutine(t *testing.T) {
+	prog := progFromSrc(t, `
+var gch = make(chan string)
+func worker() {
+	code, out, err := exec("echo hi")
+	sc := system("exit 3")
+	gch <- "c=" + str(code) + " o=" + trim(out) + " e=" + trim(err) + " s=" + str(sc)
+}
+func main() {
+	go worker()
+	println(<-gch)
+}`)
+	out, err := RunCaptured(prog)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if got, want := strings.TrimSpace(out), "c=0 o=hi e= s=3"; got != want {
+		t.Fatalf("exec/system in goroutine: got %q, want %q", got, want)
+	}
+}
