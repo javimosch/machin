@@ -20,6 +20,11 @@
 //
 // Both round-trip: json_unquote(json_quote(s)) == s for any s, including one
 // holding quotes, backslashes, control bytes, or characters outside the BMP.
+//
+// It also carries json_partial(doc): the incremental extractor for JSON that
+// arrives a prefix at a time (LLM tool-call arguments stream token by token).
+// Given a possibly-truncated document it returns a valid JSON document holding
+// only the values that have completed — see its own comment below.
 
 func json_hex_digits() (s) { s = "0123456789abcdef" }
 
@@ -613,4 +618,229 @@ func json_partial_str(doc, path) (out, err) {
   out = ""
   if e == "notfound" || e == "path" || e == "parse" { return }
   out = json_unquote(raw)
+}
+
+// ---- incremental / partial JSON extraction (issue #857) ----
+//
+// LLM tool-call arguments arrive token by token: what you hold is a PREFIX of
+// a JSON document, cut anywhere. json_get needs the whole value present and
+// parse() silently zero-fills whatever is missing, so neither can say "these
+// fields have arrived, those have not". json_partial bridges that: it returns
+// a VALID JSON document containing only the values that have completed, with
+// still-open containers closed — feed the result to parse() for a progressive
+// render of whatever has streamed in so far.
+//
+//   buf := "{\"path\": \"/tmp/x\", \"recursive\": tr"
+//   json_partial(buf)  ->  {"path": "/tmp/x"}
+//
+// A value counts as complete only once its terminator has been seen: the
+// closing quote of a string, the matching bracket of a container, the full
+// spelling of true/false/null, or a delimiter (`,`/`}`/`]`/whitespace) after a
+// number. A number at the very end of input has not terminated — more digits
+// may still arrive — so it is dropped rather than reported with a value that
+// could still change. The result is the original text through the last
+// complete value plus the brackets needed to close what is still open, so a
+// nested partial keeps its complete children:
+//   {"a": {"x": 1, "y": "par      ->   {"a": {"x": 1}}
+//
+// When nothing has completed yet the result is the empty form of the root:
+// {} for an object, [] for an array, "" for a string, 0 for a number, null
+// otherwise. Pair with json_valid(doc): when it holds, json_partial(doc) is
+// doc itself minus trailing whitespace.
+
+func jp_numdig(c) (r) { r = 0  if c >= 48 { if c <= 57 { r = 1 } } }
+
+func jp_delim(c) (r) {
+  r = 0
+  if c == 44 { r = 1  return }
+  if c == 125 { r = 1  return }
+  if c == 93 { r = 1  return }
+  if c == 32 { r = 1  return }
+  if c == 9 { r = 1  return }
+  if c == 10 { r = 1  return }
+  if c == 13 { r = 1  return }
+}
+
+// jp_numok reports whether b[s:e] is a complete RFC 8259 number.
+func jp_numok(b, s, e) (ok) {
+  ok = 0
+  i := s
+  if i < e && byte_at(b, i) == 45 { i = i + 1 }
+  if i >= e { return }
+  c := byte_at(b, i)
+  if c == 48 {
+    i = i + 1
+    if i < e && jp_numdig(byte_at(b, i)) == 1 { return }
+  } else {
+    if c < 49 || c > 57 { return }
+    while i < e && jp_numdig(byte_at(b, i)) == 1 { i = i + 1 }
+  }
+  if i < e && byte_at(b, i) == 46 {
+    i = i + 1
+    fd := i
+    while i < e && jp_numdig(byte_at(b, i)) == 1 { i = i + 1 }
+    if i == fd { return }
+  }
+  if i < e && (byte_at(b, i) == 101 || byte_at(b, i) == 69) {
+    i = i + 1
+    if i < e && (byte_at(b, i) == 43 || byte_at(b, i) == 45) { i = i + 1 }
+    ed := i
+    while i < e && jp_numdig(byte_at(b, i)) == 1 { i = i + 1 }
+    if i == ed { return }
+  }
+  if i == e { ok = 1 }
+}
+
+// jp_lit returns the offset just past the literal `lit` at b[i], or -1 when the
+// bytes there are not exactly it (a partial literal at end of input included).
+func jp_lit(b, i, n, lit) (e) {
+  e = -1
+  L := len(lit)
+  if i + L > n { return }
+  lb := bytes(lit)
+  k := 0
+  while k < L {
+    if byte_at(b, i + k) != byte_at(lb, k) { return }
+    k = k + 1
+  }
+  e = i + L
+}
+
+func json_partial(doc) (out) {
+  b := bytes(doc)
+  n := len(b)
+  i := 0
+  numStart := 0
+  stack := ""
+  cutPos := -1
+  cutStack := ""
+  skey := 0
+  state := 0
+  while i < n {
+    c := byte_at(b, i)
+    if state == 8 {
+      if c == 92 { state = 9  i = i + 1  continue }
+      if c == 34 {
+        i = i + 1
+        if skey == 1 { state = 5  continue }
+        cutPos = i
+        cutStack = stack
+        if len(stack) == 0 { break }
+        state = 7
+        continue
+      }
+      i = i + 1
+      continue
+    }
+    if state == 9 {
+      i = i + 1
+      state = 8
+      continue
+    }
+    if state == 10 {
+      if jp_numdig(c) == 1 || c == 45 || c == 43 || c == 46 || c == 101 || c == 69 {
+        i = i + 1
+        continue
+      }
+      if jp_delim(c) == 1 && jp_numok(b, numStart, i) == 1 {
+        cutPos = i
+        cutStack = stack
+        if len(stack) == 0 { break }
+        state = 7
+        continue
+      }
+      break
+    }
+    if c == 32 || c == 9 || c == 10 || c == 13 { i = i + 1  continue }
+    if state == 7 {
+      top := charat(stack, len(stack) - 1)
+      if c == 44 {
+        if top == "{" { state = 4 } else { state = 0 }
+        i = i + 1
+        continue
+      }
+      want := 93
+      if top == "{" { want = 125 }
+      if c == want {
+        stack = substr(stack, 0, len(stack) - 1)
+        i = i + 1
+        cutPos = i
+        cutStack = stack
+        if len(stack) == 0 { break }
+        state = 7
+        continue
+      }
+      break
+    }
+    if state == 0 || state == 1 {
+      if c == 34 { state = 8  skey = 0  i = i + 1  continue }
+      if c == 123 { stack = stack + "{"  state = 3  i = i + 1  continue }
+      if c == 91 { stack = stack + "["  state = 1  i = i + 1  continue }
+      if c == 45 || jp_numdig(c) == 1 { state = 10  numStart = i  i = i + 1  continue }
+      if c == 116 || c == 102 || c == 110 {
+        lit := ""
+        if c == 116 { lit = "true" }
+        if c == 102 { lit = "false" }
+        if c == 110 { lit = "null" }
+        e := jp_lit(b, i, n, lit)
+        if e < 0 { break }
+        if e < n && jp_delim(byte_at(b, e)) == 0 { break }
+        cutPos = e
+        cutStack = stack
+        if len(stack) == 0 { break }
+        state = 7
+        i = e
+        continue
+      }
+      if state == 1 && c == 93 {
+        stack = substr(stack, 0, len(stack) - 1)
+        i = i + 1
+        cutPos = i
+        cutStack = stack
+        if len(stack) == 0 { break }
+        state = 7
+        continue
+      }
+      break
+    }
+    if state == 3 || state == 4 {
+      if c == 34 { state = 8  skey = 1  i = i + 1  continue }
+      if state == 3 && c == 125 {
+        stack = substr(stack, 0, len(stack) - 1)
+        i = i + 1
+        cutPos = i
+        cutStack = stack
+        if len(stack) == 0 { break }
+        state = 7
+        continue
+      }
+      break
+    }
+    if state == 5 {
+      if c == 58 { state = 0  i = i + 1  continue }
+      break
+    }
+    break
+  }
+  if cutPos < 0 {
+    k := 0
+    while k < n {
+      fc := byte_at(b, k)
+      if fc == 32 || fc == 9 || fc == 10 || fc == 13 { k = k + 1 } else { break }
+    }
+    if k >= n { out = "null"  return }
+    fc := byte_at(b, k)
+    if fc == 123 { out = "{}"  return }
+    if fc == 91 { out = "[]"  return }
+    if fc == 34 { out = "\"\""  return }
+    if fc == 45 || jp_numdig(fc) == 1 { out = "0"  return }
+    out = "null"
+    return
+  }
+  out = substr(doc, 0, cutPos)
+  j := len(cutStack) - 1
+  while j >= 0 {
+    if charat(cutStack, j) == "{" { out = out + "}" } else { out = out + "]" }
+    j = j - 1
+  }
 }
