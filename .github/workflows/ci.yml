@@ -13,6 +13,7 @@ name: ci
 #                  ship darwin/arm64 but nothing ran `machin build` where
 #                  Apple's clang meets the keg-only Homebrew OpenSSL.
 #   macos-mfl    — `machin test` suites + an OpenSSL link smoke on macOS.
+#   (test-macos and macos-mfl are informational: not in gate.)
 #   gate         — REQUIRED by branch protection; green only if all of the above are.
 #
 # What is too slow for this path is listed in DAILY_ONLY in tools/ci-shard.sh and
@@ -380,6 +381,10 @@ jobs:
     name: test (macos ${{ matrix.shard }}/4)
     runs-on: macos-15
     timeout-minutes: 10
+    # Informational, not in `gate`: a lost/hung hosted macOS runner (shard 1/4
+    # was abandoned after 16m with no logs) must not block merges. Promote to
+    # required once it has run reliably for a while (#852).
+    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
@@ -390,7 +395,7 @@ jobs:
       - name: Test (shard)
         env:
           MFL_REQUIRE_LOCALES: "1"
-          MFL_SHARD_TIMEOUT: 8m # macOS runners are slower than ubuntu's
+          MFL_SHARD_TIMEOUT: 7m # macOS runners are slower than ubuntu's
         run: tools/ci-shard.sh run ${{ matrix.shard }} 4
 
   # The MFL suites exercise the product end-to-end (MFL -> C -> Apple's cc)
@@ -400,6 +405,7 @@ jobs:
     name: macos MFL suites + OpenSSL smoke
     runs-on: macos-15
     timeout-minutes: 8
+    continue-on-error: true # informational, see test-macos
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/test-env
@@ -445,7 +451,7 @@ jobs:
   # The required status check. always() matters: a job skipped because a
   # dependency failed would count as a PASSING required check.
   gate:
-    needs: [test, checks, cross, windows-run, test-macos, macos-mfl]
+    needs: [test, checks, cross, windows-run]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2
