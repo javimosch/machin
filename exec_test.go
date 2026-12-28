@@ -55,3 +55,45 @@ func TestExecZeroExit(t *testing.T) {
 		t.Fatalf("exec zero exit: got %q, want %q", got, "c=0 o=success e=")
 	}
 }
+
+// #954: exec()/system() inside a `go` worker must return — on the SDL host a
+// fork-based spawn wedged in a pthread_atfork child handler and the goroutine
+// never came back. Process spawning now goes through posix_spawn, which POSIX
+// requires NOT to run atfork handlers.
+func TestExecSystemInsideGoroutine(t *testing.T) {
+	prog := progFromSrc(t, `
+var gch = make(chan string)
+func worker() {
+	code, out, err := exec("echo hi")
+	sc := system("exit 3")
+	gch <- "c=" + str(code) + " o=" + trim(out) + " e=" + trim(err) + " s=" + str(sc)
+}
+func main() {
+	go worker()
+	println(<-gch)
+}`)
+	out, err := RunCaptured(prog)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if got, want := strings.TrimSpace(out), "c=0 o=hi e= s=3"; got != want {
+		t.Fatalf("exec/system in goroutine: got %q, want %q", got, want)
+	}
+}
+
+// #954 review: system() ignored SIGINT in the parent while waiting; the
+// posix_spawn path must too, or Ctrl-C during exec() kills the host.
+func TestExecParentSurvivesSigintFromChild(t *testing.T) {
+	prog := progFromSrc(t, `
+func main() {
+	code, out, err := exec("kill -INT $PPID; echo alive")
+	println("c=" + str(code) + " o=" + trim(out) + " e=" + trim(err))
+}`)
+	out, err := RunCaptured(prog)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if got, want := strings.TrimSpace(out), "c=0 o=alive e="; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
