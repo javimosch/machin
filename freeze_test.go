@@ -558,3 +558,64 @@ func peek(d) {
 		t.Fatalf("unrelated same-named local must not collide: %v", err)
 	}
 }
+
+// #967: writes through a frozen value reached via an alias must still be
+// compile errors. Each case is one of the N1-N5 holes from the issue.
+func TestFreezeRejectsAliasedWrites(t *testing.T) {
+	cases := map[string]string{
+		"N1 callee alias": `
+func w(d) { x := d  x[0] = 7 }
+func main() { shared := freeze(make([]int,4))  w(shared) }`,
+		"N1 multi-assign": `
+func w(d) { x, y := d, d  y[0] = 7  println(len(x)) }
+func main() { shared := freeze(make([]int,4))  w(shared) }`,
+		"N1 struct field": `
+type Box struct { d []int }
+func w(d) { b := Box{d: d}  b.d[0] = 1 }
+func main() { shared := freeze(make([]int,4))  w(shared) }`,
+		"N1 range nested": `
+func w(rows) { for _, r := range rows { r[0] = 1 } }
+func main() { shared := freeze([][]int{make([]int,2)})  w(shared) }`,
+		"N1 through identity": `
+func id(d) { return d }
+func w(d) { y := id(d)  y[0] = 1 }
+func main() { shared := freeze(make([]int,4))  w(shared) }`,
+		"N2 closure alias": `
+func run(f) { f() }
+func main() { shared := freeze(make([]int,4))  f := func(){ y := shared  y[0] = 7 }  go run(f) }`,
+		"N2 closure identity": `
+func id(d) { return d }
+func run(f) { f() }
+func main() { shared := freeze(make([]int,4))  f := func(){ y := id(shared)  y[0] = 7 }  go run(f) }`,
+		"N3 return alias": `
+func id(d) { return d }
+func main() { shared := freeze(make([]int,4))  x := id(shared)  x[0] = 7 }`,
+		"N3 multi return": `
+func two(d) { return d, 1 }
+func main() { shared := freeze(make([]int,4))  x, n := two(shared)  x[0] = n }`,
+		"N3 global getter": `
+var G = freeze(make([]int,4))
+func get() { return G }
+func main() { x := get()  x[0] = 7 }`,
+		"N4 struct": `
+type Box struct { d []int }
+func main() { shared := freeze(make([]int,4))  b := Box{d: shared}  b.d[0] = 7 }`,
+		"N4 slice literal": `
+func main() { shared := freeze(make([]int,4))  ss := [][]int{shared}  ss[0][0] = 7 }`,
+		"N4 map store": `
+func main() { shared := freeze(make([]int,4))  m := make(map[string][]int)  m["a"] = shared  m["a"][0] = 7 }`,
+		"N5 global store": `
+var H = make([]int,0)
+func keep(d) { H = d }
+func main() { shared := freeze(make([]int,4))  keep(shared)  H[0] = 7 }`,
+	}
+	for name, src := range cases {
+		t.Run(name, func(t *testing.T) {
+			prog := progFromSrc(t, src)
+			_, err := Check(prog)
+			if err == nil || !strings.Contains(err.Error(), "freeze:") {
+				t.Fatalf("expected freeze error, got %v", err)
+			}
+		})
+	}
+}
