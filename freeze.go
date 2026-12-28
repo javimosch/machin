@@ -809,8 +809,9 @@ func captureWritten(fn *FuncDecl, name string, fa *frozenAnalysis, seen map[stri
 				}
 			}
 			for j, a := range t.Args {
-				r, ok := frozenRoot(a)
-				if !ok || r != name {
+				// any expression that may carry the payload counts, not just
+				// the bare capture: `x := d; inner(x)`, `inner(id(d))` (#969 H2)
+				if !carries(a, al, locals, fa, seen) {
 					continue
 				}
 				for _, ca := range fa.accessSum()[t.Callee] {
@@ -1013,13 +1014,27 @@ func carries(e Expr, al, locals map[string]bool, fa *frozenAnalysis, seen map[st
 				return true
 			}
 		}
+	case *MakeClosure:
+		// a closure capturing an aliased name can hand it back when called
+		// (#969 H1); the closure value itself is then an alias carrier.
+		for _, c := range t.Captures {
+			if al[c] {
+				return true
+			}
+		}
 	case *CallValue:
+		if carries(t.Fn, al, locals, fa, seen) {
+			return true
+		}
 		for _, a := range t.Args {
 			if carries(a, al, locals, fa, seen) {
 				return true
 			}
 		}
 	case *Call:
+		if al[t.Callee] && locals[t.Callee] {
+			return true // call through an aliased/capturing function value
+		}
 		if t.Callee == "append" {
 			for _, a := range t.Args {
 				if carries(a, al, locals, fa, seen) {

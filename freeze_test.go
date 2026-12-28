@@ -619,3 +619,49 @@ func main() { shared := freeze(make([]int,4))  keep(shared)  H[0] = 7 }`,
 		})
 	}
 }
+
+// H1/H2 (#969): closure-return and callee-forwarded aliases of a frozen value.
+func TestFreezeRejectsClosureAndForwardedAliases(t *testing.T) {
+	cases := map[string]string{
+		"H1 closure return": `
+func main() { shared := freeze(make([]int,4))  f := func(){ return shared }  x := f()  x[0] = 7 }`,
+		"H1 closure return via local": `
+func main() { shared := freeze(make([]int,4))  f := func(){ y := shared  return y }  x := f()  x[0] = 7 }`,
+		"H1 closure returns arg": `
+func main() { shared := freeze(make([]int,4))  f := func(a){ return a }  x := f(shared)  x[0] = 7 }`,
+		"H1 closure return field write": `
+type Box struct { d []int }
+func main() { shared := freeze(make([]int,4))  f := func(){ return Box{d: shared} }  b := f()  b.d[0] = 7 }`,
+		"H2 forwarded alias": `
+func inner(d) { d[0] = 7 }
+func outer(d) { x := d  inner(x) }
+func main() { shared := freeze(make([]int,4))  outer(shared) }`,
+		"H2 go": `
+func inner(d) { d[0] = 7 }
+func outer(d) { x := d  inner(x) }
+func main() { shared := freeze(make([]int,4))  go outer(shared) }`,
+		"H2 lambda": `
+func inner(d) { d[0] = 7 }
+func main() { shared := freeze(make([]int,4))  f := func(){ x := shared  inner(x) }  f() }`,
+		"H2 go lambda": `
+func inner(d) { d[0] = 7 }
+func run(f) { f() }
+func main() { shared := freeze(make([]int,4))  f := func(){ x := shared  inner(x) }  go run(f) }`,
+		"H2 forwarded through identity": `
+func id(d) { return d }
+func inner(d) { d[0] = 7 }
+func outer(d) { inner(id(d)) }
+func main() { shared := freeze(make([]int,4))  outer(shared) }`,
+		"H2 forwarded to func value": `
+func outer(d, f) { x := d  f(x) }
+func main() { shared := freeze(make([]int,4))  outer(shared, func(a){ a[0] = 1 }) }`,
+	}
+	for name, src := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := Check(progFromSrc(t, src))
+			if err == nil || !strings.Contains(err.Error(), "freeze:") {
+				t.Fatalf("expected freeze error, got %v", err)
+			}
+		})
+	}
+}
