@@ -402,3 +402,159 @@ func main() {
 		t.Fatalf("frozen arg still marshals through JSON:\n%s", out)
 	}
 }
+
+func freezeCheckErr(t *testing.T, src string) error {
+	t.Helper()
+	_, err := Check(progFromSrc(t, src))
+	return err
+}
+
+// A frozen value forwarded through a function-valued callback
+// (`go invoke(mutate, shared)` with `invoke(f, s) { f(s) }`) reaches a writer
+// the access summary cannot see — rejected (Codex P1 on #960).
+func TestFreezeRejectsIndirectCallbackWrite(t *testing.T) {
+	err := freezeCheckErr(t, `
+func mutate(d) {
+    d[0] = 9
+}
+func invoke(f, s) {
+    f(s)
+}
+func main() {
+    shared := freeze(make([]int, 4))
+    go invoke(mutate, shared)
+    sleep(10)
+}`)
+	if err == nil || !strings.Contains(err.Error(), "freeze:") {
+		t.Fatalf("expected freeze indirect-callee error, got %v", err)
+	}
+}
+
+// ...also through a second forwarding hop.
+func TestFreezeRejectsIndirectCallbackTwoHops(t *testing.T) {
+	err := freezeCheckErr(t, `
+func mutate(d) {
+    d[0] = 9
+}
+func invoke(f, s) {
+    f(s)
+}
+func outer(f, s) {
+    invoke(f, s)
+}
+func main() {
+    shared := freeze(make([]int, 4))
+    go outer(mutate, shared)
+    sleep(10)
+}`)
+	if err == nil || !strings.Contains(err.Error(), "freeze:") {
+		t.Fatalf("expected freeze indirect-callee error, got %v", err)
+	}
+}
+
+// Calling a local function value directly with a frozen argument is rejected.
+func TestFreezeRejectsFuncValueCallWithFrozenArg(t *testing.T) {
+	err := freezeCheckErr(t, `
+func main() {
+    shared := freeze(make([]int, 4))
+    f := func(d) {
+        d[0] = 1
+    }
+    f(shared)
+}`)
+	if err == nil || !strings.Contains(err.Error(), "freeze:") {
+		t.Fatalf("expected freeze function-value error, got %v", err)
+	}
+}
+
+// A callee that only READS its frozen argument stays accepted.
+func TestFreezeAllowsReadOnlyCallee(t *testing.T) {
+	err := freezeCheckErr(t, `
+func peek(d) {
+    println(d[0])
+}
+func main() {
+    shared := freeze(make([]int, 4))
+    go peek(shared)
+    sleep(10)
+}`)
+	if err != nil {
+		t.Fatalf("read-only callee should be accepted: %v", err)
+	}
+}
+
+// After `if cond { shared = freeze(..) }` the value MAY be the shared payload:
+// a write must still be rejected (the AND-merge used to forget the fact).
+func TestFreezeRejectsWriteAfterConditionalFreeze(t *testing.T) {
+	err := freezeCheckErr(t, `
+func main() {
+    shared := make([]int, 4)
+    if len(args()) > 100 {
+        shared = freeze(shared)
+    }
+    shared[0] = 1
+}`)
+	if err == nil || !strings.Contains(err.Error(), "freeze:") {
+		t.Fatalf("expected maybe-frozen write error, got %v", err)
+	}
+}
+
+// ...and the same through a loop-carried rebind.
+func TestFreezeRejectsWriteAfterLoopFreeze(t *testing.T) {
+	err := freezeCheckErr(t, `
+func main() {
+    shared := make([]int, 4)
+    i := 0
+    for i < 2 {
+        if i == 1 {
+            shared = freeze(shared)
+        }
+        i = i + 1
+    }
+    shared[0] = 1
+}`)
+	if err == nil || !strings.Contains(err.Error(), "freeze:") {
+		t.Fatalf("expected maybe-frozen write error, got %v", err)
+	}
+}
+
+// Rebinding to a fresh mutable value clears the maybe fact.
+func TestFreezeMaybeClearedByRebind(t *testing.T) {
+	err := freezeCheckErr(t, `
+func main() {
+    shared := make([]int, 4)
+    if len(args()) > 100 {
+        shared = freeze(shared)
+    }
+    shared = make([]int, 4)
+    shared[0] = 1
+}`)
+	if err != nil {
+		t.Fatalf("fresh rebind should clear the maybe fact: %v", err)
+	}
+}
+
+// A closure writing ITS captured `shared` must not poison an unrelated
+// same-named local in another function (binding, not name, is the key).
+func TestFreezeCaptureWriteScopedToBinding(t *testing.T) {
+	err := freezeCheckErr(t, `
+func other() {
+    shared := make([]int, 2)
+    f := func() {
+        shared[0] = 1
+    }
+    f()
+}
+func main() {
+    shared := freeze(make([]int, 4))
+    go peek(shared)
+    other()
+    sleep(10)
+}
+func peek(d) {
+    println(d[0])
+}`)
+	if err != nil {
+		t.Fatalf("unrelated same-named local must not collide: %v", err)
+	}
+}

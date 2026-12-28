@@ -36,7 +36,19 @@ package main
 // capture is a compile error — so a missed write can cost a copy, never
 // soundness.
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
+
+type closureSite struct {
+	fn string
+	mc *MakeClosure
+}
+
+// pendingBind is a name bound to a frozen value inside fn; it is checked
+// against the closures created in that SAME function once every scan is done.
+type pendingBind struct{ fn, name string }
 
 // frozenAnalysis records, per program point that crosses a goroutine boundary,
 // which go-arguments are frozen — plus the contract violations found along the
@@ -51,16 +63,17 @@ type frozenAnalysis struct {
 	// lambdaWrites[name] is true when some lifted lambda writes through a
 	// capture of that name — freezing such a name is a compile error, because
 	// the closure may already exist and write the shared payload later.
-	lambdaWrites map[string]bool
 	// lambdas maps a lifted lambda's FuncName to its declaration.
 	lambdas map[string]*FuncDecl
 	// prog is retained so the call-graph access summary and the lambda-write
 	// index can be computed lazily — programs that never call freeze() pay
 	// only for the syntactic scan, not for accessSummary.
-	prog *Program
-	sum  map[string][]paramAcc
-	sumDone bool
-	lambdaWritesDone bool
+	prog         *Program
+	sum          map[string][]paramAcc
+	sumDone      bool
+	closureSites []closureSite
+	pendingBinds []pendingBind
+	byName       map[string]*FuncDecl
 	// errs are the contract violations, one per write site.
 	errs []string
 }
@@ -76,23 +89,42 @@ func (fa *frozenAnalysis) accessSum() map[string][]paramAcc {
 	return fa.sum
 }
 
-// lambdaWriter reports whether any lifted lambda writes through a capture of
-// `name`, computing the index on first use.
-func (fa *frozenAnalysis) lambdaWriter(name string) bool {
-	if !fa.lambdaWritesDone {
-		fa.lambdaWritesDone = true
+// funcDecl finds a function by (instantiated) name.
+func (fa *frozenAnalysis) funcDecl(name string) *FuncDecl {
+	if fa.byName == nil {
+		fa.byName = map[string]*FuncDecl{}
 		for _, f := range fa.prog.Funcs {
-			if !f.IsLambda {
-				continue
-			}
-			for ci := 0; ci < f.NumCaptures && ci < len(f.Params); ci++ {
-				if captureWritten(f, f.Params[ci], fa, map[string]bool{}) {
-					fa.lambdaWrites[f.Params[ci]] = true
-				}
+			fa.byName[f.Name] = f
+		}
+	}
+	return fa.byName[name]
+}
+
+// resolveBinds reports frozen bindings whose name is written through by a
+// closure created in the SAME function (keyed by function + capture name, so
+// an unrelated same-spelled local elsewhere does not collide). It runs after
+// every scan, because the closure may be created after the freeze() call.
+func (fa *frozenAnalysis) resolveBinds() {
+	if len(fa.pendingBinds) == 0 {
+		return
+	}
+	written := map[string]bool{}
+	for _, cs := range fa.closureSites {
+		fn := fa.lambdas[cs.mc.FuncName]
+		for _, cap := range cs.mc.Captures {
+			if !written[cs.fn+"\x00"+cap] && captureWritten(fn, cap, fa, map[string]bool{}) {
+				written[cs.fn+"\x00"+cap] = true
 			}
 		}
 	}
-	return fa.lambdaWrites[name]
+	seen := map[string]bool{}
+	for _, pb := range fa.pendingBinds {
+		k := pb.fn + "\x00" + pb.name
+		if written[k] && !seen[k] {
+			seen[k] = true
+			fa.errs = append(fa.errs, fmt.Sprintf("freeze: `%s` is written through by a closure capture — the write would hit memory shared read-only across goroutines; rename the captured variable or keep the value mutable", pb.name))
+		}
+	}
 }
 
 // frozenCallee reports whether e is a call to the freeze builtin.
@@ -109,12 +141,11 @@ func (c *Checker) analyzeFrozen() *frozenAnalysis {
 		return c.frozen
 	}
 	fa := &frozenAnalysis{
-		goArgs:       map[*GoStmt][]bool{},
-		goCapFrozen:  map[*GoStmt]map[int][]bool{},
-		globals:      map[string]bool{},
-		lambdaWrites: map[string]bool{},
-		lambdas:      map[string]*FuncDecl{},
-		prog:         c.prog,
+		goArgs:      map[*GoStmt][]bool{},
+		goCapFrozen: map[*GoStmt]map[int][]bool{},
+		globals:     map[string]bool{},
+		lambdas:     map[string]*FuncDecl{},
+		prog:        c.prog,
 	}
 	// package globals: `var x = freeze(e)` freezes the global for every reader.
 	for _, g := range c.prog.Globals {
@@ -145,6 +176,7 @@ func (c *Checker) analyzeFrozen() *frozenAnalysis {
 		}
 		fs.scan(f.Body, map[string]bool{})
 	}
+	fa.resolveBinds()
 	c.frozen = fa
 	return fa
 }
@@ -187,17 +219,39 @@ func frozenEq(a, b map[string]bool) bool {
 // the check must test the values, not just key presence.
 func mergeFrozen(a, b map[string]bool) map[string]bool {
 	out := map[string]bool{}
+	// "?name" keys are the MAY-be-frozen fact: a name frozen on some but not
+	// every path. It never licenses a copy elision (that needs the definite
+	// fact) but it still forbids writes — the write may hit the shared payload.
 	for k, av := range a {
-		if av && b[k] {
+		if !av {
+			continue
+		}
+		if strings.HasPrefix(k, "?") {
 			out[k] = true
+		} else if b[k] {
+			out[k] = true
+		} else {
+			out["?"+k] = true
 		}
 	}
 	for k, bv := range b {
-		if bv && a[k] {
+		if !bv {
+			continue
+		}
+		if strings.HasPrefix(k, "?") {
 			out[k] = true
+		} else if !a[k] {
+			out["?"+k] = true
 		}
 	}
 	return out
+}
+
+// setF records the definite frozen fact for name and drops any may-fact: the
+// name was just rebound, so the old payload no longer flows through it.
+func setF(fr map[string]bool, name string, frozen bool) {
+	fr[name] = frozen
+	delete(fr, "?"+name)
 }
 
 // frozenRoot peels a place expression (index, field — in any nesting) down to
@@ -234,13 +288,23 @@ func (s *frozenFunc) isF(fr map[string]bool, e Expr) bool {
 	return false
 }
 
+// isFW is isF widened with the may-be-frozen fact: the value is frozen on at
+// least one path, so a write through it must still be rejected.
+func (s *frozenFunc) isFW(fr map[string]bool, e Expr) bool {
+	if s.isF(fr, e) {
+		return true
+	}
+	_, ok := s.rootFrozen(fr, e)
+	return ok
+}
+
 // rootFrozen reports whether a place expression's root variable is frozen.
 func (s *frozenFunc) rootFrozen(fr map[string]bool, e Expr) (string, bool) {
 	r, ok := frozenRoot(e)
 	if !ok {
 		return "", false
 	}
-	if fr[r] || (!s.locals[r] && s.fa.globals[r]) {
+	if fr[r] || fr["?"+r] || (!s.locals[r] && s.fa.globals[r]) {
 		return r, true
 	}
 	return "", false
@@ -264,10 +328,7 @@ func (s *frozenFunc) frozenWriteErr(what, root string) {
 // through a capture: the closure can outlive the freeze() call and mutate the
 // shared payload, and earlier `go` sites may already hold it.
 func (s *frozenFunc) freezeBindErr(name string) {
-	if !s.fa.lambdaWriter(name) {
-		return
-	}
-	s.err("freeze: `%s` is written through by a closure capture — the write would hit memory shared read-only across goroutines; rename the captured variable or keep the value mutable", name)
+	s.fa.pendingBinds = append(s.fa.pendingBinds, pendingBind{s.fn, name})
 }
 
 // bindFrozenVal applies the post-assignment frozen fact for one target name,
@@ -279,7 +340,7 @@ func (s *frozenFunc) bindFrozenVal(fr map[string]bool, name string, frozen bool)
 		return
 	}
 	if s.locals[name] {
-		fr[name] = frozen
+		setF(fr, name, frozen)
 		if frozen {
 			s.freezeBindErr(name)
 		}
@@ -313,7 +374,7 @@ func (s *frozenFunc) calleeWritesFrozen(fr map[string]bool, callee string, args 
 	// violate the contract, and only then is the access summary worth building.
 	hasFrozen := false
 	for _, a := range args {
-		if s.isF(fr, a) {
+		if s.isFW(fr, a) {
 			hasFrozen = true
 			break
 		}
@@ -325,8 +386,9 @@ func (s *frozenFunc) calleeWritesFrozen(fr map[string]bool, callee string, args 
 	if !ok {
 		return // builtin, extern, or unknown: no summary to violate
 	}
+	decl := s.fa.funcDecl(callee)
 	for i, a := range args {
-		if !s.isF(fr, a) {
+		if !s.isFW(fr, a) {
 			continue
 		}
 		root := ""
@@ -334,6 +396,13 @@ func (s *frozenFunc) calleeWritesFrozen(fr map[string]bool, callee string, args 
 			root = r
 		} else if frozenCallee(a) {
 			root = "the freeze() result"
+		}
+		// accessSummary ignores calls through function values, so also ask the
+		// conservative write scan: a parameter handed to an unknown callee
+		// (`f(s)` with f a func value) counts as written, transitively.
+		if decl != nil && i < len(decl.Params) && captureWritten(decl, decl.Params[i], s.fa, map[string]bool{}) {
+			s.err("freeze: `%s` may write through its parameter (directly or via a function value it calls), which aliases frozen `%s` passed at %s — pass copy(%s) or keep the value mutable", callee, root, site, root)
+			return
 		}
 		for _, ca := range accs {
 			if ca.idx == i && ca.write {
@@ -373,7 +442,7 @@ func (s *frozenFunc) scanStmt(st Stmt, fr map[string]bool) map[string]bool {
 		} else {
 			for _, n := range t.Names {
 				if n != "_" {
-					fr[n] = false
+					setF(fr, n, false)
 				}
 			}
 		}
@@ -440,11 +509,15 @@ func (s *frozenFunc) scanStmt(st Stmt, fr map[string]bool) map[string]bool {
 		s.expr(fr, t.X)
 		fv := s.isF(fr, t.X)
 		return s.scanLoop(t.Body, fr, func(head map[string]bool) {
+			_, mayF := s.rootFrozen(fr, t.X)
+			mayF = mayF && !fv
 			if t.Key != "" && t.Key != "_" {
-				head[t.Key] = fv
+				setF(head, t.Key, fv)
+				head["?"+t.Key] = mayF
 			}
 			if t.Val != "" && t.Val != "_" {
-				head[t.Val] = fv
+				setF(head, t.Val, fv)
+				head["?"+t.Val] = mayF
 			}
 		})
 	case *SelectStmt:
@@ -468,10 +541,10 @@ func (s *frozenFunc) scanStmt(st Stmt, fr map[string]bool) map[string]bool {
 			bfr := cloneFrozen(fr)
 			if sc.RecvCh != nil {
 				if sc.Name != "" && sc.Name != "_" {
-					bfr[sc.Name] = false
+					setF(bfr, sc.Name, false)
 				}
 				if sc.OkName != "" && sc.OkName != "_" {
-					bfr[sc.OkName] = false
+					setF(bfr, sc.OkName, false)
 				}
 			}
 			outs = append(outs, s.scan(sc.Body, bfr))
@@ -546,16 +619,29 @@ func (s *frozenFunc) expr(fr map[string]bool, e Expr) {
 				}
 			}
 		}
+		if s.locals[t.Callee] && s.fa.funcDecl(t.Callee) == nil {
+			// call through a local function value: unknown callee
+			for _, a := range t.Args {
+				if s.isFW(fr, a) {
+					s.err("freeze: a frozen value is passed to function value `%s` in `%s` — the callee is unknown and may write through it; call a named function or pass copy()", t.Callee, s.fn)
+					break
+				}
+			}
+		}
 		s.calleeWritesFrozen(fr, t.Callee, t.Args, "the call")
 		for _, a := range t.Args {
 			s.expr(fr, a)
 		}
 	case *CallValue:
 		for _, a := range t.Args {
+			if s.isFW(fr, a) {
+				s.err("freeze: a frozen value is passed to a function value in `%s` — the callee is unknown and may write through it; call a named function or pass copy()", s.fn)
+			}
 			s.expr(fr, a)
 		}
 		s.expr(fr, t.Fn)
 	case *MakeClosure:
+		s.fa.closureSites = append(s.fa.closureSites, closureSite{s.fn, t})
 		// A closure that WRITES a captured variable poisons the variable's
 		// frozen mark NOW: the closure may be invoked any time after this
 		// point, so every later hand-off must fall back to copying. (Globals
@@ -614,17 +700,27 @@ func (s *frozenFunc) expr(fr map[string]bool, e Expr) {
 // closures that re-capture the same name are followed. `name` doubles as the
 // leading param name inside fn (lift() copies capture names into Params).
 func captureWritten(fn *FuncDecl, name string, fa *frozenAnalysis, seen map[string]bool) bool {
-	if fn == nil || seen[fn.Name] {
+	if fn == nil || seen[fn.Name+"\x00"+name] {
 		return false
 	}
-	seen[fn.Name] = true
+	seen[fn.Name+"\x00"+name] = true
 
+	locals := localNames(fn.Params, fn.Body)
 	var wexpr func(e Expr) bool
 	wexpr = func(e Expr) bool {
 		switch t := e.(type) {
 		case nil:
 			return false
 		case *Call:
+			if locals[t.Callee] && fa.funcDecl(t.Callee) == nil {
+				// `f(x)` where f is a local/param function VALUE: an unknown
+				// callee that may write through anything it is given.
+				for _, a := range t.Args {
+					if r, ok := frozenRoot(a); ok && r == name {
+						return true
+					}
+				}
+			}
 			if len(t.Args) > 0 {
 				switch t.Callee {
 				case "append", "delete":
@@ -642,6 +738,11 @@ func captureWritten(fn *FuncDecl, name string, fa *frozenAnalysis, seen map[stri
 					if ca.idx == j && ca.write {
 						return true
 					}
+				}
+				// a known callee that forwards the parameter to a function
+				// value is invisible to accessSummary — follow it.
+				if cd := fa.funcDecl(t.Callee); cd != nil && j < len(cd.Params) && captureWritten(cd, cd.Params[j], fa, seen) {
+					return true
 				}
 			}
 			for _, a := range t.Args {
