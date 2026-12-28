@@ -96,7 +96,8 @@ machin guide                             # learn the language (version-exact cat
 Installs the latest release binary to `~/.local/bin` (override with `MACHIN_INSTALL`).
 machin compiles MFL through C, so building programs needs a **C compiler** (`cc`
 by default — set `CC` to override it, e.g. `CC=clang machin build app.mfl -o app`); the
-`--target wasm` web target additionally needs [`zig`](https://ziglang.org). Building
+`--target wasm`/`windows`/`macos-*` cross targets additionally need
+[`zig`](https://ziglang.org). Building
 web apps? See the [`machin-web` skill](skills/machin-web/SKILL.md).
 
 Prefer to fetch the binary yourself? Every [release](https://github.com/javimosch/machin/releases)

@@ -744,6 +744,26 @@ id(42); id("hi"); id(3.14)   // → three native functions
   SHA-512). POSIX regex is supported by compiling the vendored TRE
   (`vendor/tre`, BSD-2) — mingw-w64 ships no `<regex.h>`; byte-oriented ERE
   matching the C-locale semantics the native build's `regexec` gives.
+  `machin build --target macos-arm64` / `--target macos-x86_64` cross-compiles
+  to a macOS Mach-O via `zig cc -target aarch64-macos` / `x86_64-macos` (issue
+  #858; `zig` and `ZIG=` work as for wasm/windows). zig ships a macOS SDK
+  sysroot (`libSystem.tbd` + the Libc headers), so no Apple
+  SDK or Xcode is needed. The emitted C is the native target's — the prelude's
+  `__APPLE__` branches do the platform work under the C compiler — covering
+  stdio, strings/maps/slices, `json()`, arena + `arena_reset()`,
+  goroutines/channels/select (libSystem pthreads), math (libSystem), file/dir
+  I/O, TCP sockets and terminal raw mode (plain BSD). SQLite and zlib are
+  compiled in from the same vendored sources as the windows target (the
+  sysroot has no `libsqlite3`/`libz` tbd); regex uses the sysroot's own
+  `<regex.h>` (BSD regex, the same POSIX ERE surface). TLS/crypto/XEdDSA link
+  OpenSSL/libsodium built for macOS that the caller supplies via
+  `MACHIN_MACOS_OPENSSL=/path` / `MACHIN_MACOS_SODIUM=/path` (dirs with
+  `include/` and `lib/` — e.g. Homebrew's keg-only
+  `/opt/homebrew/opt/openssl@3` on arm64 or `/usr/local/opt/openssl@3` on
+  Intel), with `-Wl,-rpath` added so a keg-only dylib resolves on the target
+  Mac; the CA root bundle is compiled in for TLS. `--static` is rejected
+  (ld64 cannot statically link libSystem) and `--static-link` stays
+  native-only.
 
 ---
 
