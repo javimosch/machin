@@ -156,6 +156,9 @@ type Checker struct {
 	eagerB   int
 	eagerSrc Expr
 	eagerFn  string
+
+	prog   *Program          // the program being checked (for whole-program analyses)
+	frozen *frozenAnalysis   // freeze() sharing facts, computed lazily (freeze.go)
 }
 
 // reuseCand is a finished instance eligible for call-site reuse: paramKey is
@@ -994,6 +997,7 @@ func checkMode(p *Program, allRoots, surface bool) (*Checker, error) {
 func checkModeEager(p *Program, allRoots, surface, eager bool) (*Checker, error) {
 	c := &Checker{
 		noEager:      !eager,
+		prog:         p,
 		free:         map[int]bool{},
 		funcs:        map[string]*FuncDecl{},
 		funcParam:    map[string][]int{},
@@ -1246,6 +1250,12 @@ func checkModeEager(p *Program, allRoots, surface, eager bool) (*Checker, error)
 	}
 	// 6. dedup instances by concrete signature and assign C names
 	c.finalizeMono()
+	// 7. freeze() contract (issue #873): writes through a read-only-shared
+	// value — or handing one to a callee that writes through the parameter —
+	// are compile errors, reported like any other check failure.
+	if fa := c.analyzeFrozen(); len(fa.errs) > 0 {
+		return nil, fmt.Errorf("%s", fa.errs[0])
+	}
 	return c, nil
 }
 
@@ -2937,6 +2947,15 @@ func (c *Checker) genCall(fn *FuncDecl, ex *Call) (int, error) {
 		// type system: whatever went in comes out.
 		if len(argSlots) != 1 {
 			return 0, fmt.Errorf("copy: 1 arg (the value to copy)")
+		}
+		return argSlots[0], nil
+	case "freeze":
+		// freeze(v) -> v, marked read-only-shared (issue #873): its payload is
+		// promoted into the main arena so `go`/channel hand-off can share the
+		// pointer instead of deep-copying. Identity at the type level, like
+		// copy/escape; the sharing facts live in freeze.go's analysis.
+		if len(argSlots) != 1 {
+			return 0, fmt.Errorf("freeze: 1 arg (the value to share read-only)")
 		}
 		return argSlots[0], nil
 	case "sleep":

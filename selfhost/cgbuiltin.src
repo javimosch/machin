@@ -310,6 +310,11 @@ func cg_builtin(iid, call_idx, callee, names) (out) {
     // contract: the self-hosted compiler never emits C it cannot emit
     // correctly, and the oracle skips what it declines.
     if callee == "copy" { g_cg_unsup = 1  out = "0"  return out }
+    // freeze (#873) promotes the value into the main arena and lets `go`
+    // arguments share it — the skip-the-copy decision comes from a
+    // flow-sensitive frozen-value analysis the self-hosted checker does not
+    // have. Unsup, like copy: never emit C that would silently copy anyway.
+    if callee == "freeze" { g_cg_unsup = 1  out = "0"  return out }
     cfn := builtin_cfn(callee)
     if cfn != "" { out = cfn + "(" + join(names, ", ") + ")"  return out }
     g_cg_unsup = 1   // extern FFI call / unknown -> slice 4d
