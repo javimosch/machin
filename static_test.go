@@ -9,15 +9,26 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
+
+// skipStaticOnDarwin: --static has no macOS equivalent — ld64 cannot link a
+// static libSystem — so BuildBinaryLinked rejects it there (#852).
+func skipStaticOnDarwin(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "darwin" {
+		t.Skip("--static is unsupported on darwin (no static libSystem)")
+	}
+}
 
 // A `--static` (BuildBinaryStatic) build of a SQLite-using program must compile the
 // bundled amalgamation in — so the binary does NOT depend on libsqlite3 — and still
 // work. This is the FROM-scratch deploy story for the common REST+SQLite shape.
 // Uses the default cc (glibc -static), so it needs no musl on the test host.
 func TestStaticBuildBundlesSqlite(t *testing.T) {
+	skipStaticOnDarwin(t)
 	bin, err := os.CreateTemp("", "mfl-static-sqlite-*")
 	if err != nil {
 		t.Fatal(err)
@@ -58,6 +69,7 @@ func TestStaticBuildBundlesSqlite(t *testing.T) {
 // a real `FROM scratch` container — was verified manually via Docker for issue
 // #283; not automated here to avoid a live-internet test.)
 func TestStaticBuildBundlesCACerts(t *testing.T) {
+	skipStaticOnDarwin(t)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("hello"))
 	}))
@@ -155,14 +167,14 @@ func fakeDNSReply(q []byte) []byte {
 
 	resp := make([]byte, 0, qend+16+len(rdata))
 	resp = append(resp, q[:2]...)                      // id
-	resp = append(resp, 0x81, byte(0x80|rcode))       // QR|RD|RA + rcode
+	resp = append(resp, 0x81, byte(0x80|rcode))        // QR|RD|RA + rcode
 	resp = append(resp, 0, 1, 0, byte(an), 0, 0, 0, 0) // QD=1 AN NS=0 AR=0
-	resp = append(resp, q[12:qend]...)                // question verbatim
+	resp = append(resp, q[12:qend]...)                 // question verbatim
 	if an == 1 {
 		resp = append(resp, 0xc0, 0x0c) // name -> offset 12
 		resp = append(resp, byte(rtype>>8), byte(rtype))
-		resp = append(resp, 0, 1)                   // class IN
-		resp = append(resp, 0, 0, 0, 60)            // ttl
+		resp = append(resp, 0, 1)        // class IN
+		resp = append(resp, 0, 0, 0, 60) // ttl
 		resp = append(resp, byte(len(rdata)>>8), byte(len(rdata)))
 		resp = append(resp, rdata...)
 	}
@@ -177,6 +189,7 @@ func fakeDNSReply(q []byte) []byte {
 // MFL_RESOLV_CONF. The DNS leg needs to bind 127.0.0.1:53, so it is skipped
 // where that needs privileges the test doesn't have.
 func TestStaticBuildResolvesNamesWithoutNSS(t *testing.T) {
+	skipStaticOnDarwin(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok"))
 	}))

@@ -9,6 +9,10 @@ name: ci
 #                  selfhost oracle + fixpoint, ASan.
 #   cross        — wasm/windows smoke builds.
 #   windows-run  — executes the cross-compiled exes on real Windows.
+#   test-macos   — the same sharded Go suite on macOS arm64 (#852): releases
+#                  ship darwin/arm64 but nothing ran `machin build` where
+#                  Apple's clang meets the keg-only Homebrew OpenSSL.
+#   macos-mfl    — `machin test` suites + an OpenSSL link smoke on macOS.
 #   gate         — REQUIRED by branch protection; green only if all of the above are.
 #
 # What is too slow for this path is listed in DAILY_ONLY in tools/ci-shard.sh and
@@ -368,10 +372,80 @@ jobs:
       - name: core tests
         run: go test -count=1 -timeout 4m -run 'TestDarwinOpenSSL|TestTLS|TestExamples|TestCheck|TestParse' -ldflags=-linkmode=external .
 
+  # The whole Go suite on macOS arm64, sharded like `test` so the gate stays
+  # inside the 5-minute budget. macos-15 runners are Apple Silicon. This is
+  # the job that proves `machin build` works where clang is Apple's and
+  # OpenSSL is a keg-only Homebrew install (#852).
+  test-macos:
+    name: test (macos ${{ matrix.shard }}/4)
+    runs-on: macos-15
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4] # keep in step with the "4"s here and in `test`
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/test-env
+      - name: Test (shard)
+        env:
+          MFL_REQUIRE_LOCALES: "1"
+          MFL_SHARD_TIMEOUT: 8m # macOS runners are slower than ubuntu's
+        run: tools/ci-shard.sh run ${{ matrix.shard }} 4
+
+  # The MFL suites exercise the product end-to-end (MFL -> C -> Apple's cc)
+  # rather than the compiler's internals, and the OpenSSL smoke proves the
+  # keg-only Homebrew discovery links a real TLS/crypto binary (#852).
+  macos-mfl:
+    name: macos MFL suites + OpenSSL smoke
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/test-env
+
+      - name: Build
+        run: |
+          go build ./...
+          go build -o bin/machin .
+
+      - name: MFL test suites (machin test)
+        run: |
+          bin/machin test framework/flags.src framework/tests/flags_test.src
+          bin/machin test framework/bson.src framework/tests/bson_test.src
+          bin/machin test framework/xml.src framework/tests/xml_test.src
+          bin/machin test framework/reactive.src framework/tests/reactive_test.src
+          bin/machin test framework/reactive.src framework/router.src framework/tests/router_test.src
+
+      - name: OpenSSL discovery smoke (crypto run + TLS link)
+        run: |
+          set -euo pipefail
+          cat > /tmp/crypto.src <<'EOF'
+          func main() {
+              println(sha256("machin"))
+              println(hmac_sha256("key", "msg"))
+          }
+          EOF
+          bin/machin encode /tmp/crypto.src > /tmp/crypto.mfl
+          bin/machin build /tmp/crypto.mfl -o /tmp/crypto
+          /tmp/crypto
+          cat > /tmp/tls.src <<'EOF'
+          func main() {
+              body := https_get("https://example.com/")
+              println(str(len(body)))
+          }
+          EOF
+          bin/machin encode /tmp/tls.src > /tmp/tls.mfl
+          # Build only: linking -lssl/-lcrypto against keg-only Homebrew
+          # OpenSSL is the thing being proven; the Go suite already runs
+          # real TLS sessions against local servers.
+          bin/machin build /tmp/tls.mfl -o /tmp/tls_smoke
+          test -s /tmp/tls_smoke && echo "TLS/crypto link OK on macOS"
+
   # The required status check. always() matters: a job skipped because a
   # dependency failed would count as a PASSING required check.
   gate:
-    needs: [test, checks, cross, windows-run]
+    needs: [test, checks, cross, windows-run, test-macos, macos-mfl]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2
