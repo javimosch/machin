@@ -364,6 +364,64 @@ func (s *frozenFunc) bindFrozenVal(fr map[string]bool, name string, frozen bool)
 // form of bindFrozenVal.
 func (s *frozenFunc) bindFrozen(fr map[string]bool, name string, val Expr) {
 	s.bindFrozenVal(fr, name, s.isF(fr, val))
+	s.bindMay(fr, name, val)
+}
+
+// mayAlias reports whether e may hold a frozen payload without being the
+// frozen value itself: a container literal holding one, append(.., frozen), or
+// a call whose result can alias a frozen argument or a frozen global (#967).
+// Such values stay COPIED at `go` sites (only the definite mark elides the
+// copy) but writes through them are rejected like writes through the original.
+func (s *frozenFunc) mayAlias(fr map[string]bool, e Expr) bool {
+	if s.isFW(fr, e) {
+		return true
+	}
+	al := map[string]bool{}
+	for k, v := range fr {
+		if v {
+			al[strings.TrimPrefix(k, "?")] = true
+		}
+	}
+	return carries(e, al, s.locals, s.fa, map[string]bool{})
+}
+
+// bindMay records the may-alias fact for a name just bound to val; a
+// non-frozen global receiving an aliased value is rejected outright.
+func (s *frozenFunc) bindMay(fr map[string]bool, name string, val Expr) {
+	if name == "_" || !s.mayAlias(fr, val) {
+		return
+	}
+	if s.locals[name] {
+		if !fr[name] {
+			fr["?"+name] = true
+		}
+		s.freezeBindErr(name)
+		return
+	}
+	if !s.fa.globals[name] {
+		s.err("freeze: a value aliasing a frozen payload is stored into package global `%s` in `%s` — the global is mutable, so writes through it would hit shared memory; store copy() instead", name, s.fn)
+	}
+}
+
+// storeMay handles `c[i] = v` / `c.f = v`: when v aliases a frozen payload the
+// container c now does too.
+func (s *frozenFunc) storeMay(fr map[string]bool, target Expr, val Expr) {
+	if !s.mayAlias(fr, val) {
+		return
+	}
+	r, ok := frozenRoot(target)
+	if !ok {
+		return
+	}
+	if s.locals[r] {
+		if !fr[r] {
+			fr["?"+r] = true
+		}
+		return
+	}
+	if !s.fa.globals[r] {
+		s.err("freeze: a value aliasing a frozen payload is stored into package global `%s` in `%s` — store copy() instead", r, s.fn)
+	}
 }
 
 // calleeWritesFrozen checks every arg of a call/go against the callee's access
@@ -436,13 +494,28 @@ func (s *frozenFunc) scanStmt(st Stmt, fr map[string]bool) map[string]bool {
 			for i, e := range t.Rhs {
 				vals[i] = s.isF(fr, e)
 			}
+			may := make([]bool, len(t.Rhs))
+			for i, e := range t.Rhs {
+				may[i] = s.mayAlias(fr, e)
+			}
 			for i, n := range t.Names {
 				s.bindFrozenVal(fr, n, vals[i])
+				if may[i] {
+					s.bindMay(fr, n, t.Rhs[i])
+				}
 			}
 		} else {
+			may := false
+			for _, e := range t.Rhs {
+				may = may || s.mayAlias(fr, e)
+			}
 			for _, n := range t.Names {
 				if n != "_" {
 					setF(fr, n, false)
+					if may && s.locals[n] {
+						fr["?"+n] = true
+						s.freezeBindErr(n)
+					}
 				}
 			}
 		}
@@ -452,11 +525,13 @@ func (s *frozenFunc) scanStmt(st Stmt, fr map[string]bool) map[string]bool {
 		}
 		s.expr(fr, t.Target.Idx)
 		s.expr(fr, t.Val)
+		s.storeMay(fr, t.Target, t.Val)
 	case *FieldAssign:
 		if r, ok := s.rootFrozen(fr, t.Target); ok {
 			s.frozenWriteErr("write", r)
 		}
 		s.expr(fr, t.Val)
+		s.storeMay(fr, t.Target, t.Val)
 	case *SendStmt:
 		s.expr(fr, t.Ch)
 		s.expr(fr, t.Val)
@@ -706,6 +781,10 @@ func captureWritten(fn *FuncDecl, name string, fa *frozenAnalysis, seen map[stri
 	seen[fn.Name+"\x00"+name] = true
 
 	locals := localNames(fn.Params, fn.Body)
+	// al = every local that may alias the payload `name` refers to (#967):
+	// `x := d`, `Box{d: d}`, `for _, r := range d`, `y := id(d)`, a container
+	// stored into. A write through ANY of them is a write through `name`.
+	al := aliasSet(fn, name, fa, seen)
 	var wexpr func(e Expr) bool
 	wexpr = func(e Expr) bool {
 		switch t := e.(type) {
@@ -716,7 +795,7 @@ func captureWritten(fn *FuncDecl, name string, fa *frozenAnalysis, seen map[stri
 				// `f(x)` where f is a local/param function VALUE: an unknown
 				// callee that may write through anything it is given.
 				for _, a := range t.Args {
-					if r, ok := frozenRoot(a); ok && r == name {
+					if r, ok := frozenRoot(a); ok && al[r] {
 						return true
 					}
 				}
@@ -724,7 +803,7 @@ func captureWritten(fn *FuncDecl, name string, fa *frozenAnalysis, seen map[stri
 			if len(t.Args) > 0 {
 				switch t.Callee {
 				case "append", "delete":
-					if r, ok := frozenRoot(t.Args[0]); ok && r == name {
+					if r, ok := frozenRoot(t.Args[0]); ok && al[r] {
 						return true
 					}
 				}
@@ -754,7 +833,7 @@ func captureWritten(fn *FuncDecl, name string, fa *frozenAnalysis, seen map[stri
 		case *CallValue:
 			// an unknown callee may write through anything it is given
 			for _, a := range t.Args {
-				if r, ok := frozenRoot(a); ok && r == name {
+				if r, ok := frozenRoot(a); ok && al[r] {
 					return true
 				}
 				if wexpr(a) {
@@ -764,8 +843,8 @@ func captureWritten(fn *FuncDecl, name string, fa *frozenAnalysis, seen map[stri
 			return wexpr(t.Fn)
 		case *MakeClosure:
 			for _, c := range t.Captures {
-				if c == name {
-					if nf := fa.lambdas[t.FuncName]; nf != nil && captureWritten(nf, name, fa, seen) {
+				if al[c] {
+					if nf := fa.lambdas[t.FuncName]; nf != nil && captureWritten(nf, c, fa, seen) {
 						return true
 					}
 				}
@@ -819,6 +898,9 @@ func captureWritten(fn *FuncDecl, name string, fa *frozenAnalysis, seen map[stri
 			if t.Name == name {
 				return true
 			}
+			if !locals[t.Name] && carries(t.Val, al, locals, fa, seen) {
+				return true // stored into a package global: escapes the analysis
+			}
 			return wexpr(t.Val)
 		case *MultiAssign:
 			for _, n := range t.Names {
@@ -833,12 +915,12 @@ func captureWritten(fn *FuncDecl, name string, fa *frozenAnalysis, seen map[stri
 			}
 			return false
 		case *IndexAssign:
-			if r, ok := frozenRoot(t.Target); ok && r == name {
+			if r, ok := frozenRoot(t.Target); ok && al[r] {
 				return true
 			}
 			return wexpr(t.Target.Idx) || wexpr(t.Val)
 		case *FieldAssign:
-			if r, ok := frozenRoot(t.Target); ok && r == name {
+			if r, ok := frozenRoot(t.Target); ok && al[r] {
 				return true
 			}
 			return wexpr(t.Val)
@@ -907,4 +989,192 @@ func (c *Checker) FrozenGoCapture(st *GoStmt, i, ci int) bool {
 	}
 	flags := m[i]
 	return ci >= 0 && ci < len(flags) && flags[ci]
+}
+
+// carries reports whether e may hold (a sub-value of) a payload that one of
+// the names in `al` — or a frozen global — refers to.
+func carries(e Expr, al, locals map[string]bool, fa *frozenAnalysis, seen map[string]bool) bool {
+	switch t := e.(type) {
+	case *Ident:
+		return al[t.Name] || (!locals[t.Name] && fa.globals[t.Name])
+	case *Index:
+		return carries(t.X, al, locals, fa, seen)
+	case *FieldAccess:
+		return carries(t.X, al, locals, fa, seen)
+	case *StructLit:
+		for _, v := range t.Vals {
+			if carries(v, al, locals, fa, seen) {
+				return true
+			}
+		}
+	case *SliceLit:
+		for _, v := range t.Elems {
+			if carries(v, al, locals, fa, seen) {
+				return true
+			}
+		}
+	case *CallValue:
+		for _, a := range t.Args {
+			if carries(a, al, locals, fa, seen) {
+				return true
+			}
+		}
+	case *Call:
+		if t.Callee == "append" {
+			for _, a := range t.Args {
+				if carries(a, al, locals, fa, seen) {
+					return true
+				}
+			}
+			return false
+		}
+		cd := fa.funcDecl(t.Callee)
+		if cd == nil {
+			if locals[t.Callee] { // call through a function value: unknown
+				for _, a := range t.Args {
+					if carries(a, al, locals, fa, seen) {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		if returnsFrozenGlobal(cd, fa, seen) {
+			return true
+		}
+		for j, a := range t.Args {
+			if j < len(cd.Params) && carries(a, al, locals, fa, seen) && returnsParam(cd, cd.Params[j], fa, seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// frzWalk visits every statement of ss, nested bodies included.
+func frzWalk(ss []Stmt, f func(Stmt)) {
+	for _, st := range ss {
+		f(st)
+		switch t := st.(type) {
+		case *IfStmt:
+			frzWalk(t.Then, f)
+			frzWalk(t.Else, f)
+		case *WhileStmt:
+			frzWalk(t.Body, f)
+		case *RangeStmt:
+			frzWalk(t.Body, f)
+		case *ArenaStmt:
+			frzWalk(t.Body, f)
+		case *SelectStmt:
+			for i := range t.Cases {
+				frzWalk(t.Cases[i].Body, f)
+			}
+			frzWalk(t.Default, f)
+		}
+	}
+}
+
+// aliasSet computes, flow-insensitively, the locals of fn that may alias the
+// payload `name` points to.
+func aliasSet(fn *FuncDecl, name string, fa *frozenAnalysis, seen map[string]bool) map[string]bool {
+	al := map[string]bool{name: true}
+	locals := localNames(fn.Params, fn.Body)
+	for changed := true; changed; {
+		changed = false
+		add := func(n string) {
+			if n != "" && n != "_" && !al[n] {
+				al[n] = true
+				changed = true
+			}
+		}
+		frzWalk(fn.Body, func(st Stmt) {
+			switch t := st.(type) {
+			case *AssignStmt:
+				if locals[t.Name] && carries(t.Val, al, locals, fa, seen) {
+					add(t.Name)
+				}
+			case *MultiAssign:
+				if len(t.Rhs) == len(t.Names) {
+					for i, n := range t.Names {
+						if carries(t.Rhs[i], al, locals, fa, seen) {
+							add(n)
+						}
+					}
+				} else {
+					for _, e := range t.Rhs {
+						if carries(e, al, locals, fa, seen) {
+							for _, n := range t.Names {
+								add(n)
+							}
+						}
+					}
+				}
+			case *IndexAssign:
+				if carries(t.Val, al, locals, fa, seen) {
+					if r, ok := frozenRoot(t.Target); ok {
+						add(r)
+					}
+				}
+			case *FieldAssign:
+				if carries(t.Val, al, locals, fa, seen) {
+					if r, ok := frozenRoot(t.Target); ok {
+						add(r)
+					}
+				}
+			case *RangeStmt:
+				if carries(t.X, al, locals, fa, seen) {
+					add(t.Key)
+					add(t.Val)
+				}
+			}
+		})
+	}
+	return al
+}
+
+// returnsParam reports whether fn may return (a sub-value of) its parameter p.
+func returnsParam(fn *FuncDecl, p string, fa *frozenAnalysis, seen map[string]bool) bool {
+	k := "ret\x00" + fn.Name + "\x00" + p
+	if seen[k] {
+		return false
+	}
+	seen[k] = true
+	al := aliasSet(fn, p, fa, seen)
+	locals := localNames(fn.Params, fn.Body)
+	found := false
+	frzWalk(fn.Body, func(st Stmt) {
+		if r, ok := st.(*ReturnStmt); ok {
+			for _, v := range r.Vals {
+				if carries(v, al, locals, fa, seen) {
+					found = true
+				}
+			}
+		}
+	})
+	return found
+}
+
+// returnsFrozenGlobal reports whether fn may return a frozen global's payload.
+func returnsFrozenGlobal(fn *FuncDecl, fa *frozenAnalysis, seen map[string]bool) bool {
+	if len(fa.globals) == 0 {
+		return false
+	}
+	k := "retg\x00" + fn.Name
+	if seen[k] {
+		return false
+	}
+	seen[k] = true
+	al := aliasSet(fn, "", fa, seen)
+	locals := localNames(fn.Params, fn.Body)
+	found := false
+	frzWalk(fn.Body, func(st Stmt) {
+		if r, ok := st.(*ReturnStmt); ok {
+			for _, v := range r.Vals {
+				if carries(v, al, locals, fa, seen) {
+					found = true
+				}
+			}
+		}
+	})
+	return found
 }
