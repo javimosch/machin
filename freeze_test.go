@@ -665,3 +665,19 @@ func main() { shared := freeze(make([]int,4))  outer(shared, func(a){ a[0] = 1 }
 		})
 	}
 }
+
+// Read-only use of closure results and forwarded aliases must keep compiling.
+func TestFreezeAllowsReadOnlyClosureAndForwarding(t *testing.T) {
+	src := `
+func sum(d) { s := 0  for _, v := range d { s = s + v }  return s }
+func outer(d) { x := d  return sum(x) }
+func main() {
+    shared := freeze(make([]int,4))
+    f := func(){ return shared }
+    x := f()
+    println(len(x), outer(shared))
+}`
+	if err := freezeCheckErr(t, src); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
