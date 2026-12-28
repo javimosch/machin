@@ -151,14 +151,23 @@ func isDir(p string) bool {
 	return err == nil && st.IsDir()
 }
 
-// darwinHomebrewLibArgs is homebrewLibArgs restricted to macOS: only there
-// does cc's default search path miss Homebrew's keg-only packages (macOS
-// ships no OpenSSL headers at all, so a TLS/crypto build REQUIRES one —
-// #852). Everywhere else the distro packages already land in the default
-// search path and this stays out of the way.
-func darwinHomebrewLibArgs(pkgs ...string) []string {
-	if runtime.GOOS != "darwin" {
+// darwinHomebrewArgs is homebrewLibArgs over the standard prefixes, restricted
+// to macOS and to the packages the emitted C actually links: only there does
+// cc's default search path miss Homebrew's keg-only packages (macOS ships no
+// OpenSSL headers at all, so a TLS/crypto build REQUIRES one — #852).
+// Everywhere else the distro packages already land in the default search path
+// and this stays out of the way. goos is a parameter (like darwinOpenSSLFlags)
+// so the darwin branch is testable off a Mac.
+func darwinHomebrewArgs(goos string, usesOpenSSL, usesSodium bool) []string {
+	if goos != "darwin" {
 		return nil
+	}
+	var pkgs []string
+	if usesOpenSSL {
+		pkgs = append(pkgs, "openssl@3", "openssl")
+	}
+	if usesSodium {
+		pkgs = append(pkgs, "libsodium")
 	}
 	return homebrewLibArgs(darwinBrewPrefixes, pkgs...)
 }
@@ -548,16 +557,7 @@ func BuildBinaryLinked(prog *Program, outPath string, safe, static bool, link Li
 	// keg-only — invisible to cc's default search — so a TLS/crypto program
 	// needs their include/lib dirs spelled out (#852). --cflags/--ldflags
 	// remain the override for non-Homebrew installs.
-	if runtime.GOOS == "darwin" {
-		var pkgs []string
-		if usesTLS || usesCrypto || usesSodium {
-			pkgs = append(pkgs, "openssl@3", "openssl")
-		}
-		if usesSodium {
-			pkgs = append(pkgs, "libsodium")
-		}
-		args = append(args, darwinHomebrewLibArgs(pkgs...)...)
-	}
+	args = append(args, darwinHomebrewArgs(runtime.GOOS, usesTLS || usesCrypto || usesSodium, usesSodium)...)
 	args = append(args, "-o", outPath, tmp.Name())
 	args = append(args, srcs...)
 	args = append(args, libs...)

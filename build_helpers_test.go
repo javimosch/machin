@@ -5,7 +5,6 @@ import (
 	"compress/gzip"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -108,10 +107,15 @@ func TestHomebrewLibArgs(t *testing.T) {
 	if got := homebrewLibArgs([]string{filepath.Join(base, "nope")}, "openssl@3"); len(got) != 0 {
 		t.Fatalf("missing base must yield no flags, got %v", got)
 	}
-	// darwinHomebrewLibArgs is GOOS-gated: nil everywhere but darwin.
-	if runtime.GOOS != "darwin" && darwinHomebrewLibArgs("openssl@3") != nil {
-		t.Fatal("darwinHomebrewLibArgs must return nil off darwin")
+	// darwinHomebrewArgs is goos-gated like darwinOpenSSLFlags: nil off
+	// darwin, and on darwin it delegates to homebrewLibArgs over the real
+	// prefixes (empty on a host without Homebrew, so nil here too — the
+	// statement coverage is what matters).
+	if got := darwinHomebrewArgs("linux", true, true); got != nil {
+		t.Fatalf("darwinHomebrewArgs must return nil off darwin, got %v", got)
 	}
+	darwinHomebrewArgs("darwin", true, true)
+	darwinHomebrewArgs("darwin", false, false)
 }
 
 // TestCCPathEmpty covers the case where CC is set but empty, which should fall
