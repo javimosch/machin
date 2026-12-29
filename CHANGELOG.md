@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.154.1
+
+**Faster type checking.** `encode`, `check` and `build` no longer rescan every `x[i]` of a program to decide whether
+a base is a slice or a map, so their time no longer grows with the square of that number. On a 12k-line program full
+of float arrays, `encode` went from 19.2 s to 3.7 s with byte-identical output (#975).
+
 ## v0.154.0
 
 **Store-grade MongoDB helpers, TLS pinning and session resumption, streaming subprocess pipes, and MQTT, FTPS, MCP and audio frameworks.**
