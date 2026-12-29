@@ -16,9 +16,19 @@ DAILY_ONLY=(
   TestTypesCoverageFloor # re-runs the suite under -coverprofile: ~6min alone
 )
 
+regex() { echo "^($(paste -sd'|' -))\$"; }
+
+# `go test` links AND runs a test binary. macOS 26's dyld aborts binaries
+# without LC_UUID, which Go <=1.22's internal linker does not emit
+# (golang/go#68678) — the same reason the ci.yml `macos` job passes
+# -ldflags=-linkmode=external. Unquoted on purpose: empty on Linux, two
+# words on darwin (bash 3.2 on macOS can't expand an empty array under set -u).
+DL=""
+[ "$(go env GOOS)" = "darwin" ] && DL="-ldflags=-linkmode=external"
+
 list_all() {
   local out
-  out=$(go test -list . .)
+  out=$(go test $DL -list . .)
   grep -E '^(Test|Fuzz|Example)' <<<"$out" | sort
 }
 
@@ -26,8 +36,6 @@ daily_list() { printf '%s\n' "${DAILY_ONLY[@]}" | sort; }
 
 # shard I N: every Nth of the remaining names, starting at the Ith.
 shard() { comm -23 <(echo "$ALL") <(daily_list) | awk -v i="$1" -v n="$2" '(NR - 1) % n == i - 1'; }
-
-regex() { echo "^($(paste -sd'|' -))\$"; }
 
 case "${1:-}" in
   run)
@@ -40,7 +48,7 @@ case "${1:-}" in
     log=$(mktemp)
     status=0
     # -v only to learn each test's duration; the passing noise is filtered out.
-    go test -v -timeout "${MFL_SHARD_TIMEOUT:-4m}" -run "$(regex <<<"$names")" . 2>&1 |
+    go test $DL -v -timeout "${MFL_SHARD_TIMEOUT:-4m}" -run "$(regex <<<"$names")" . 2>&1 |
       tee "$log" | { grep -vE '^ *(=== (RUN|PAUSE|CONT|NAME)|--- PASS)' || true; } || status=$?
     echo "slowest tests of this shard:"
     awk '$1 == "---" && $3 !~ "/" { gsub(/[()s]/, "", $4); print $4 "s", $3 }' "$log" |
