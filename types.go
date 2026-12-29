@@ -113,6 +113,9 @@ type Checker struct {
 	strArgs   []int      // slots passed to str(); must resolve to a number, bool, or string
 	fieldUses []fieldUse // struct field access/assign, resolved after solve
 	indexUses []indexUse // x[i] access/assign, resolved after solve (slice or map)
+	// indexClass lists, per union-find root, the indexUses whose base is in that class. Set only while
+	// resolveDeferred runs and kept by union, so inferIndexBase does not rescan every use.
+	indexClass map[int][]int
 	rangeUses []rangeUse // for-range loops, resolved after solve
 	sliceUses []sliceUse // x[lo:hi] slice-range, resolved after solve (slice, string, or bytes)
 
@@ -562,6 +565,10 @@ func (c *Checker) union(a, b int) (bool, error) {
 		}
 	}
 	c.parent[rb] = ra
+	if c.indexClass != nil && len(c.indexClass[rb]) > 0 {
+		c.indexClass[ra] = append(c.indexClass[ra], c.indexClass[rb]...)
+		delete(c.indexClass, rb)
+	}
 	c.kind[ra] = merged
 	if merged == KSlice || merged == KChan {
 		keep := ea
@@ -1364,11 +1371,8 @@ func (c *Checker) checkTypeName(t string) error {
 func (c *Checker) inferIndexBase(iu indexUse) (bool, error) {
 	root := c.find(iu.base)
 	wantMap := false
-	for _, o := range c.indexUses {
-		if c.find(o.base) != root {
-			continue
-		}
-		switch c.kindOf(o.idx) {
+	for _, k := range c.indexClass[root] {
+		switch c.kindOf(c.indexUses[k].idx) {
 		case KString, KBool, KStruct, KBytes, KSlice, KMap, KChan, KFunc:
 			wantMap = true
 		}
@@ -1423,6 +1427,12 @@ func (c *Checker) resolveDeferred() error {
 	fieldDone := make([]bool, len(c.fieldUses))
 	indexDone := make([]bool, len(c.indexUses))
 	rangeDone := make([]bool, len(c.rangeUses))
+	c.indexClass = map[int][]int{}
+	for i, iu := range c.indexUses {
+		r := c.find(iu.base)
+		c.indexClass[r] = append(c.indexClass[r], i)
+	}
+	defer func() { c.indexClass = nil }()
 	for {
 		progressed := false
 		for i, iu := range c.indexUses {
