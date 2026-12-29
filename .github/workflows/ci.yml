@@ -9,11 +9,14 @@ name: ci
 #                  selfhost oracle + fixpoint, ASan.
 #   cross        — wasm/windows smoke builds.
 #   windows-run  — executes the cross-compiled exes on real Windows.
-#   test-macos   — the same sharded Go suite on macOS arm64 (#852): releases
-#                  ship darwin/arm64 but nothing ran `machin build` where
-#                  Apple's clang meets the keg-only Homebrew OpenSSL.
+#   test-macos   — the whole Go suite on macOS arm64 (#852): releases ship
+#                  darwin/arm64 but nothing ran `machin build` where Apple's
+#                  clang meets the keg-only Homebrew OpenSSL. One job, all four
+#                  shards sequentially: hosted macOS runners are scarce enough
+#                  that six parallel requests kept dying in the ~15min queue.
 #   macos-mfl    — `machin test` suites + an OpenSSL link smoke on macOS.
 #   macos        — hello-world compile+run + core tests on macOS.
+#   (the three macOS jobs are informational: not in gate — see test-macos.)
 #   gate         — REQUIRED by branch protection; green only if all of the above are.
 #
 # What is too slow for this path is listed in DAILY_ONLY in tools/ci-shard.sh and
@@ -351,6 +354,7 @@ jobs:
   macos:
     runs-on: macos-latest
     timeout-minutes: 5
+    continue-on-error: true # informational, see test-macos
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -373,28 +377,28 @@ jobs:
       - name: core tests
         run: go test -count=1 -timeout 4m -run 'TestDarwinOpenSSL|TestTLS|TestExamples|TestCheck|TestParse' -ldflags=-linkmode=external .
 
-  # The whole Go suite on macOS arm64, sharded like `test` so the gate stays
-  # inside the 5-minute budget. macos-latest is Apple Silicon (macos-26-arm64);
-  # this is the job that proves `machin build` works where clang is Apple's and
-  # OpenSSL is a keg-only Homebrew install (#852). In the gate: every macOS job
-  # that has actually gotten a runner has passed; the only failures were
-  # macos-15 runner starvation, which the larger macos-latest pool avoids.
+  # The whole Go suite on macOS arm64 — the job that proves `machin build`
+  # works where clang is Apple's and OpenSSL is a keg-only Homebrew install
+  # (#852). ONE job running all four ci-shard.sh shards sequentially: hosted
+  # macOS runners are scarce (jobs queued >~15min are cancelled), and six
+  # parallel macOS requests per run kept losing that lottery — every shard
+  # that did get a runner passed. macos-latest is Apple Silicon (macos-26);
+  # ci-shard.sh links test binaries externally there (LC_UUID/dyld, #852).
+  # Informational, not in `gate`: promote once runner availability is reliable.
   test-macos:
-    name: test (macos ${{ matrix.shard }}/4)
+    name: test (macos suite)
     runs-on: macos-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4] # keep in step with the "4"s here and in `test`
+    timeout-minutes: 20
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/test-env
-      - name: Test (shard)
+      - name: Test (all shards, sequential)
         env:
           MFL_REQUIRE_LOCALES: "1"
           MFL_SHARD_TIMEOUT: 7m # macOS runners are slower than ubuntu's
-        run: tools/ci-shard.sh run ${{ matrix.shard }} 4
+        run: |
+          for i in 1 2 3 4; do tools/ci-shard.sh run "$i" 4; done
 
   # The MFL suites exercise the product end-to-end (MFL -> C -> Apple's cc)
   # rather than the compiler's internals, and the OpenSSL smoke proves the
@@ -403,6 +407,7 @@ jobs:
     name: macos MFL suites + OpenSSL smoke
     runs-on: macos-latest
     timeout-minutes: 8
+    continue-on-error: true # informational, see test-macos
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/test-env
@@ -448,7 +453,7 @@ jobs:
   # The required status check. always() matters: a job skipped because a
   # dependency failed would count as a PASSING required check.
   gate:
-    needs: [test, checks, cross, windows-run, macos, test-macos, macos-mfl]
+    needs: [test, checks, cross, windows-run]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2
