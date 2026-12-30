@@ -37,8 +37,8 @@ func TestCrossBuildUnpacksBundledSources(t *testing.T) {
 			continue // a fully provisioned zig+libs host links for real
 		}
 		// Anything before the zig invocation is a real failure; the link
-		// step itself reports through zigPath().
-		if !strings.Contains(err.Error(), zigPath()) && !strings.Contains(err.Error(), "zig") {
+		// step itself reports through zigPath() as "<zig> failed: ...".
+		if !strings.HasPrefix(err.Error(), zigPath()+" failed:") {
 			t.Fatalf("%s build failed before the zig link stage: %v", name, err)
 		}
 	}

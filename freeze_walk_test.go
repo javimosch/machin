@@ -107,6 +107,7 @@ func main() {
     for j < 2 {
         go nop()
         go runit(f)
+        go runit(func() { println(len(shared)) })
         z = freeze(data)
         j = j + 1
     }
@@ -251,6 +252,18 @@ func TestFreezeRejectsParamRebind(t *testing.T) {
 func w(d) {
     d = make([]int, 4)
     d[0] = 1
+}
+func main() {
+    shared := freeze(make([]int, 4))
+    w(shared)
+}`)
+	if err == nil || !strings.Contains(err.Error(), "freeze:") {
+		t.Fatalf("expected freeze param-rebind error, got %v", err)
+	}
+	// The rebind alone — no element write — is what captureWritten flags.
+	err = freezeCheckErr(t, `
+func w(d) {
+    d = make([]int, 4)
 }
 func main() {
     shared := freeze(make([]int, 4))
