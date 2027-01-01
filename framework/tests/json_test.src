@@ -187,6 +187,77 @@ func test_partial_str() {
     assert_eq_str(cmd, "", "notfound yields nothing")
 }
 
+// json_partial is the incremental extractor: a PREFIX of a JSON document in,
+// a valid JSON document holding only the completed values out. Every result
+// must itself pass json_valid — that is the property the whole function
+// exists for, so each case asserts it alongside the exact output.
+func check_partial(doc, want, name) {
+    got := json_partial(doc)
+    assert_eq_str(got, want, name)
+    assert(json_valid(got), name + ": result is valid JSON")
+}
+
+func test_partial_complete() {
+    check_partial("{\"a\":1}", "{\"a\":1}", "complete object is itself")
+    check_partial("{\"a\": 1, \"b\": [true, null] } ", "{\"a\": 1, \"b\": [true, null] }", "complete doc keeps inner whitespace")
+    check_partial("\"done\"", "\"done\"", "complete top-level string")
+    check_partial("[1,2]", "[1,2]", "complete array")
+}
+
+func test_partial_truncated_members() {
+    check_partial("{\"path\": \"/tmp/x\", \"recursive\": tr", "{\"path\": \"/tmp/x\"}", "partial literal drops only its member")
+    check_partial("{\"a\":1,\"b\":2", "{\"a\":1}", "number at end of input is uncommitted")
+    check_partial("{\"a\":1,\"b\":2,", "{\"a\":1,\"b\":2}", "comma commits the number")
+    check_partial("{\"a\":1,\"b\":2 ", "{\"a\":1,\"b\":2}", "whitespace commits the number")
+    check_partial("{\"a\":\"x", "{}", "unterminated string drops its member")
+    check_partial("{\"a\":\"x\"", "{\"a\":\"x\"}", "closed string commits at end of input")
+    check_partial("{\"a\":tru", "{}", "partial true is not a value yet")
+    check_partial("{\"a\":true", "{\"a\":true}", "true cannot grow, so it commits")
+    check_partial("{\"a\":", "{}", "key with no value yet")
+    check_partial("{\"a\"", "{}", "key alone is not a member")
+}
+
+func test_partial_nested() {
+    check_partial("{\"a\": {\"x\": \"hi\", \"y\": \"par", "{\"a\": {\"x\": \"hi\"}}", "nested object keeps complete children")
+    check_partial("{\"a\": {\"x\": 1, \"y\": \"par", "{\"a\": {\"x\": 1}}", "deep partial keeps the committed leaf")
+    check_partial("{\"a\":[1,2", "{\"a\":[1]}", "array keeps committed elements")
+    check_partial("[1, 2, {\"k\": \"v", "[1, 2]", "partial array element is dropped whole")
+    check_partial("{\"a\":{\"b\":{\"c\":1", "{}", "uncommitted innermost number commits nothing")
+    check_partial("{\"a\":{\"b\":{\"c\":1}}", "{\"a\":{\"b\":{\"c\":1}}}", "fully closed nesting is itself")
+}
+
+func test_partial_scalars_and_empty() {
+    check_partial("hello", "null", "bare word is not JSON")
+    check_partial("123", "0", "bare number at end of input is uncommitted")
+    check_partial("123,456", "123", "comma commits a top-level number")
+    check_partial("\"abc", "\"\"", "unterminated top-level string")
+    check_partial("   ", "null", "whitespace only")
+    check_partial("", "null", "empty input")
+    check_partial("{", "{}", "lone open brace")
+    check_partial("[", "[]", "lone open bracket")
+}
+
+func test_partial_rejects_bad_numbers() {
+    check_partial("{\"a\":01}", "{}", "leading zero is not a JSON number")
+    check_partial("{\"a\":1-2}", "{}", "two signs is not a JSON number")
+    check_partial("{\"a\":1e,\"b\":2", "{}", "1e is not a complete number")
+}
+
+func test_partial_escapes() {
+    check_partial("{\"esc\":\"a\\\"b", "{}", "escaped quote keeps the string open")
+    check_partial("{\"esc\":\"a\\\"b\"", "{\"esc\":\"a\\\"b\"}", "closed escaped string commits")
+}
+
+type PartialArgs struct { path string  recursive bool  depth int }
+
+func test_partial_then_parse() {
+    buf := "{\"path\": \"/tmp/x\", \"recursive\": tr"
+    a := parse(json_partial(buf), PartialArgs{})
+    assert_eq_str(a.path, "/tmp/x", "parse sees the arrived field")
+    assert(a.recursive == false, "unarrived field stays zero")
+    assert_eq_int(a.depth, 0, "unarrived number stays zero")
+}
+
 func main() {
     test_quote_plain()
     test_quote_escapes()
@@ -204,5 +275,12 @@ func main() {
     test_partial_cut_values()
     test_partial_malformed()
     test_partial_str()
+    test_partial_complete()
+    test_partial_truncated_members()
+    test_partial_nested()
+    test_partial_scalars_and_empty()
+    test_partial_rejects_bad_numbers()
+    test_partial_escapes()
+    test_partial_then_parse()
     test_summary()
 }
