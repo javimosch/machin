@@ -1,14 +1,19 @@
 <p align="center"><img src="docs/logo.png" width="140" alt="machin"></p>
+<p align="center"><img src="docs/love-wordmark.svg" width="210" alt="Love"></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.154.1-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.154.2-blue" alt="Version">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
   <img src="https://img.shields.io/badge/go-1.22-00ADD8" alt="Go">
   <img src="https://img.shields.io/badge/backend-C%20%E2%86%92%20native-orange" alt="Native">
   <img src="https://img.shields.io/badge/compiles%20itself-%E2%9C%93%20fixpoint-58e1a5" alt="Compiles itself">
 </p>
 
-# machin ⎯ Machine-First Language (MFL)
+# Love (machin) ⎯ Machine-First Language (MFL)
+
+**Love is a language.** Love is the name machin is slowly taking on. The `machin` command, packages and repository names are unchanged.
+
+<sub>Love is not [LÖVE](https://love2d.org/), the Lua game framework, and is not affiliated with it.</sub>
 
 A language **shaped for AI agents to write and edit cheaply**: zero type annotations, one canonical declaration per line, every design choice measured for token cost. Compiles through C to a single native binary — C/Rust-class speed, unboxed values, no runtime.
 

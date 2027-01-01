@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.154.2
+
+**Fixed undefined behaviour in `peek_*` / `poke_*`, and added the Love (machin) brand.**
+
+- Multi-byte `peek_*` / `poke_*` accesses at a misaligned offset now go through `memcpy`. No source change is needed.
+- Still undefined on a misaligned buffer: the raw-buffer `*_f32` kernels (`dot_f32`, `axpy_f32`, ...). aarch64, arm32
+  and riscv were not measured.
+- README and landing page show the Love (machin) name and a red heart. The `machin` command, packages and repository
+  names are unchanged.
+
 ## v0.154.1
 
 **Faster type checking.** `encode`, `check` and `build` no longer rescan every `x[i]` of a program to decide whether
