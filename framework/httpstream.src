@@ -19,7 +19,8 @@
 //   event, data, evok := hs_sse_next(h)    // one event per call; evok=0 at EOF
 //   while evok == 1 { println("[" + event + "] " + data)  event, data, evok = hs_sse_next(h) }
 //
-// hs_open(method, url, headers, body): headers is []string of "Name: value" lines
+// hs_open(method, url, headers, body) posts a STRING body; hs_open_bin is the same
+// with a NUL-safe bytes body (binary uploads). headers is []string of "Name: value" lines
 // (a line containing CR or LF is REFUSED — ok=0, nothing sent, same fails-closed
 // rule as http_request). http:// and https:// only; default ports 80/443.
 // hs_read returns up to the bytes currently available — it never waits for the
@@ -370,7 +371,10 @@ func hs_unsafe(s) (bad) {
 // hs_open sends one HTTP request and reads the response head. Returns the stream
 // (status + headers parsed, body not yet read) and ok=1; ok=0 on any setup
 // failure (bad URL/scheme, refused header line, dial/TLS failure, no response).
-func hs_open(method, url, headers, body) (h, ok) {
+// hs_open_bin is hs_open with a NUL-safe bytes body — the binary upload path
+// (multipart forms, media posts). hs_open exists for string bodies; both share
+// everything else. Content-Length is the byte length in both cases.
+func hs_open_bin(method, url, headers, body) (h, ok) {
     h = HttpStream{fd: -1, tls: 0, buf: []bytes{}, lbuf: []bytes{}, st: []int{}, status: 0, headers: ""}
     ok = 0
     // the method and URL go into the request line: no spaces or control bytes
@@ -397,7 +401,7 @@ func hs_open(method, url, headers, body) (h, ok) {
     for _, line := range headers { req = req + line + "\r\n" }
     req = req + "Content-Length: " + str(len(body)) + "\r\n\r\n"
     w := hs_write_str(hh, req)
-    if len(body) > 0 { w = hs_write_bytes(hh, bytes(body)) }
+    if len(body) > 0 { w = hs_write_bytes(hh, body) }
     // read the response head: header block ends at the first blank line
     head := ""
     while 1 == 1 {
@@ -463,3 +467,10 @@ func hs_open(method, url, headers, body) (h, ok) {
     h = hh
     ok = 1
 }
+
+// hs_open posts a string body (JSON, form fields); binary bodies use hs_open_bin.
+func hs_open(method, url, headers, body) (h, ok) {
+    h, ok = hs_open_bin(method, url, headers, bytes(body))
+    return
+}
+

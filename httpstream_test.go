@@ -252,3 +252,72 @@ func main() {
 		t.Fatalf("CR/LF header line should be refused; got:\n%s", out)
 	}
 }
+
+
+// TestHttpStreamOpenBin posts a NUL-containing binary body through hs_open_bin
+// and verifies the echoed bytes exactly — the binary upload path strings
+// cannot express.
+func TestHttpStreamOpenBin(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go hsHandleConn(c)
+		}
+	}()
+
+	app := fmt.Sprintf(`
+func drainlen(h) (n) {
+    n = 0
+    c, more := hs_read_bin(h)
+    n = n + len(c)
+    first := byte_at(c, 0)
+    while more == 1 {
+        c, more = hs_read_bin(h)
+        n = n + len(c)
+    }
+    println("first-byte=" + str(first) + " len=" + str(n))
+}
+
+func main() {
+    base := "http://127.0.0.1:%d"
+    payload := from_hex("0061ff62")
+    h, ok := hs_open_bin("POST", base + "/echo", []string{}, payload)
+    println("BIN ok=" + str(ok) + " st=" + str(hs_status(h)))
+    if ok == 1 {
+        c, more := hs_read_bin(h)
+        all := c
+        while more == 1 {
+            c, more = hs_read_bin(h)
+            all = bytes_concat(all, c)
+        }
+        hs_close(h)
+        println("BIN len=" + str(len(all)))
+        if len(all) == 4 {
+            println("BIN b0=" + str(byte_at(all, 0)) + " b1=" + str(byte_at(all, 1)) + " b2=" + str(byte_at(all, 2)) + " b3=" + str(byte_at(all, 3)))
+        }
+    }
+}`, port)
+
+	out, err := RunCaptured(httpstreamProg(t, app))
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if !strings.Contains(out, "BIN ok=1 st=200") {
+		t.Fatalf("hs_open_bin should open cleanly; got:\n%s", out)
+	}
+	if !strings.Contains(out, "BIN len=4") {
+		t.Fatalf("echoed binary should be 4 bytes; got:\n%s", out)
+	}
+	if !strings.Contains(out, "BIN b0=0 b1=97 b2=255 b3=98") {
+		t.Fatalf("echoed bytes mismatch — NUL and high bytes must round-trip exactly; got:\n%s", out)
+	}
+}
