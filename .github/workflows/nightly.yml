@@ -70,7 +70,8 @@ jobs:
         run: |
           set -euo pipefail
           TITLE="nightly CI is failing"
-          num=$(gh issue list --state open --author "app/github-actions" --limit 100 --json number,title \
+          # gh's --author wants the REST login; "app/github-actions" matches nothing (#893).
+          num=$(gh issue list --state open --author "github-actions[bot]" --limit 100 --json number,title \
             --jq "[.[] | select(.title == \"$TITLE\")] | first | .number // empty")
           line="\`${GITHUB_SHA:0:12}\`: ${RESULT} — ${RUN_URL}"
           if [ "$RESULT" = success ]; then
