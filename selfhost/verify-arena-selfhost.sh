@@ -76,6 +76,10 @@ printf 'func main(){c:=make(chan func) arena{s:="c"+str(1) c<-func(){println(s)}
 printf 'func t(d){c:=make(chan int) d<-c}\nfunc main(){d:=make(chan chan int) arena{t(d)} x:=<-d close(x)}\n' > "$T/st11"; run "$T/st11" "channel sent by a callee (ARENA001)"
 printf 'func feed(c){c<-"x"}\nfunc main(){c:=make(chan string) go feed(c) s:="" arena{s=<-c} println(s)}\n' > "$T/st12"; run "$T/st12" "receive into an outer variable (ARENA001)"
 printf 'var g=[]string{"a"}\nfunc s(w,i){w[0]="e"+str(i)}\nfunc main(){arena{s(g,1)} println(g[0])}\n' > "$T/st13"; run "$T/st13" "global passed as a parameter (ARENA001)"
+
+# type walks: recursive and widely shared struct types, and no depth limit.
+printf 'type N struct{a []N  b []N  c []N  d []N  e []N  f []N  g []N  h []N  i []N  j []N  s string}\nfunc main(){c:=make(chan N) arena{y:=N{[]N{},[]N{},[]N{},[]N{},[]N{},[]N{},[]N{},[]N{},[]N{},[]N{},"a"+str(1)} c<-y} x:=<-c println(x.s)}\n' > "$T/ty1"; run "$T/ty1" "recursive struct sent on a channel (clean)"
+printf 'type D0 struct{n []D1}\ntype D1 struct{n []D2}\ntype D2 struct{n []D3}\ntype D3 struct{n []D4}\ntype D4 struct{n []D5}\ntype D5 struct{n []D6}\ntype D6 struct{n []D7}\ntype D7 struct{n []D8}\ntype D8 struct{n []D9}\ntype D9 struct{n []D10}\ntype D10 struct{c chan int}\nfunc main(){c:=make(chan D0) arena{y:=D0{[]D1{}} c<-y} x:=<-c println(str(len(x.n)))}\n' > "$T/ty2"; run "$T/ty2" "channel buried deeper than eight types (ARENA001)"
 printf 'type E struct{name string}\nvar g=E{name:"a"}\nfunc s(){g=E{name:"c"+str(1)}}\nfunc main(){arena{g=E{name:"b"+str(1)} s()} println(g.name)}\n' > "$T/sc4"; run "$T/sc4" "struct of strings into a global (clean)"
 printf 'var g=[]int{}\nfunc main(){arena{g=make([]int,2)} println(str(len(g)))}\n' > "$T/sc5"; run "$T/sc5" "make into a global (clean)"
 printf 'func up(w){e:=w[0] e.x=e.x+1 w[0]=e}\ntype E struct{x int  name string}\nfunc main(){w:=[]E{E{x:0,name:"n"+str(1)}} arena{up(w)} println(w[0].name)}\n' > "$T/sc1"; run "$T/sc1" "update of old values (clean)"
