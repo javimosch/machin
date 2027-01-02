@@ -6,7 +6,7 @@ package main
 // (codegen swaps a fresh arena in, runs the body, then frees the whole chain). That is sound
 // ONLY if nothing allocated inside the block is still reachable afterwards — otherwise the
 // surviving reference dangles into freed memory. Until now that "nothing escapes" contract was
-// the machine-author's word (see the ArenaStmt doc comment); this proves it.
+// the machine-author's word (see the ArenaStmt doc comment); this checks part of it.
 //
 // The analysis is conservative where it looks, and advisory: a location it cannot prove safe is
 // reported as ARENA001 (phase "arena"), naming the escaping assignment. A clean result is not a
@@ -58,7 +58,8 @@ func arenaHeapKind(c *Checker, slot int, narrow bool) bool {
 		return true
 	case KStruct:
 		if narrow {
-			return typeSharesHeap(c, c.sname[c.find(slot)], 0) || arenaTypeHasChan(c, slot, 0)
+			t := arenaStructTraits(c, c.sname[c.find(slot)])
+			return t.shares || t.isChan
 		}
 		// a string or bytes field is a pointer into the arena just as a slice is
 		copied, bare := asHolds(c, slot, 0)
@@ -93,13 +94,7 @@ func arenaTypeHasChan(c *Checker, slot int, depth int) bool {
 			return arenaTypeHasChan(c, c.mval[r], depth+1)
 		}
 	case KStruct:
-		if td := c.structs[c.sname[r]]; td != nil {
-			for _, f := range td.Fields {
-				if fs, err := c.typeSlot(f.Type); err == nil && arenaTypeHasChan(c, fs, depth+1) {
-					return true
-				}
-			}
-		}
+		return arenaStructTraits(c, c.sname[r]).isChan
 	}
 	return false
 }

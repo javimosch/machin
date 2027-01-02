@@ -137,6 +137,8 @@ type Checker struct {
 	globalSlot   map[string]int                     // package-global name -> type slot
 	globalOrder  []string                           // package globals in declaration order
 
+	arenaTraits map[string]arenaTraits // struct name -> what its type reaches (arena_types.go)
+
 	// diagnostic provenance (issue #551): tracks which slots a `:=` actually
 	// redeclared, so a mismatch error only appends the "does not shadow" hint
 	// when a redeclaration is genuinely involved, instead of on every local.

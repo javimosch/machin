@@ -21,8 +21,11 @@ package main
 //
 // Each function gets a summary of what it stores where, computed to a fixpoint
 // over the call graph; a block is then checked against the summaries of what it
-// calls. Like the rest of ARENA001 it is advisory. It does not follow goroutines
-// (their stores use their own arena) or closures kept in globals.
+// calls. Like the rest of ARENA001 it is advisory and incomplete: no finding does
+// not show a block is safe. Known misses: goroutines (their stores use their own
+// arena), closures kept in globals, closures put in a slice by a literal or
+// append and called later, and call chains long enough to outrun the fixpoint
+// limit below.
 
 import (
 	"sort"
@@ -138,17 +141,10 @@ func asHolds(c *Checker, slot, depth int) (copied, bare bool) {
 		}
 		return true, bare
 	case KStruct:
-		if td := c.structs[c.sname[r]]; td != nil {
-			for _, f := range td.Fields {
-				if fs, err := c.typeSlot(f.Type); err == nil {
-					cp, br := asHolds(c, fs, depth+1)
-					copied = copied || cp
-					bare = bare || br
-				}
-			}
-		}
+		t := arenaStructTraits(c, c.sname[r])
+		return t.copied, t.bare
 	}
-	return copied, bare
+	return false, false
 }
 
 func (w *asFrame) slotOf(e Expr) (int, bool) {
@@ -827,8 +823,11 @@ func detectArenaStores(prog *Program, c *Checker, reported []arenaFinding) []are
 		if f == nil {
 			continue
 		}
+		var fw *asFrame // the whole function, walked once for all its blocks
 		arenaFindEach(f.Body, func(a *ArenaStmt) {
-			fw, _ := p.frame(inst, f)
+			if fw == nil {
+				fw, _ = p.frame(inst, f)
+			}
 			bw := &asFrame{p: p, inst: inst, f: f, vars: map[string]asSet{}, closures: fw.closures, ids: fw.ids,
 				inner: arenaInnerDeclared(a.Body), seed: fw.vars}
 			emit := func(detail, root string) {

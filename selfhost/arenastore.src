@@ -54,34 +54,78 @@ func as_pure_local(s) (b) {
     }
 }
 
-// ---- which types point into an arena ----
-// (copied on a channel hand-off, passed across as a bare pointer)
-func as_type_holds(tn, depth) (copied, bare) {
-    copied = 0
-    bare = 0
-    if depth > 8 { return copied, bare }
-    if tn == "string" || tn == "bytes" { copied = 1  return copied, bare }
-    if tn == "func" || has_prefix(tn, "func(") || has_prefix(tn, "chan ") { bare = 1  return copied, bare }
-    if has_prefix(tn, "[]") {
-        _, bare = as_type_holds(substr(tn, 2, len(tn)), depth + 1)
-        copied = 1
-        return copied, bare
-    }
-    if has_prefix(tn, "map[") {
-        _, vt := split_map_type(tn)
-        _, bare = as_type_holds(vt, depth + 1)
-        copied = 1
-        return copied, bare
-    }
-    di := struct_def_idx(tn)
-    if di >= 0 {
-        d := g_structdefs[di]
-        for _, ft := range d.ftypes {
-            c, b := as_type_holds(ft, depth + 1)
-            if c == 1 { copied = 1 }
-            if b == 1 { bare = 1 }
+// ---- what a declared type can reach ----
+// A type graph is walked once per struct name, never once per path (see
+// arena_types.go). Bits: 1 copied on a hand-off (strings, bytes, slices or maps
+// through struct fields only), 2 a slice or map through fields only, 4 a channel
+// or closure through fields, elements or map values, 8 a channel through any edge.
+var g_as_traits = make(map[string]int)      // struct name -> bits
+
+func as_traits(name) (bits) {
+    if has(g_as_traits, name) { bits = g_as_traits[name]  return bits }
+    copied := 0
+    shares := 0
+    bare := 0
+    ischan := 0
+    seen := make(map[string]int)
+    tns := []string{}
+    directs := []int{}
+    vals := []int{}
+    tns = append(tns, name)
+    directs = append(directs, 1)
+    vals = append(vals, 1)
+    at := 0
+    for at < len(tns) {
+        tn := tns[at]
+        direct := directs[at]
+        val := vals[at]
+        at = at + 1
+        key := str(direct) + str(val) + tn
+        if has(seen, key) { continue }
+        seen[key] = 1
+        if tn == "string" || tn == "bytes" {
+            if direct == 1 { copied = 1 }
+            continue
+        }
+        if tn == "func" || has_prefix(tn, "func(") {
+            if val == 1 { bare = 1 }
+            continue
+        }
+        if has_prefix(tn, "chan ") {
+            if val == 1 { bare = 1 }
+            ischan = 1
+            continue
+        }
+        if has_prefix(tn, "[]") {
+            if direct == 1 { copied = 1  shares = 1 }
+            tns = append(tns, substr(tn, 2, len(tn)))
+            directs = append(directs, 0)
+            vals = append(vals, val)
+            continue
+        }
+        if has_prefix(tn, "map[") {
+            if direct == 1 { copied = 1  shares = 1 }
+            kt, vt := split_map_type(tn)
+            tns = append(tns, kt)
+            directs = append(directs, 0)
+            vals = append(vals, 0)
+            tns = append(tns, vt)
+            directs = append(directs, 0)
+            vals = append(vals, val)
+            continue
+        }
+        di := struct_def_idx(tn)
+        if di >= 0 {
+            d := g_structdefs[di]
+            for _, ft := range d.ftypes {
+                tns = append(tns, ft)
+                directs = append(directs, direct)
+                vals = append(vals, val)
+            }
         }
     }
+    bits = copied + shares * 2 + bare * 4 + ischan * 8
+    g_as_traits[name] = bits
 }
 func as_slot_holds(slot, depth) (copied, bare) {
     copied = 0
@@ -101,7 +145,11 @@ func as_slot_holds(slot, depth) (copied, bare) {
         copied = 1
         return copied, bare
     }
-    if k == 8 { copied, bare = as_type_holds(g_sname[r], depth) }
+    if k == 8 {
+        t := as_traits(g_sname[r])
+        copied = t % 2
+        bare = (t / 4) % 2
+    }
 }
 
 // ---- names ----
@@ -630,9 +678,16 @@ func as_frame(iid, fn) {
         if g_af_changed == 0 { it = 30 } else { it = it + 1 }
     }
 }
+// the whole-function walk, done once for all the blocks of one instance
+var g_as_seed = make(map[string][]string)
+var g_as_seed_iid = -1
 func as_check_block(iid, fn, block) {
-    as_frame(iid, fn)
-    seed := g_af_vars
+    if g_as_seed_iid != iid {
+        as_frame(iid, fn)
+        g_as_seed = g_af_vars
+        g_as_seed_iid = iid
+    }
+    seed := g_as_seed
     as_enter(iid, fn)
     g_af_vars = make(map[string][]string)
     g_af_seed = seed

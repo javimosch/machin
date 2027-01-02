@@ -2,9 +2,9 @@
 // port of arena_check.go + arena_prov.go, byte-diffed against `machin arenatest --program`.
 //
 // An `arena { }` block reclaims everything allocated inside it in bulk when it ends. That is
-// sound ONLY if nothing allocated inside outlives the block. This proves it: SOUND and
-// conservative (a clean result is a real guarantee — memory safety with no borrow checker,
-// all inferred). ARENA001 = an arena-allocated value assigned to a location that outlives the
+// sound ONLY if nothing allocated inside outlives the block. This checks part of that:
+// it is advisory and incomplete, so no finding does not show the block is safe (see
+// arena_store.go). ARENA001 = an arena-allocated value assigned to a location that outlives the
 // block (dangles after reclamation). ARENA002 = ANY `return` inside an arena block (the
 // generated code returns before the block's cleanup, leaking + leaving the arena pointer
 // dangling into the freed frame). Advisory warnings; never fail the build.
@@ -67,48 +67,6 @@ func arena_place_root(idx) (root, ok) {
 }
 
 // ---- heap-kind gate ----
-// arena_type_heap: port of typeSharesHeap — a type shares heap iff it is (or nests, via struct
-// fields) a slice or map. A plain string/bytes field does NOT count (matches the Go oracle).
-func arena_type_heap(tname, depth) (b) {
-    b = 0
-    if depth > 8 { return b }
-    if has_prefix(tname, "[]") { b = 1  return b }
-    if has_prefix(tname, "map[") { b = 1  return b }
-    di := struct_def_idx(tname)
-    if di >= 0 {
-        d := g_structdefs[di]
-        i := 0
-        for i < len(d.ftypes) {
-            if arena_type_heap(d.ftypes[i], depth + 1) == 1 { b = 1  return b }
-            i = i + 1
-        }
-    }
-}
-// arena_type_chan: port of arenaTypeHasChan — a type carries a channel pointer iff it is
-// (or nests, via struct fields / slice elems / map key+val) a chan. Channels are the one heap
-// kind a channel send or go-argument does NOT deep-copy (a bare mfl_chan*), so an
-// arena-allocated channel crossing either boundary dangles when the block is reclaimed (#740).
-func arena_type_chan(tname, depth) (b) {
-    b = 0
-    if depth > 8 { return b }
-    if has_prefix(tname, "chan ") { b = 1  return b }
-    if has_prefix(tname, "[]") { b = arena_type_chan(substr(tname, 2, len(tname)), depth + 1)  return b }
-    if has_prefix(tname, "map[") {
-        kt, vt := split_map_type(tname)
-        if arena_type_chan(kt, depth + 1) == 1 { b = 1  return b }
-        b = arena_type_chan(vt, depth + 1)
-        return b
-    }
-    di := struct_def_idx(tname)
-    if di >= 0 {
-        d := g_structdefs[di]
-        i := 0
-        for i < len(d.ftypes) {
-            if arena_type_chan(d.ftypes[i], depth + 1) == 1 { b = 1  return b }
-            i = i + 1
-        }
-    }
-}
 // arena_slot_chan: slot-based arenaTypeHasChan — does this slot's type carry a chan?
 func arena_slot_chan(slot, depth) (b) {
     b = 0
@@ -122,7 +80,7 @@ func arena_slot_chan(slot, depth) (b) {
         if g_mval[r] >= 0 { b = arena_slot_chan(g_mval[r], depth + 1) }
         return b
     }
-    if k == 8 { b = arena_type_chan(g_sname[r], 0) }
+    if k == 8 { b = as_traits(g_sname[r]) / 8 }
 }
 // g_ar_narrow is set while judging a value stored into a global the runtime copies
 // into: a struct of strings, make() and a receive do not count there.
@@ -154,7 +112,11 @@ func arena_heap_slot(slot) (b) {
     if k == 10 { b = 1  return b }
     if k == 9 { b = 1  return b }   // chan (#740)
     if k == 11 { b = 1  return b }
-    if k == 8 && g_ar_narrow == 1 { b = arena_type_heap(g_sname[r], 0)  if b == 0 { b = arena_type_chan(g_sname[r], 0) }  return b }
+    if k == 8 && g_ar_narrow == 1 {
+        t := as_traits(g_sname[r])
+        if (t / 2) % 2 == 1 || t / 8 == 1 { b = 1 }
+        return b
+    }
     if k == 8 {
         c, br := as_slot_holds(slot, 0)
         if c == 1 || br == 1 { b = 1 }

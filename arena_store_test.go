@@ -1,8 +1,10 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // arena_store_test.go — ARENA001 for stores that happen away from the block's
@@ -298,5 +300,110 @@ println(x[0]) }`},
 		if fs := arena001(t, tc.src); len(fs) != 0 {
 			t.Errorf("%s: correct program, got %+v", tc.name, fs)
 		}
+	}
+}
+
+// recursiveStruct is `type N struct` with n slice-of-itself fields and a string.
+func recursiveStruct(n int) (decl, lit string) {
+	decl, lit = "type N struct {\n", "N{"
+	for i := 0; i < n; i++ {
+		decl += fmt.Sprintf("f%d []N\n", i)
+		lit += fmt.Sprintf("f%d: []N{}, ", i)
+	}
+	return decl + "s string\n}\n", lit + `s: "a" + str(1)}`
+}
+
+// A type walk that revisits a struct once per path costs fields^depth: ten slice
+// fields of the struct itself used to exhaust memory.
+func TestArenaRecursiveStructTypesAreLinear(t *testing.T) {
+	decl, lit := recursiveStruct(40)
+	src := decl + `func main() { w := []N{}
+arena { x := []N{}
+y := ` + lit + `
+x = append(x, y)
+println(x[0].s) }
+println(str(len(w))) }`
+	within(t, 5*time.Second, func() {
+		if fs := arena001(t, src); len(fs) != 0 {
+			t.Errorf("block-local values, got %+v", fs)
+		}
+	})
+
+	// the same shape sent on a channel walks the type looking for a channel
+	send := decl + `func main() { c := make(chan N)
+arena { y := ` + lit + `
+c <- y }
+x := <-c
+println(x.s) }`
+	within(t, 5*time.Second, func() {
+		if fs := arena001(t, send); len(fs) != 0 {
+			t.Errorf("a copied struct send, got %+v", fs)
+		}
+	})
+}
+
+// A chain of by-value structs, each holding the next one many times.
+func TestArenaSharedStructTypesAreLinear(t *testing.T) {
+	src := ""
+	const n, width = 12, 12
+	for i := 0; i < n; i++ {
+		src += fmt.Sprintf("type S%d struct {\n", i)
+		for j := 0; j < width; j++ {
+			src += fmt.Sprintf("f%d S%d\n", j, i+1)
+		}
+		src += "}\n"
+	}
+	src += fmt.Sprintf("type S%d struct {\nn int\n}\n", n)
+	src += `var g = []S0{}
+func put(w, v) { w[0] = v }
+func main() { arena { v := S0{}
+w := []S0{v}
+put(w, v)
+g = w } }`
+	within(t, 5*time.Second, func() { arena001(t, src) })
+}
+
+// A channel buried under more levels than the old depth limit is still found.
+func TestArenaDeepStructChannelIsReported(t *testing.T) {
+	src := ""
+	for i := 0; i < 20; i++ {
+		src += fmt.Sprintf("type D%d struct {\nnext []D%d\n}\n", i, i+1)
+	}
+	src += `type D20 struct {
+c chan int
+}
+func main() { c := make(chan D0)
+arena { y := D0{next: []D1{}}
+c <- y }
+x := <-c
+println(str(len(x.next))) }`
+	if fs := arena001(t, src); len(fs) == 0 {
+		t.Errorf("want a finding for a struct that can carry a channel")
+	}
+}
+
+// One function walk per function, not one per arena block.
+func TestArenaManyBlocksCheckTime(t *testing.T) {
+	src := `func set(w, i) { w[0] = "e" + str(i) }
+func main() { w := []string{"a"}
+n := 0
+`
+	for i := 0; i < 2000; i++ {
+		src += fmt.Sprintf("x%d := \"v\" + str(n)\nn = n + len(x%d)\narena { set(w, n) }\n", i, i)
+	}
+	src += "println(w[0]) }"
+	within(t, 8*time.Second, func() {
+		if fs := arena001(t, src); len(fs) != 1 {
+			t.Errorf("want one finding, got %d", len(fs))
+		}
+	})
+}
+
+func within(t *testing.T, limit time.Duration, f func()) {
+	t.Helper()
+	start := time.Now()
+	f()
+	if d := time.Since(start); d > limit {
+		t.Errorf("check took %v, limit %v", d, limit)
 	}
 }

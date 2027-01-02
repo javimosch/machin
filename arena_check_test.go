@@ -162,8 +162,8 @@ func TestArenaEscapeStructField(t *testing.T) {
 	}
 }
 
-// TestArenaClean: legitimate arena patterns must not fire (no false positives — a clean result
-// is the memory-safety proof, so over-reporting would break real programs).
+// TestArenaClean: legitimate arena patterns must not fire (no false positives, since
+// over-reporting would bury the real warnings).
 func TestArenaClean(t *testing.T) {
 	cases := []struct {
 		name  string
