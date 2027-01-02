@@ -76,6 +76,8 @@ printf 'func main(){c:=make(chan func) arena{s:="c"+str(1) c<-func(){println(s)}
 printf 'func t(d){c:=make(chan int) d<-c}\nfunc main(){d:=make(chan chan int) arena{t(d)} x:=<-d close(x)}\n' > "$T/st11"; run "$T/st11" "channel sent by a callee (ARENA001)"
 printf 'func feed(c){c<-"x"}\nfunc main(){c:=make(chan string) go feed(c) s:="" arena{s=<-c} println(s)}\n' > "$T/st12"; run "$T/st12" "receive into an outer variable (ARENA001)"
 printf 'var g=[]string{"a"}\nfunc s(w,i){w[0]="e"+str(i)}\nfunc main(){arena{s(g,1)} println(g[0])}\n' > "$T/st13"; run "$T/st13" "global passed as a parameter (ARENA001)"
+printf 'type E struct{name string}\nvar g=E{name:"a"}\nfunc s(){g=E{name:"c"+str(1)}}\nfunc main(){arena{g=E{name:"b"+str(1)} s()} println(g.name)}\n' > "$T/sc4"; run "$T/sc4" "struct of strings into a global (clean)"
+printf 'var g=[]int{}\nfunc main(){arena{g=make([]int,2)} println(str(len(g)))}\n' > "$T/sc5"; run "$T/sc5" "make into a global (clean)"
 printf 'func up(w){e:=w[0] e.x=e.x+1 w[0]=e}\ntype E struct{x int  name string}\nfunc main(){w:=[]E{E{x:0,name:"n"+str(1)}} arena{up(w)} println(w[0].name)}\n' > "$T/sc1"; run "$T/sc1" "update of old values (clean)"
 printf 'func fill(o,n){o[0]="f"+str(n)}\nfunc main(){t:=0 arena{x:=[]string{""} fill(x,1) t=t+len(x[0])} println(str(t))}\n' > "$T/sc2"; run "$T/sc2" "callee fills a block local (clean)"
 printf 'func t(c,s){c<-func(){println(s)}}\nfunc main(){c:=make(chan func) s:="o"+str(1) arena{t(c,s)} f:=<-c f()}\n' > "$T/sc3"; run "$T/sc3" "closure over an old value sent (clean)"

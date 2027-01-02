@@ -101,6 +101,20 @@ type asFrame struct {
 	report   func(detail, root string)
 }
 
+// arenaCopiedGlobal reports whether the runtime copies whatever is stored
+// straight into global name: everything but channels and closures.
+func arenaCopiedGlobal(c *Checker, inst, name string) bool {
+	slot, ok := c.globalSlot[name]
+	if !ok {
+		return false
+	}
+	if _, shadowed := c.vars[inst][name]; shadowed {
+		return false
+	}
+	_, bare := asHolds(c, slot, 0)
+	return !bare
+}
+
 // asHolds reports whether a value of this slot holds memory that is copied on a
 // channel hand-off (copied) or passed across as a bare pointer (bare).
 func asHolds(c *Checker, slot, depth int) (copied, bare bool) {

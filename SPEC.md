@@ -655,7 +655,7 @@ id(42); id("hi"); id(3.14)   // → three native functions
   something that outlives the block, stores through a second name for an outer
   slice or map, and sends of a closure (or, in a called function, a channel)
   made in the block. It is advisory and not complete: it does not follow
-  closures kept in globals, or a closure passed more than one call down.
+  closures kept in globals.
 - The **`arena_reset()`** builtin frees the current goroutine's value-arena chain
   in place, without ending the goroutine. It is the escape hatch for a
   long-running *single-actor* server that cannot run each request in its own

@@ -49,11 +49,17 @@ func (af arenaFinding) toDiagnostic() Diagnostic {
 // because a closure value can hold arena memory through a captured variable (see the
 // *MakeClosure case in carriesArena): its captures are read at the make site (inside the block)
 // and stored in the closure's block-outliving environment.
-func arenaHeapKind(c *Checker, slot int) bool {
+//
+// narrow leaves out a struct whose only pointers are strings or bytes. It is used
+// for a global the runtime copies into, where this warning did not fire before.
+func arenaHeapKind(c *Checker, slot int, narrow bool) bool {
 	switch c.kindOf(slot) {
 	case KString, KSlice, KBytes, KMap, KFunc, KChan:
 		return true
 	case KStruct:
+		if narrow {
+			return typeSharesHeap(c, c.sname[c.find(slot)], 0) || arenaTypeHasChan(c, slot, 0)
+		}
 		// a string or bytes field is a pointer into the arena just as a slice is
 		copied, bare := asHolds(c, slot, 0)
 		return copied || bare
@@ -198,10 +204,12 @@ func detectArenaEscapes(prog *Program, c *Checker) []arenaFinding {
 				}
 			}
 
+			// narrow is set while judging a value stored into a copied global
+			narrow := false
 			var carriesArena func(e Expr) bool
 			carriesArena = func(e Expr) bool {
 				// result-kind gate: only a heap-carrying result can hold arena memory
-				if slot, ok := c.nodeSlot[inst][e]; ok && !arenaHeapKind(c, slot) {
+				if slot, ok := c.nodeSlot[inst][e]; ok && !arenaHeapKind(c, slot, narrow) {
 					return false
 				}
 				switch t := e.(type) {
@@ -238,9 +246,12 @@ func detectArenaEscapes(prog *Program, c *Checker) []arenaFinding {
 				case *MakeChan:
 					return true // inside an arena block the header is arena-allocated (#740)
 				case *MakeSlice, *MakeMap:
-					return true
+					return !narrow
 				case *Recv:
 					// the receiver gets its own copy, except of a channel or closure
+					if narrow {
+						return false
+					}
 					if slot, ok := c.nodeSlot[inst][e]; ok {
 						copied, _ := asHolds(c, slot, 0)
 						return copied
@@ -331,6 +342,13 @@ func detectArenaEscapes(prog *Program, c *Checker) []arenaFinding {
 				seen[key] = true
 				out = append(out, arenaFinding{Decl: f.Name, Code: code, Detail: detail})
 			}
+			// into judges a value stored into name or something inside it
+			into := func(name string, v Expr) bool {
+				narrow = !inner[name] && arenaCopiedGlobal(c, inst, name)
+				tv := carriesArena(v)
+				narrow = false
+				return tv
+			}
 			var scan func(body []Stmt)
 			scan = func(body []Stmt) {
 				for _, s := range body {
@@ -341,7 +359,7 @@ func detectArenaEscapes(prog *Program, c *Checker) []arenaFinding {
 						} else {
 							delete(closureCaps, st.Name)
 						}
-						tv := carriesArena(st.Val)
+						tv := into(st.Name, st.Val)
 						if inner[st.Name] {
 							setPlace(st.Name, tv) // propagate within the block
 						} else if tv {
@@ -360,7 +378,7 @@ func detectArenaEscapes(prog *Program, c *Checker) []arenaFinding {
 							} else {
 								delete(closureCaps, n)
 							}
-							tv := v != nil && carriesArena(v)
+							tv := v != nil && into(n, v)
 							if inner[n] {
 								setPlace(n, tv)
 							} else if tv {
@@ -391,7 +409,7 @@ func detectArenaEscapes(prog *Program, c *Checker) []arenaFinding {
 								if p, ok2 := arenaPlaceString(st.Target); ok2 {
 									setPlace(p, carriesArena(st.Val))
 								}
-							} else if carriesArena(st.Val) {
+							} else if into(r, st.Val) {
 								flag("ARENA001", "`"+r+"` outlives this arena block but is stored an element allocated inside it — it dangles after the block's memory is reclaimed")
 							}
 						}
@@ -401,7 +419,7 @@ func detectArenaEscapes(prog *Program, c *Checker) []arenaFinding {
 								if p, ok2 := arenaPlaceString(st.Target); ok2 {
 									setPlace(p, carriesArena(st.Val))
 								}
-							} else if carriesArena(st.Val) {
+							} else if into(r, st.Val) {
 								flag("ARENA001", "`"+r+"` outlives this arena block but is stored a field allocated inside it — it dangles after the block's memory is reclaimed")
 							}
 						}

@@ -120,6 +120,12 @@ func main() { h := []H{H{run: func() { println("a") }}}
 arena { set(h, 1) }
 f := h[0].run
 f() }`, "`h` outlives"},
+		{"global_struct_holding_closure", `type E struct { run func }
+var g = []E{}
+func main() { arena { s := "x" + str(1)
+g = []E{E{run: func() { println(s) }}} }
+f := g[0].run
+f() }`, "`g` outlives"},
 		{"recv_into_outer", `func feed(c) { c <- "x" }
 func main() { c := make(chan string)
 go feed(c)
@@ -207,6 +213,21 @@ func set(s) { g[0] = "e" + s
 h = s }
 func main() { arena { set("a" + str(1)) }
 println(g[0] + h) }`},
+		{"global_struct_of_strings", `type E struct { name string }
+var g = E{name: "a"}
+var h = E{name: "a"}
+func set() { h = E{name: "c" + str(1)} }
+func main() { arena { g = E{name: "b" + str(1)}
+set() }
+println(g.name + h.name) }`},
+		{"global_made_or_received", `var g = []int{}
+var h = ""
+func feed(c) { c <- "x" }
+func main() { c := make(chan string)
+go feed(c)
+arena { g = make([]int, 2)
+h = <-c }
+println(h + str(len(g))) }`},
 		{"scalars_only", `type E struct { x int
 name string }
 func step(w, m, s) { w[0].x = w[0].x + len("a" + s)
