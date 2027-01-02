@@ -651,6 +651,11 @@ id(42); id("hi"); id(3.14)   // → three native functions
   the escape analysis treats handing a channel to `go`, a channel send, a
   `select` send, or an outer variable as an ARENA001 escape, since a chan
   crosses those boundaries as a bare pointer rather than a deep copy.
+  The warning also follows stores made by a called function or a closure into
+  something that outlives the block, stores through a second name for an outer
+  slice or map, and sends of a closure (or, in a called function, a channel)
+  made in the block. It is advisory and incomplete (for example it does not follow
+  closures kept in globals), so no warning does not show that a block is safe.
 - The **`arena_reset()`** builtin frees the current goroutine's value-arena chain
   in place, without ending the goroutine. It is the escape hatch for a
   long-running *single-actor* server that cannot run each request in its own

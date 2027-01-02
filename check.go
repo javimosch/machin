@@ -209,8 +209,8 @@ func analyzeSourceSpan(combined string, srcNames []string, files []DiagFile, all
 				}
 
 				// arena phase: a value allocated inside an `arena { }` block that escapes to a
-				// location outliving the block (so it dangles after bulk reclamation). Sound +
-				// conservative — a clean result proves the block's reclamation is safe. Advisory.
+				// location outliving the block (so it dangles after bulk reclamation). Advisory
+				// and incomplete: no finding does not show the block is safe (arena_store.go).
 				for _, af := range detectArenaEscapes(prog, c) {
 					d := af.toDiagnostic()
 					d.Line = declLine[af.Decl]

@@ -46,7 +46,7 @@ func computeRetProv(prog *Program, c *Checker) map[string]*provSummary {
 			var prov func(e Expr) (bool, map[int]bool)
 			prov = func(e Expr) (bool, map[int]bool) {
 				// a scalar result carries no heap, so it can neither be fresh nor pass a value through
-				if slot, ok := c.nodeSlot[inst][e]; ok && !arenaHeapKind(c, slot) {
+				if slot, ok := c.nodeSlot[inst][e]; ok && !arenaHeapKind(c, slot, false) {
 					return false, nil
 				}
 				switch t := e.(type) {
@@ -61,6 +61,14 @@ func computeRetProv(prog *Program, c *Checker) map[string]*provSummary {
 					return true, nil
 				case *MakeChan:
 					return true, nil // inside an arena block the channel header is arena-allocated (#740)
+				case *MakeSlice, *MakeMap:
+					return true, nil
+				case *Recv:
+					if slot, ok := c.nodeSlot[inst][e]; ok {
+						copied, _ := asHolds(c, slot, 0)
+						return copied, nil
+					}
+					return false, nil
 				case *Unary:
 					return prov(t.X)
 				case *Index:
@@ -268,7 +276,10 @@ func computeGlobalWrites(prog *Program, c *Checker, retProv map[string]*provSumm
 					case *AssignStmt:
 						if _, isGlobal := c.globalSlot[st.Name]; isGlobal {
 							if _, shadowed := c.vars[inst][st.Name]; !shadowed {
-								if fresh(st.Val) && !writes[f.Name][st.Name] {
+								fr.narrow = arenaCopiedGlobal(c, inst, st.Name)
+								isFresh := fresh(st.Val)
+								fr.narrow = false
+								if isFresh && !writes[f.Name][st.Name] {
 									writes[f.Name][st.Name] = true
 									changed = true
 								}
@@ -339,10 +350,11 @@ type arenaFreshness struct {
 	retProv    map[string]*provSummary
 	isParam    map[string]bool
 	localFresh map[string]bool
+	narrow     bool // judging a store into a copied global, see arenaHeapKind
 }
 
 func (a *arenaFreshness) of(e Expr) bool {
-	if slot, ok := a.c.nodeSlot[a.inst][e]; ok && !arenaHeapKind(a.c, slot) {
+	if slot, ok := a.c.nodeSlot[a.inst][e]; ok && !arenaHeapKind(a.c, slot, a.narrow) {
 		return false
 	}
 	switch t := e.(type) {
@@ -360,6 +372,17 @@ func (a *arenaFreshness) of(e Expr) bool {
 		return true
 	case *MakeChan:
 		return true // inside an arena block the channel header is arena-allocated (#740)
+	case *MakeSlice, *MakeMap:
+		return !a.narrow
+	case *Recv:
+		if a.narrow {
+			return false
+		}
+		if slot, ok := a.c.nodeSlot[a.inst][e]; ok {
+			copied, _ := asHolds(a.c, slot, 0)
+			return copied
+		}
+		return false
 	case *Unary:
 		return a.of(t.X)
 	case *Index:

@@ -2,9 +2,9 @@
 // port of arena_check.go + arena_prov.go, byte-diffed against `machin arenatest --program`.
 //
 // An `arena { }` block reclaims everything allocated inside it in bulk when it ends. That is
-// sound ONLY if nothing allocated inside outlives the block. This proves it: SOUND and
-// conservative (a clean result is a real guarantee — memory safety with no borrow checker,
-// all inferred). ARENA001 = an arena-allocated value assigned to a location that outlives the
+// sound ONLY if nothing allocated inside outlives the block. This checks part of that:
+// it is advisory and incomplete, so no finding does not show the block is safe (see
+// arena_store.go). ARENA001 = an arena-allocated value assigned to a location that outlives the
 // block (dangles after reclamation). ARENA002 = ANY `return` inside an arena block (the
 // generated code returns before the block's cleanup, leaking + leaving the arena pointer
 // dangling into the freed frame). Advisory warnings; never fail the build.
@@ -67,48 +67,6 @@ func arena_place_root(idx) (root, ok) {
 }
 
 // ---- heap-kind gate ----
-// arena_type_heap: port of typeSharesHeap — a type shares heap iff it is (or nests, via struct
-// fields) a slice or map. A plain string/bytes field does NOT count (matches the Go oracle).
-func arena_type_heap(tname, depth) (b) {
-    b = 0
-    if depth > 8 { return b }
-    if has_prefix(tname, "[]") { b = 1  return b }
-    if has_prefix(tname, "map[") { b = 1  return b }
-    di := struct_def_idx(tname)
-    if di >= 0 {
-        d := g_structdefs[di]
-        i := 0
-        for i < len(d.ftypes) {
-            if arena_type_heap(d.ftypes[i], depth + 1) == 1 { b = 1  return b }
-            i = i + 1
-        }
-    }
-}
-// arena_type_chan: port of arenaTypeHasChan — a type carries a channel pointer iff it is
-// (or nests, via struct fields / slice elems / map key+val) a chan. Channels are the one heap
-// kind a channel send or go-argument does NOT deep-copy (a bare mfl_chan*), so an
-// arena-allocated channel crossing either boundary dangles when the block is reclaimed (#740).
-func arena_type_chan(tname, depth) (b) {
-    b = 0
-    if depth > 8 { return b }
-    if has_prefix(tname, "chan ") { b = 1  return b }
-    if has_prefix(tname, "[]") { b = arena_type_chan(substr(tname, 2, len(tname)), depth + 1)  return b }
-    if has_prefix(tname, "map[") {
-        kt, vt := split_map_type(tname)
-        if arena_type_chan(kt, depth + 1) == 1 { b = 1  return b }
-        b = arena_type_chan(vt, depth + 1)
-        return b
-    }
-    di := struct_def_idx(tname)
-    if di >= 0 {
-        d := g_structdefs[di]
-        i := 0
-        for i < len(d.ftypes) {
-            if arena_type_chan(d.ftypes[i], depth + 1) == 1 { b = 1  return b }
-            i = i + 1
-        }
-    }
-}
 // arena_slot_chan: slot-based arenaTypeHasChan — does this slot's type carry a chan?
 func arena_slot_chan(slot, depth) (b) {
     b = 0
@@ -122,7 +80,26 @@ func arena_slot_chan(slot, depth) (b) {
         if g_mval[r] >= 0 { b = arena_slot_chan(g_mval[r], depth + 1) }
         return b
     }
-    if k == 8 { b = arena_type_chan(g_sname[r], 0) }
+    if k == 8 { b = as_traits(g_sname[r]) / 8 }
+}
+// g_ar_narrow is set while judging a value stored into a global the runtime copies
+// into: a struct of strings, make() and a receive do not count there.
+var g_ar_narrow = 0
+// arena_copied_global: everything but channels and closures is copied on a store.
+func arena_copied_global(iid, name) (b) {
+    b = 0
+    slot, found := global_lookup(name)
+    if found == 0 { return b }
+    _, shadowed := as_var_slot(iid, name)
+    if shadowed == 1 { return b }
+    _, bare := as_slot_holds(slot, 0)
+    if bare == 0 { b = 1 }
+}
+// arena_into: arena_carries for a value stored into `name` or something inside it.
+func arena_into(iid, name, idx) (r) {
+    if arena_sidx(g_inner, name) < 0 { g_ar_narrow = arena_copied_global(iid, name) }
+    r = arena_carries(iid, idx)
+    g_ar_narrow = 0
 }
 // arena_heap_slot: does this slot's kind carry a pointer into an arena?
 func arena_heap_slot(slot) (b) {
@@ -134,7 +111,17 @@ func arena_heap_slot(slot) (b) {
     if k == 12 { b = 1  return b }
     if k == 10 { b = 1  return b }
     if k == 9 { b = 1  return b }   // chan (#740)
-    if k == 8 { b = arena_type_heap(g_sname[r], 0)  if b == 0 { b = arena_type_chan(g_sname[r], 0) }  return b }
+    if k == 11 { b = 1  return b }
+    if k == 8 && g_ar_narrow == 1 {
+        t := as_traits(g_sname[r])
+        if (t / 2) % 2 == 1 || t / 8 == 1 { b = 1 }
+        return b
+    }
+    if k == 8 {
+        c, br := as_slot_holds(slot, 0)
+        if c == 1 || br == 1 { b = 1 }
+        return b
+    }
 }
 
 // ---- interprocedural return-provenance summary ----
@@ -210,7 +197,11 @@ func arena_prov(iid, idx) (fr, ps) {
     }
     if k == K_BIN { fr = 1  return fr, ps }
     if k == K_SLICE { fr = 1  return fr, ps }
-    if k == K_MAKECHAN { fr = 1  return fr, ps }   // arena-allocated inside a block (#740)
+    if k == K_MAKECHAN || k == K_MAKESLICE || k == K_MAKEMAP { fr = 1  return fr, ps }   // arena-allocated inside a block (#740)
+    if k == K_RECV {
+        if slot >= 0 { c, _ := as_slot_holds(slot, 0)  fr = c }
+        return fr, ps
+    }
     if k == K_UNARY { fr, ps = arena_prov(iid, n.a)  return fr, ps }
     if k == K_INDEX { fr, ps = arena_prov(iid, n.a)  return fr, ps }
     if k == K_FIELD { fr, ps = arena_prov(iid, n.a)  return fr, ps }
@@ -358,6 +349,126 @@ func arena_compute_prov() {
     }
 }
 
+// ---- global-write provenance (port of computeGlobalWrites, #539) ----
+var g_gw_fn = []string{}      // (function -> global it may assign fresh heap) pairs
+var g_gw_g = []string{}
+var g_gw_local = []string{}   // locals of the instance being walked holding fresh heap
+var g_gw_changed = 0
+
+// arena_fresh: port of arenaFreshness.of.
+func arena_fresh(iid, idx) (r) {
+    r = 0
+    slot := node_slot_of(iid, idx)
+    if slot >= 0 { if arena_heap_slot(slot) == 0 { return r } }
+    n := nodes[idx]
+    k := n.kind
+    if k == K_ID {
+        if arena_param_index(g_cur_fnroot, n.s) >= 0 { return r }
+        _, isGlobal := global_lookup(n.s)
+        if isGlobal == 1 { return r }
+        if arena_sidx(g_gw_local, n.s) >= 0 { r = 1 }
+        return r
+    }
+    if k == K_BIN || k == K_SLICE || k == K_MAKECHAN { r = 1  return r }
+    if k == K_MAKESLICE || k == K_MAKEMAP { r = 1 - g_ar_narrow  return r }
+    if k == K_RECV {
+        if slot >= 0 && g_ar_narrow == 0 { c, _ := as_slot_holds(slot, 0)  r = c }
+        return r
+    }
+    if k == K_UNARY || k == K_INDEX || k == K_FIELD { r = arena_fresh(iid, n.a)  return r }
+    if k == K_STRUCT {
+        for _, v := range n.kids { if arena_fresh(iid, v) == 1 { r = 1  return r } }
+        return r
+    }
+    if k == K_CALL {
+        callee := n.s
+        if callee == "escape" || callee == "env" || callee == "args" { return r }
+        if arena_ps_known(callee) == 0 { r = 1  return r }
+        if arena_ps_is_fresh(callee) == 1 { r = 1  return r }
+        i := 0
+        for i < len(g_pspass_fn) {
+            if g_pspass_fn[i] == callee {
+                p := g_pspass_p[i]
+                if p < len(n.kids) { if arena_fresh(iid, n.kids[p]) == 1 { r = 1  return r } }
+            }
+            i = i + 1
+        }
+    }
+}
+func arena_gw_add(fn, g) {
+    i := 0
+    for i < len(g_gw_fn) { if g_gw_fn[i] == fn && g_gw_g[i] == g { return }  i = i + 1 }
+    g_gw_fn = append(g_gw_fn, fn)
+    g_gw_g = append(g_gw_g, g)
+    g_gw_changed = 1
+}
+func arena_gw_walk(iid, fn, kids) {
+    for _, s := range kids {
+        n := nodes[s]
+        k := n.kind
+        if k == K_ASSIGN {
+            _, isGlobal := global_lookup(n.s)
+            g_ar_narrow = arena_copied_global(iid, n.s)
+            f := arena_fresh(iid, n.a)
+            g_ar_narrow = 0
+            if isGlobal == 1 {
+                _, shadowed := as_var_slot(iid, n.s)
+                if shadowed == 0 && f == 1 { arena_gw_add(fn, n.s) }
+            } else {
+                had := 0
+                if arena_sidx(g_gw_local, n.s) >= 0 { had = 1 }
+                if f != had {
+                    // appending in place: rebuilding the list on each new local
+                    // costs locals^2 memory
+                    if f == 1 {
+                        g_gw_local = append(g_gw_local, n.s)
+                    } else {
+                        nl := []string{}
+                        for _, x := range g_gw_local { if x != n.s { nl = append(nl, x) } }
+                        g_gw_local = nl
+                    }
+                    g_gw_changed = 1
+                }
+            }
+        }
+        if k == K_EXPRSTMT {
+            cn := nodes[n.a]
+            if cn.kind == K_CALL {
+                i := 0
+                for i < len(g_gw_fn) {
+                    if g_gw_fn[i] == cn.s { arena_gw_add(fn, g_gw_g[i]) }
+                    i = i + 1
+                }
+            }
+        }
+        if k == K_IF { arena_gw_walk(iid, fn, n.kids)  arena_gw_walk(iid, fn, n.kids2) }
+        if k == K_WHILE || k == K_RANGE || k == K_ARENA { arena_gw_walk(iid, fn, n.kids) }
+        if k == K_SELECT {
+            for _, ci := range n.kids { arena_gw_walk(iid, fn, nodes[ci].kids) }
+            arena_gw_walk(iid, fn, n.kids2)
+        }
+    }
+}
+func arena_compute_global_writes() {
+    iter := 0
+    for iter < 40 {
+        g_gw_changed = 0
+        ri := 0
+        for ri < len(g_insts) {
+            ins := g_insts[ri]
+            fr := func_root(ins.src)
+            if fr >= 0 {
+                activate_inst(ri)
+                g_cur_fnroot = fr
+                g_gw_local = []string{}
+                arena_gw_walk(ri, ins.src, nodes[fr].kids)
+            }
+            ri = ri + 1
+        }
+        if g_gw_changed == 0 { iter = 40 } else { iter = iter + 1 }
+    }
+}
+
 // ---- escape detection ----
 var g_af_decl = []string{}
 var g_af_code = []string{}
@@ -441,6 +552,25 @@ func arena_carries(iid, idx) (r) {
     if k == K_BIN { r = 1  return r }
     if k == K_SLICE { r = 1  return r }
     if k == K_MAKECHAN { r = 1  return r }   // arena-allocated inside a block (#740)
+    if k == K_MAKESLICE || k == K_MAKEMAP { r = 1 - g_ar_narrow  return r }
+    if k == K_RECV {
+        // the receiver gets its own copy, except of a channel or closure
+        if slot >= 0 && g_ar_narrow == 0 { c, _ := as_slot_holds(slot, 0)  r = c }
+        return r
+    }
+    if k == K_FUNCLIT {
+        li := 0
+        ins := g_insts[iid]
+        for li < len(ins.litnodes) {
+            if ins.litnodes[li] == idx {
+                lam := g_insts[ins.litinsts[li]]
+                ci := 0
+                for ci < lam.ncap { if arena_place_carries(lam.pnames[ci]) == 1 { r = 1 }  ci = ci + 1 }
+            }
+            li = li + 1
+        }
+        return r
+    }
     if k == K_STRUCT {
         for _, v := range n.kids { if arena_carries(iid, v) == 1 { r = 1  return r } }
         return r
@@ -530,7 +660,7 @@ func arena_scan(iid, decl, kids) {
         n := nodes[s]
         k := n.kind
         if k == K_ASSIGN {
-            tv := arena_carries(iid, n.a)
+            tv := arena_into(iid, n.s, n.a)
             if arena_sidx(g_inner, n.s) >= 0 {
                 arena_set_place(n.s, tv)
             } else {
@@ -542,14 +672,26 @@ func arena_scan(iid, decl, kids) {
                 vidx := -1
                 if len(n.kids) == len(n.names) { vidx = n.kids[ni] } else { if len(n.kids) == 1 { vidx = n.kids[0] } }
                 tv := 0
-                if vidx >= 0 { tv = arena_carries(iid, vidx) }
                 nm := n.names[ni]
+                if vidx >= 0 { tv = arena_into(iid, nm, vidx) }
                 if arena_sidx(g_inner, nm) >= 0 {
                     arena_set_place(nm, tv)
                 } else {
                     if tv == 1 { arena_flag(decl, "ARENA001", "`" + nm + "` outlives this arena block but is assigned a value allocated inside it — it dangles after the block's memory is reclaimed") }
                 }
                 ni = ni + 1
+            }
+        } else { if k == K_EXPRSTMT {
+            cn := nodes[n.a]
+            if cn.kind == K_CALL {
+                i := 0
+                for i < len(g_gw_fn) {
+                    if g_gw_fn[i] == cn.s {
+                        g := g_gw_g[i]
+                        arena_flag(decl, "ARENA001", "`" + g + "` outlives this arena block but `" + cn.s + "()` assigns it a value allocated inside it — it dangles after the block's memory is reclaimed")
+                    }
+                    i = i + 1
+                }
             }
         } else { if k == K_RETURN {
             arena_flag(decl, "ARENA002", "a `return` inside this arena block skips the block's cleanup — the block's memory is leaked and the current-arena pointer is left dangling (later allocations corrupt); move the `return` after the arena block")
@@ -560,7 +702,7 @@ func arena_scan(iid, decl, kids) {
                     px, pok := arena_place_string(n.a)
                     if pok == 1 { arena_set_place(px, arena_carries(iid, n.b)) }
                 } else {
-                    if arena_carries(iid, n.b) == 1 { arena_flag(decl, "ARENA001", "`" + root + "` outlives this arena block but is stored an element allocated inside it — it dangles after the block's memory is reclaimed") }
+                    if arena_into(iid, root, n.b) == 1 { arena_flag(decl, "ARENA001", "`" + root + "` outlives this arena block but is stored an element allocated inside it — it dangles after the block's memory is reclaimed") }
                 }
             }
         } else { if k == K_FLDASSIGN {
@@ -570,7 +712,7 @@ func arena_scan(iid, decl, kids) {
                     px, pok := arena_place_string(n.a)
                     if pok == 1 { arena_set_place(px, arena_carries(iid, n.b)) }
                 } else {
-                    if arena_carries(iid, n.b) == 1 { arena_flag(decl, "ARENA001", "`" + root + "` outlives this arena block but is stored a field allocated inside it — it dangles after the block's memory is reclaimed") }
+                    if arena_into(iid, root, n.b) == 1 { arena_flag(decl, "ARENA001", "`" + root + "` outlives this arena block but is stored a field allocated inside it — it dangles after the block's memory is reclaimed") }
                 }
             }
         } else { if k == K_GO {
@@ -608,7 +750,7 @@ func arena_scan(iid, decl, kids) {
             arena_scan(iid, decl, n.kids)
         } else { if k == K_ARENA {
             arena_scan(iid, decl, n.kids)
-        }}}}}}}}}}}}
+        }}}}}}}}}}}}}
     }
 }
 
@@ -664,6 +806,7 @@ func detect_arena_escapes() {
     }
     if hasArena == 0 { return }
     arena_compute_prov()
+    arena_compute_global_writes()
     ri := 0
     for ri < len(g_insts) {
         ins := g_insts[ri]
@@ -674,6 +817,7 @@ func detect_arena_escapes() {
         arena_find_blocks(ri, ins.src, nodes[fr].kids)
         ri = ri + 1
     }
+    detect_arena_stores()
 }
 
 // arena_dump: findings sorted by (decl, detail), one hex line `decl|code|detail` — the exact
