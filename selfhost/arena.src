@@ -418,10 +418,15 @@ func arena_gw_walk(iid, fn, kids) {
                 had := 0
                 if arena_sidx(g_gw_local, n.s) >= 0 { had = 1 }
                 if f != had {
-                    nl := []string{}
-                    for _, x := range g_gw_local { if x != n.s { nl = append(nl, x) } }
-                    if f == 1 { nl = append(nl, n.s) }
-                    g_gw_local = nl
+                    // appending in place: rebuilding the list on each new local
+                    // costs locals^2 memory
+                    if f == 1 {
+                        g_gw_local = append(g_gw_local, n.s)
+                    } else {
+                        nl := []string{}
+                        for _, x := range g_gw_local { if x != n.s { nl = append(nl, x) } }
+                        g_gw_local = nl
+                    }
                     g_gw_changed = 1
                 }
             }
