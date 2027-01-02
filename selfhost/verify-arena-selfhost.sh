@@ -13,7 +13,7 @@ GOMAXPROCS=4 $N go build -trimpath -o bin/machin . || { echo "go build failed"; 
 $N "$MACHIN" encode selfhost/lex.src selfhost/parse.src selfhost/check.src \
     selfhost/checkgen.src selfhost/cgen.src selfhost/cgbuiltin.src selfhost/alias.src selfhost/cgagg.src \
     selfhost/cgffi.src selfhost/cgprelude.src selfhost/cgprog.src selfhost/compile.src \
-    selfhost/arena.src selfhost/arenamain.src > "$T/sh.mfl" || { echo "encode failed"; exit 1; }
+    selfhost/arena.src selfhost/arenastore.src selfhost/arenamain.src > "$T/sh.mfl" || { echo "encode failed"; exit 1; }
 $N "$MACHIN" build "$T/sh.mfl" -o selfhost/mfl-arena || { echo "build failed"; exit 1; }
 echo "built selfhost/mfl-arena"
 
@@ -61,6 +61,23 @@ printf 'type Pair struct{a []string  b []string}\nfunc f(s1,s2) (r){arena{p:=Pai
 # interprocedural provenance: a pass-through helper must NOT flag; a fresh-allocating one must.
 printf 'func idp(s) (r){r=s}\nfunc f(p) (r){x:="" arena{x=idp(p)} r=x}\nfunc main(){println(f("hi"))}\n' > "$T/i1"; run "$T/i1" "pass-through helper (clean)"
 printf 'func wrap(s) (r){r="["+s+"]"}\nfunc f(p) (r){x:="" arena{x=wrap(p)} r=x}\nfunc main(){println(f("hi"))}\n' > "$T/i2"; run "$T/i2" "fresh-allocating helper (ARENA001)"
+
+# stores the block does not spell out: callees, closures, second names, sends.
+printf 'func s(w,i){w[0]="e"+str(i)}\nfunc main(){w:=[]string{"b"} arena{s(w,1)} println(w[0])}\n' > "$T/st1"; run "$T/st1" "callee stores into a parameter (ARENA001)"
+printf 'func b(m,i){m["k"]="v"+str(i)}\nfunc a(m,i){b(m,i)}\nfunc main(){m:=make(map[string]string) arena{a(m,1)} println(m["k"])}\n' > "$T/st2"; run "$T/st2" "two calls deep into a map (ARENA001)"
+printf 'type E struct{name string}\nfunc main(){w:=[]E{E{name:"b"}} arena{w[0]=E{name:"d"+str(1)}} println(w[0].name)}\n' > "$T/st3"; run "$T/st3" "struct of a string stored (ARENA001)"
+printf 'func main(){g:=[][]string{[]string{"a"}} arena{row:=g[0] row[0]="r"+str(1)} println(g[0][0])}\n' > "$T/st4"; run "$T/st4" "second name for an outer slice (ARENA001)"
+printf 'var g=[]string{"a"}\nfunc s(i){g[0]="e"+str(i)}\nfunc main(){arena{s(1)} println(g[0])}\n' > "$T/st5"; run "$T/st5" "global element through a call (ARENA001)"
+printf 'var g=""\nfunc s(v){g=v}\nfunc main(){arena{s("a"+str(1))} println(g)}\n' > "$T/st6"; run "$T/st6" "fresh argument into a global (ARENA001)"
+printf 'func main(){w:=[]string{"a"} set:=func(i){w[0]="c"+str(i)} arena{set(8)} println(w[0])}\n' > "$T/st7"; run "$T/st7" "closure stores into a capture (ARENA001)"
+printf 'func main(){s:="" set:=func(i){s="c"+str(i) println(s)} arena{set(8)} println(s)}\n' > "$T/st8"; run "$T/st8" "closure rebinds a capture (ARENA001)"
+printf 'func r(f){f()}\nfunc main(){s:="" arena{r(func(){s="h"+str(1) println(s)})} println(s)}\n' > "$T/st9"; run "$T/st9" "closure called by a callee (ARENA001)"
+printf 'func main(){c:=make(chan func) arena{s:="c"+str(1) c<-func(){println(s)}} f:=<-c f()}\n' > "$T/st10"; run "$T/st10" "closure sent (ARENA001)"
+printf 'func t(d){c:=make(chan int) d<-c}\nfunc main(){d:=make(chan chan int) arena{t(d)} x:=<-d close(x)}\n' > "$T/st11"; run "$T/st11" "channel sent by a callee (ARENA001)"
+printf 'func feed(c){c<-"x"}\nfunc main(){c:=make(chan string) go feed(c) s:="" arena{s=<-c} println(s)}\n' > "$T/st12"; run "$T/st12" "receive into an outer variable (ARENA001)"
+printf 'func up(w){e:=w[0] e.x=e.x+1 w[0]=e}\ntype E struct{x int  name string}\nfunc main(){w:=[]E{E{x:0,name:"n"+str(1)}} arena{up(w)} println(w[0].name)}\n' > "$T/sc1"; run "$T/sc1" "update of old values (clean)"
+printf 'func fill(o,n){o[0]="f"+str(n)}\nfunc main(){t:=0 arena{x:=[]string{""} fill(x,1) t=t+len(x[0])} println(str(t))}\n' > "$T/sc2"; run "$T/sc2" "callee fills a block local (clean)"
+printf 'func t(c,s){c<-func(){println(s)}}\nfunc main(){c:=make(chan func) s:="o"+str(1) arena{t(c,s)} f:=<-c f()}\n' > "$T/sc3"; run "$T/sc3" "closure over an old value sent (clean)"
 
 echo
 echo "self-hosted arena oracle-diff: $pass pass, $fail fail"

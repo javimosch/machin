@@ -22,9 +22,9 @@ package main
 // KInt) does not escape even though it consumes an arena string — which keeps the canonical
 // accumulator `total = total + len(s)` clean.
 //
-// v1 scope / honest limits: intraprocedural. A heap-returning call is treated conservatively as
-// a fresh arena allocation (so a pass-through helper that merely returns its argument may
-// over-report — interprocedural provenance is a later slice). Channel sends are NOT escapes: the
+// Scope: this file judges the assignments written in the block itself; arena_store.go adds
+// stores made by callees and closures, through second names, and over channels. Channel sends of
+// plain data are NOT escapes: the
 // runtime deep-copies values crossing a channel (string freeze/thaw + JSON ser/des for
 // aggregates), so the receiver never observes the arena buffer. Struct-field granularity is
 // coarse (a struct built from any tainted field is tainted).
@@ -56,7 +56,9 @@ func arenaHeapKind(c *Checker, slot int) bool {
 	case KString, KSlice, KBytes, KMap, KFunc, KChan:
 		return true
 	case KStruct:
-		return typeSharesHeap(c, c.sname[c.find(slot)], 0) || arenaTypeHasChan(c, slot, 0)
+		// a string or bytes field is a pointer into the arena just as a slice is
+		copied, bare := asHolds(c, slot, 0)
+		return copied || bare
 	}
 	return false
 }
@@ -237,6 +239,15 @@ func detectArenaEscapes(prog *Program, c *Checker) []arenaFinding {
 					return true // mfl_subslice always allocates a fresh copy
 				case *MakeChan:
 					return true // inside an arena block the header is arena-allocated (#740)
+				case *MakeSlice, *MakeMap:
+					return true
+				case *Recv:
+					// the receiver gets its own copy, except of a channel or closure
+					if slot, ok := c.nodeSlot[inst][e]; ok {
+						copied, _ := asHolds(c, slot, 0)
+						return copied
+					}
+					return false
 				case *MakeClosure:
 					// a closure created here dangles if it captures a variable that currently
 					// holds arena memory: the capture is read at this make site (inside the
@@ -442,6 +453,9 @@ func detectArenaEscapes(prog *Program, c *Checker) []arenaFinding {
 			}
 			scan(a.Body)
 		})
+	}
+	if hasArena {
+		out = append(out, detectArenaStores(prog, c, out)...)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Decl != out[j].Decl {

@@ -61,6 +61,14 @@ func computeRetProv(prog *Program, c *Checker) map[string]*provSummary {
 					return true, nil
 				case *MakeChan:
 					return true, nil // inside an arena block the channel header is arena-allocated (#740)
+				case *MakeSlice, *MakeMap:
+					return true, nil
+				case *Recv:
+					if slot, ok := c.nodeSlot[inst][e]; ok {
+						copied, _ := asHolds(c, slot, 0)
+						return copied, nil
+					}
+					return false, nil
 				case *Unary:
 					return prov(t.X)
 				case *Index:
@@ -358,8 +366,14 @@ func (a *arenaFreshness) of(e Expr) bool {
 		return true // heap-kind binary = string concat, allocated here
 	case *SliceLit:
 		return true
-	case *MakeChan:
+	case *MakeChan, *MakeSlice, *MakeMap:
 		return true // inside an arena block the channel header is arena-allocated (#740)
+	case *Recv:
+		if slot, ok := a.c.nodeSlot[a.inst][e]; ok {
+			copied, _ := asHolds(a.c, slot, 0)
+			return copied
+		}
+		return false
 	case *Unary:
 		return a.of(t.X)
 	case *Index:

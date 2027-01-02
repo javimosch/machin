@@ -1,0 +1,694 @@
+// selfhost/arenastore.src — ARENA001 for stores made through callees, closures,
+// second names and channel sends: port of arena_store.go. See that file for the
+// atoms (F, P<i>, G<name>, O<name>, C<n>) and effects (s store, r rebind a
+// capture, d send, c call a passed function).
+
+var g_as_fn = make(map[string]int)          // function name -> summary index
+var g_as_eff = [][]string{}                 // summary -> "op|dst|src"
+var g_as_rets = [][][]string{}              // summary -> per result atoms
+var g_as_size = 0                           // atoms and effects in all summaries
+
+// the frame being walked
+var g_af_iid = 0
+var g_af_fn = ""
+var g_af_vars = make(map[string][]string)
+var g_af_seed = make(map[string][]string)
+var g_af_ncap = 0
+var g_af_params = []string{}
+var g_af_block = 0                          // 1: checking one arena block
+var g_af_report = 0
+var g_af_changed = 0
+var g_af_depth = 0
+var g_af_scoped = 0
+var g_clos_node = []int{}                   // closures of the current function: literal node
+var g_clos_inst = []int{}                   // ... and lambda instance
+var g_known = make(map[string]int)          // "decl\t`name`" arena_scan already reported
+
+func as_has(s, a) (b) {
+    b = 0
+    for _, x := range s { if x == a { b = 1  return b } }
+}
+func as_add(s, a) (out) {
+    out = s
+    if as_has(s, a) == 0 { out = append(out, a) }
+}
+func as_union(s, t) (out) {
+    out = s
+    for _, a := range t { out = as_add(out, a) }
+}
+func as_one(a) (out) {
+    out = []string{}
+    out = append(out, a)
+}
+func as_tag(a) (t) { t = substr(a, 0, 1) }
+func as_rest(a) (t) { t = substr(a, 1, len(a)) }
+func as_fp(s) (out) {
+    out = []string{}
+    for _, a := range s { if a == "F" || as_tag(a) == "P" { out = append(out, a) } }
+}
+func as_pure_local(s) (b) {
+    b = 1
+    for _, a := range s {
+        t := as_tag(a)
+        if t == "P" || t == "G" || t == "O" { b = 0  return b }
+    }
+}
+
+// ---- which types point into an arena ----
+// (copied on a channel hand-off, passed across as a bare pointer)
+func as_type_holds(tn, depth) (copied, bare) {
+    copied = 0
+    bare = 0
+    if depth > 8 { return copied, bare }
+    if tn == "string" || tn == "bytes" { copied = 1  return copied, bare }
+    if tn == "func" || has_prefix(tn, "func(") || has_prefix(tn, "chan ") { bare = 1  return copied, bare }
+    if has_prefix(tn, "[]") {
+        _, bare = as_type_holds(substr(tn, 2, len(tn)), depth + 1)
+        copied = 1
+        return copied, bare
+    }
+    if has_prefix(tn, "map[") {
+        _, vt := split_map_type(tn)
+        _, bare = as_type_holds(vt, depth + 1)
+        copied = 1
+        return copied, bare
+    }
+    di := struct_def_idx(tn)
+    if di >= 0 {
+        d := g_structdefs[di]
+        for _, ft := range d.ftypes {
+            c, b := as_type_holds(ft, depth + 1)
+            if c == 1 { copied = 1 }
+            if b == 1 { bare = 1 }
+        }
+    }
+}
+func as_slot_holds(slot, depth) (copied, bare) {
+    copied = 0
+    bare = 0
+    if depth > 8 { return copied, bare }
+    r := find(slot)
+    k := g_kind[r]
+    if k == 5 || k == 12 { copied = 1  return copied, bare }
+    if k == 9 || k == 11 { bare = 1  return copied, bare }
+    if k == 7 {
+        if g_elem[r] >= 0 { _, bare = as_slot_holds(g_elem[r], depth + 1) }
+        copied = 1
+        return copied, bare
+    }
+    if k == 10 {
+        if g_mval[r] >= 0 { _, bare = as_slot_holds(g_mval[r], depth + 1) }
+        copied = 1
+        return copied, bare
+    }
+    if k == 8 { copied, bare = as_type_holds(g_sname[r], depth) }
+}
+
+// ---- names ----
+func as_var_slot(iid, name) (slot, found) {
+    ins := g_insts[iid]
+    slot = -1
+    found = 0
+    i := 0
+    for i < len(ins.lnames) { if ins.lnames[i] == name { slot = ins.lslots[i]  found = 1  return slot, found }  i = i + 1 }
+    i = 0
+    for i < len(ins.pnames) { if ins.pnames[i] == name { slot = ins.pslots[i]  found = 1  return slot, found }  i = i + 1 }
+}
+func as_is_global(name) (b) {
+    b = 0
+    _, g := global_lookup(name)
+    if g == 0 { return b }
+    _, l := as_var_slot(g_af_iid, name)
+    if l == 0 { b = 1 }
+}
+func as_capture(name) (ix) {
+    ix = -1
+    i := 0
+    for i < g_af_ncap && i < len(g_af_params) { if g_af_params[i] == name { ix = i  return ix }  i = i + 1 }
+}
+func as_outer(name) (b) {
+    b = 0
+    if g_af_block == 1 && arena_sidx(g_inner, name) < 0 { b = 1 }
+}
+func as_read(name) (out) {
+    out = []string{}
+    if as_is_global(name) == 1 { out = append(out, "G" + name)  return out }
+    if as_outer(name) == 1 {
+        out = append(out, "O" + name)
+        if has(g_af_seed, name) {
+            for _, a := range g_af_seed[name] { if as_tag(a) == "C" { out = append(out, a) } }
+        }
+        return out
+    }
+    if has(g_af_vars, name) { out = as_union(out, g_af_vars[name]) }
+}
+func as_grow(name, s) {
+    cur := []string{}
+    if has(g_af_vars, name) { cur = g_af_vars[name] }
+    n := len(cur)
+    cur = as_union(cur, s)
+    g_af_vars[name] = cur
+    if len(cur) != n { g_af_changed = 1 }
+}
+func as_effect(op, dst, src) {
+    if g_af_block == 1 { return }
+    si := g_as_fn[g_af_fn]
+    e := op + "|" + dst + "|" + src
+    if as_has(g_as_eff[si], e) == 0 {
+        cur := g_as_eff[si]
+        cur = append(cur, e)
+        g_as_eff[si] = cur
+        g_as_size = g_as_size + 1
+        g_af_changed = 1
+    }
+}
+
+// ---- findings ----
+func as_emit(detail, root) {
+    if g_af_report == 0 { return }
+    if root != "" && has(g_known, g_af_fn + "\t`" + root + "`") { return }
+    arena_flag(g_af_fn, "ARENA001", detail)
+}
+// via: how 0 = a second name, 1 = a callee, 2 = a closure
+func as_escape(root, how, name) {
+    mid := " it is stored through `" + name + "`"
+    if how == 1 { mid = " `" + name + "()` stores into it" }
+    if how == 2 { mid = " closure `" + name + "` stores into it" }
+    as_emit("`" + root + "` outlives this arena block but" + mid + " a value allocated inside it — it dangles after the block's memory is reclaimed", root)
+}
+func as_store(dst, src, how, name) {
+    for _, d := range dst {
+        t := as_tag(d)
+        if t == "P" {
+            for _, s := range as_fp(src) { as_effect("s", d, s) }
+        }
+        if t == "G" {
+            for _, s := range as_fp(src) { as_effect("s", d, s) }
+            if g_af_block == 1 && as_has(src, "F") == 1 { as_escape(as_rest(d), how, name) }
+        }
+        if t == "O" {
+            if as_has(src, "F") == 1 { as_escape(as_rest(d), how, name) }
+        }
+    }
+}
+func as_send(val, v) {
+    slot := node_slot_of(g_af_iid, val)
+    if slot < 0 { return }
+    _, bare := as_slot_holds(slot, 0)
+    if bare == 0 { return }
+    for _, s := range as_fp(v) { as_effect("d", "", s) }
+    // a channel sent straight from the block is arena_scan's finding
+    if g_af_block == 1 && as_has(v, "F") == 1 && arena_slot_chan(slot, 0) == 0 {
+        as_emit("a closure holding a value allocated inside this arena block is sent on a channel — the receiver's copy points into memory reclaimed when the block ends", "")
+    }
+}
+func as_subst(src, args) (out) {
+    out = []string{}
+    if src == "F" { out = append(out, "F")  return out }
+    i := parse_int(as_rest(src))
+    if i < len(args) { out = as_union(out, args[i]) }
+}
+// as_apply: the effects of calling summary `fn`. roots names the variable behind
+// each argument; cg >= 0 is the closure being called.
+func as_apply(fn, args, roots, cg, how, name) {
+    if !has(g_as_fn, fn) { return }
+    effs := g_as_eff[g_as_fn[fn]]
+    n := len(effs)
+    ei := 0
+    for ei < n {
+        parts := split(effs[ei], "|")
+        ei = ei + 1
+        op := parts[0]
+        dst := parts[1]
+        if op == "s" || op == "r" {
+            src := as_subst(parts[2], args)
+            if as_tag(dst) == "G" { as_store(as_one(dst), src, how, name)  continue }
+            i := parse_int(as_rest(dst))
+            if i >= len(args) { continue }
+            if op == "r" {
+                if cg >= 0 {
+                    ins := g_insts[g_clos_inst[cg]]
+                    if i < ins.ncap { as_rebind(ins.pnames[i], src, how, name) }
+                }
+                continue
+            }
+            as_store(args[i], src, how, name)
+            if roots[i] != "" && as_outer(roots[i]) == 0 && as_pure_local(args[i]) == 1 { as_grow(roots[i], src) }
+        }
+        if op == "d" {
+            src := as_subst(parts[2], args)
+            for _, s := range as_fp(src) { as_effect("d", "", s) }
+            if g_af_block == 1 && as_has(src, "F") == 1 {
+                as_emit("`" + name + "()` sends a channel or closure allocated inside this arena block on a channel — the receiver's copy points into memory reclaimed when the block ends", "")
+            }
+        }
+        if op == "c" {
+            i := parse_int(as_rest(dst))
+            if i < len(args) {
+                none := [][]string{}
+                nr := []string{}
+                _ := as_call_value(args[i], none, nr, "")
+            }
+        }
+    }
+}
+func as_rebind(cname, src, how, name) {
+    i := as_capture(cname)
+    if i >= 0 {
+        for _, s := range as_fp(src) { as_effect("r", "P" + str(i), s) }
+    }
+    if as_outer(cname) == 1 {
+        if as_has(src, "F") == 1 { as_escape(cname, how, name) }
+        return
+    }
+    as_grow(cname, src)
+}
+func as_call_value(fnv, args, roots, name) (ret) {
+    ret = []string{}
+    known := 0
+    for _, atom := range fnv {
+        t := as_tag(atom)
+        if t == "P" {
+            i := parse_int(as_rest(atom))
+            if as_capture(g_af_params[i]) < 0 { as_effect("c", atom, "") }
+        }
+        if t == "C" {
+            cg := parse_int(as_rest(atom))
+            if g_af_depth > 4 { continue }
+            known = 1
+            ins := g_insts[g_clos_inst[cg]]
+            all := [][]string{}
+            rs := []string{}
+            ci := 0
+            for ci < ins.ncap {
+                cv := as_read(ins.pnames[ci])
+                all = append(all, cv)
+                rs = append(rs, ins.pnames[ci])
+                ci = ci + 1
+            }
+            for _, a := range args { all = append(all, a) }
+            for _, r := range roots { rs = append(rs, r) }
+            label := name
+            if label == "" { label = "func literal" }
+            g_af_depth = g_af_depth + 1
+            as_apply(ins.src, all, rs, cg, 2, label)
+            g_af_depth = g_af_depth - 1
+            if has(g_as_fn, ins.src) {
+                rets := g_as_rets[g_as_fn[ins.src]]
+                if len(rets) > 0 {
+                    for _, src := range rets[0] { ret = as_union(ret, as_subst(src, all)) }
+                }
+            }
+        }
+    }
+    if known == 0 { ret = as_add(ret, "F") }
+}
+func as_root(idx) (root) {
+    r, ok := arena_place_root(idx)
+    root = ""
+    if ok == 1 { root = r }
+}
+// as_call: what each result of a call may be.
+func as_call(idx) (out) {
+    n := nodes[idx]
+    callee := n.s
+    args := [][]string{}
+    roots := []string{}
+    for _, a := range n.kids {
+        v := as_eval(a)
+        args = append(args, v)
+        roots = append(roots, as_root(a))
+    }
+    out = [][]string{}
+    if has(g_as_fn, callee) {
+        as_apply(callee, args, roots, -1, 1, callee)
+        rets := g_as_rets[g_as_fn[callee]]
+        for _, r := range rets {
+            s := []string{}
+            for _, src := range r {
+                if as_tag(src) == "G" { s = as_add(s, src) } else { s = as_union(s, as_subst(src, args)) }
+            }
+            out = append(out, s)
+        }
+        return out
+    }
+    _, isLocal := as_var_slot(g_af_iid, callee)
+    if isLocal == 1 || as_is_global(callee) == 1 {
+        v := as_call_value(as_read(callee), args, roots, callee)
+        out = append(out, v)
+        return out
+    }
+    res := as_one("F")
+    if callee == "escape" {
+        // into the enclosing arena: safe for the block that calls it, but from a
+        // function's own block it lands in the caller's current arena
+        if g_af_block == 1 || g_af_scoped == 0 { res = []string{} }
+    }
+    if callee == "env" || callee == "args" || callee == "freeze" { res = []string{} }
+    if callee == "append" && len(args) == 2 { res = as_union(res, args[0]) }
+    out = append(out, res)
+}
+// as_eval: what expression idx may be, performing the effects of calls inside it.
+func as_eval(idx) (out) {
+    out = []string{}
+    n := nodes[idx]
+    k := n.kind
+    if k == K_ID { out = as_read(n.s) }
+    if k == K_BIN {
+        _ := as_eval(n.a)
+        _ := as_eval(n.b)
+        out = as_one("F")
+    }
+    if k == K_UNARY || k == K_FIELD { out = as_eval(n.a) }
+    if k == K_INDEX {
+        _ := as_eval(n.b)
+        out = as_eval(n.a)
+    }
+    if k == K_SLICE {
+        for _, e := range n.kids { _ := as_eval(e) }
+        out = as_one("F")
+    }
+    if k == K_STRUCT {
+        for _, e := range n.kids { out = as_union(out, as_eval(e)) }
+    }
+    if k == K_MAKECHAN || k == K_MAKEMAP { out = as_one("F") }
+    if k == K_MAKESLICE {
+        _ := as_eval(n.a)
+        if n.b >= 0 { _ := as_eval(n.b) }
+        out = as_one("F")
+    }
+    if k == K_RECV {
+        _ := as_eval(n.a)
+        // the receiver gets a copy of everything but channels and closures
+        slot := node_slot_of(g_af_iid, idx)
+        if slot >= 0 {
+            c, _ := as_slot_holds(slot, 0)
+            if c == 1 { out = as_one("F") }
+        }
+    }
+    if k == K_FUNCLIT {
+        cg := arena_int_index(g_clos_node, idx)
+        if cg < 0 {
+            li := as_lit_inst(idx)
+            if li < 0 { return out }
+            cg = len(g_clos_node)
+            g_clos_node = append(g_clos_node, idx)
+            g_clos_inst = append(g_clos_inst, li)
+        }
+        out = as_one("C" + str(cg))
+        ins := g_insts[g_clos_inst[cg]]
+        ci := 0
+        for ci < ins.ncap {
+            out = as_union(out, as_fp(as_read(ins.pnames[ci])))
+            ci = ci + 1
+        }
+        return out
+    }
+    if k == K_CALL {
+        rs := as_call(idx)
+        if len(rs) > 0 { out = rs[0] }
+    }
+    // drop everything from a value whose type cannot point anywhere
+    slot := node_slot_of(g_af_iid, idx)
+    if slot >= 0 {
+        c, b := as_slot_holds(slot, 0)
+        if c == 0 && b == 0 { out = []string{} }
+    }
+}
+func arena_int_index(arr, v) (ix) {
+    ix = -1
+    i := 0
+    for i < len(arr) { if arr[i] == v { ix = i  return ix }  i = i + 1 }
+}
+func as_lit_inst(idx) (li) {
+    li = -1
+    ins := g_insts[g_af_iid]
+    i := 0
+    for i < len(ins.litnodes) { if ins.litnodes[i] == idx { li = ins.litinsts[i]  return li }  i = i + 1 }
+}
+func as_assign(name, v) {
+    if name == "_" { return }
+    slot, found := as_var_slot(g_af_iid, name)
+    if found == 1 {
+        c, b := as_slot_holds(slot, 0)
+        if c == 0 && b == 0 { return }
+    }
+    if as_is_global(name) == 1 {
+        for _, s := range as_fp(v) { as_effect("s", "G" + name, s) }
+        return
+    }
+    i := as_capture(name)
+    if i >= 0 {
+        for _, s := range as_fp(v) { as_effect("r", "P" + str(i), s) }
+    }
+    if as_outer(name) == 0 { as_grow(name, v) }
+}
+// as_into: x[i] = v or x.f = v, possibly nested.
+func as_into(target, v) {
+    indexed := 0
+    base := -1
+    x := target
+    more := 1
+    for more == 1 {
+        xn := nodes[x]
+        if xn.kind == K_INDEX {
+            _ := as_eval(xn.b)
+            if indexed == 0 { indexed = 1  base = xn.a }
+            x = xn.a
+        } else { if xn.kind == K_FIELD { x = xn.a } else { more = 0 } }
+    }
+    root, ok := arena_place_root(target)
+    if ok == 0 {
+        if indexed == 1 { as_store(as_eval(base), v, 0, "an expression") }
+        return
+    }
+    // a direct store to an outer variable or global is arena_scan's finding
+    direct := 0
+    if g_af_block == 1 && arena_sidx(g_inner, root) < 0 { direct = 1 }
+    if as_is_global(root) == 1 {
+        for _, s := range as_fp(v) { as_effect("s", "G" + root, s) }
+        return
+    }
+    if indexed == 0 {
+        i := as_capture(root)
+        if i >= 0 {
+            for _, s := range as_fp(v) { as_effect("r", "P" + str(i), s) }
+        }
+        if direct == 0 { as_grow(root, v) }
+        return
+    }
+    dst := as_eval(base)
+    if direct == 0 {
+        as_store(dst, v, 0, root)
+        if as_pure_local(dst) == 1 { as_grow(root, v) }
+    }
+}
+func as_ret(i, v) {
+    if g_af_block == 1 { return }
+    si := g_as_fn[g_af_fn]
+    rets := g_as_rets[si]
+    for len(rets) <= i {
+        e := []string{}
+        rets = append(rets, e)
+    }
+    cur := rets[i]
+    for _, s := range v {
+        t := as_tag(s)
+        if t != "C" && t != "O" && as_has(cur, s) == 0 {
+            cur = append(cur, s)
+            g_as_size = g_as_size + 1
+            g_af_changed = 1
+        }
+    }
+    rets[i] = cur
+    g_as_rets[si] = rets
+}
+func as_stmts(kids) {
+    for _, s := range kids {
+        n := nodes[s]
+        k := n.kind
+        if k == K_EXPRSTMT { _ := as_eval(n.a)  continue }
+        if k == K_ASSIGN { as_assign(n.s, as_eval(n.a))  continue }
+        if k == K_MULTI {
+            if len(n.kids) == len(n.names) {
+                vals := [][]string{}
+                for _, e := range n.kids {
+                    v := as_eval(e)
+                    vals = append(vals, v)
+                }
+                i := 0
+                for i < len(n.names) { as_assign(n.names[i], vals[i])  i = i + 1 }
+            } else { if len(n.kids) == 1 {
+                rs := [][]string{}
+                if nodes[n.kids[0]].kind == K_CALL {
+                    rs = as_call(n.kids[0])
+                } else {
+                    v := as_eval(n.kids[0])
+                    rs = append(rs, v)
+                }
+                i := 0
+                for i < len(n.names) {
+                    if i < len(rs) { as_assign(n.names[i], rs[i]) } else { if len(rs) == 1 { as_assign(n.names[i], rs[0]) } }
+                    i = i + 1
+                }
+            }}
+            continue
+        }
+        if k == K_IDXASSIGN || k == K_FLDASSIGN { as_into(n.a, as_eval(n.b))  continue }
+        if k == K_SEND {
+            _ := as_eval(n.a)
+            as_send(n.b, as_eval(n.b))
+            continue
+        }
+        if k == K_RETURN {
+            i := 0
+            for i < len(n.kids) { as_ret(i, as_eval(n.kids[i]))  i = i + 1 }
+            continue
+        }
+        if k == K_GO {
+            cn := nodes[n.a]
+            for _, a := range cn.kids { _ := as_eval(a) }
+            continue
+        }
+        if k == K_IF {
+            _ := as_eval(n.a)
+            as_stmts(n.kids)
+            as_stmts(n.kids2)
+            continue
+        }
+        if k == K_WHILE {
+            _ := as_eval(n.a)
+            as_stmts(n.kids)
+            continue
+        }
+        if k == K_RANGE {
+            v := as_eval(n.a)
+            if n.s != "" && n.s != "_" { as_assign(n.s, v) }
+            if n.s2 != "" && n.s2 != "_" { as_assign(n.s2, v) }
+            as_stmts(n.kids)
+            continue
+        }
+        if k == K_ARENA {
+            g_af_scoped = g_af_scoped + 1
+            as_stmts(n.kids)
+            g_af_scoped = g_af_scoped - 1
+            continue
+        }
+        if k == K_SELECT {
+            for _, ci := range n.kids {
+                sc := nodes[ci]
+                if sc.ival == 1 {
+                    _ := as_eval(sc.a)
+                    as_send(sc.b, as_eval(sc.b))
+                } else {
+                    _ := as_eval(sc.a)
+                    if sc.s != "" && sc.s != "_" { as_assign(sc.s, as_one("F")) }
+                }
+                as_stmts(sc.kids)
+            }
+            as_stmts(n.kids2)
+        }
+    }
+}
+// as_enter: make instance iid (function fn) the current frame.
+func as_enter(iid, fn) {
+    activate_inst(iid)
+    ins := g_insts[iid]
+    g_af_iid = iid
+    g_af_fn = fn
+    g_af_ncap = ins.ncap
+    g_af_params = ins.pnames
+    g_af_block = 0
+    g_af_report = 0
+    g_af_depth = 0
+    g_af_scoped = 0
+    g_af_vars = make(map[string][]string)
+    i := 0
+    for i < len(ins.pnames) { g_af_vars[ins.pnames[i]] = as_one("P" + str(i))  i = i + 1 }
+}
+// as_frame: walk the whole body until its locals stop changing.
+func as_frame(iid, fn) {
+    as_enter(iid, fn)
+    g_clos_node = []int{}
+    g_clos_inst = []int{}
+    root := func_root(fn)
+    ins := g_insts[iid]
+    it := 0
+    for it < 30 {
+        g_af_changed = 0
+        as_stmts(nodes[root].kids)
+        j := 0
+        for j < len(ins.rnames) { as_ret(j, as_read(ins.rnames[j]))  j = j + 1 }
+        if g_af_changed == 0 { it = 30 } else { it = it + 1 }
+    }
+}
+func as_check_block(iid, fn, block) {
+    as_frame(iid, fn)
+    seed := g_af_vars
+    as_enter(iid, fn)
+    g_af_vars = make(map[string][]string)
+    g_af_seed = seed
+    g_af_block = 1
+    g_inner = []string{}
+    arena_inner_collect(nodes[block].kids)
+    it := 0
+    for it < 30 {
+        g_af_changed = 0
+        as_stmts(nodes[block].kids)
+        if g_af_changed == 0 { it = 30 } else { it = it + 1 }
+    }
+    g_af_report = 1
+    as_stmts(nodes[block].kids)
+}
+func as_find_blocks(iid, fn, kids) {
+    for _, s := range kids {
+        n := nodes[s]
+        k := n.kind
+        if k == K_ARENA { as_check_block(iid, fn, s)  as_find_blocks(iid, fn, n.kids) }
+        if k == K_IF { as_find_blocks(iid, fn, n.kids)  as_find_blocks(iid, fn, n.kids2) }
+        if k == K_WHILE || k == K_RANGE { as_find_blocks(iid, fn, n.kids) }
+        if k == K_SELECT {
+            for _, ci := range n.kids { as_find_blocks(iid, fn, nodes[ci].kids) }
+            as_find_blocks(iid, fn, n.kids2)
+        }
+    }
+}
+// detect_arena_stores: runs after arena_scan, adding what it cannot see.
+func detect_arena_stores() {
+    for _, fn := range g_func_names {
+        if !has(g_as_fn, fn) {
+            g_as_fn[fn] = len(g_as_eff)
+            e := []string{}
+            g_as_eff = append(g_as_eff, e)
+            r := [][]string{}
+            g_as_rets = append(g_as_rets, r)
+        }
+    }
+    iter := 0
+    for iter < 40 {
+        before := g_as_size
+        ri := 0
+        for ri < len(g_insts) {
+            ins := g_insts[ri]
+            if func_root(ins.src) >= 0 { as_frame(ri, ins.src) }
+            ri = ri + 1
+        }
+        if g_as_size == before { iter = 40 } else { iter = iter + 1 }
+    }
+    i := 0
+    for i < len(g_af_decl) {
+        d := g_af_detail[i]
+        if g_af_code[i] == "ARENA001" && has_prefix(d, "`") {
+            p := split(d, "`")
+            g_known[g_af_decl[i] + "\t`" + p[1] + "`"] = 1
+        }
+        i = i + 1
+    }
+    ri := 0
+    for ri < len(g_insts) {
+        ins := g_insts[ri]
+        fr := func_root(ins.src)
+        if fr >= 0 { as_find_blocks(ri, ins.src, nodes[fr].kids) }
+        ri = ri + 1
+    }
+}

@@ -65,6 +65,16 @@ func main() {
         }
     }
 
+    // register every closure literal as a named function, as compile.src does
+    li := 0
+    for li < len(nodes) {
+        if nodes[li].kind == K_FUNCLIT {
+            g_func_names = append(g_func_names, "$lambda_" + str(li))
+            g_func_roots = append(g_func_roots, li)
+        }
+        li = li + 1
+    }
+
     has_main := 0
     if func_root("main") >= 0 { has_main = 1 }
     exported := []string{}
