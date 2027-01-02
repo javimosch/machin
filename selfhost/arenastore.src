@@ -169,6 +169,14 @@ func as_emit(detail, root) {
     if root != "" && has(g_known, g_af_fn + "\t`" + root + "`") { return }
     arena_flag(g_af_fn, "ARENA001", detail)
 }
+// as_stored_in_global: a store written straight into a global. The runtime copies
+// such a value into the main arena, except for a channel or a closure.
+func as_stored_in_global(name, v) {
+    slot, _ := global_lookup(name)
+    _, bare := as_slot_holds(slot, 0)
+    if bare == 0 { return }
+    for _, s := range as_fp(v) { as_effect("s", "G" + name, s) }
+}
 // via: how 0 = a second name, 1 = a callee, 2 = a closure
 func as_escape(root, how, name) {
     mid := " it is stored through `" + name + "`"
@@ -434,7 +442,7 @@ func as_assign(name, v) {
         if c == 0 && b == 0 { return }
     }
     if as_is_global(name) == 1 {
-        for _, s := range as_fp(v) { as_effect("s", "G" + name, s) }
+        as_stored_in_global(name, v)
         return
     }
     i := as_capture(name)
@@ -466,7 +474,7 @@ func as_into(target, v) {
     direct := 0
     if g_af_block == 1 && arena_sidx(g_inner, root) < 0 { direct = 1 }
     if as_is_global(root) == 1 {
-        for _, s := range as_fp(v) { as_effect("s", "G" + root, s) }
+        as_stored_in_global(root, v)
         return
     }
     if indexed == 0 {

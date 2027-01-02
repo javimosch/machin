@@ -76,14 +76,15 @@ println(g[0][0]) }`, "`g` outlives"},
 func main() { w := []string{"a"}
 arena { put(w, "x" + str(1)) }
 println(w[0]) }`, "`put()`"},
-		{"global_element_through_call", `var g = []string{"a"}
-func set(i) { g[0] = "e" + str(i) }
-func main() { arena { set(1) }
+		{"global_through_parameter", `var g = []string{"a"}
+func set(w, i) { w[0] = "e" + str(i) }
+func main() { arena { set(g, 1) }
 println(g[0]) }`, "`g` outlives"},
-		{"global_pass_through", `var g = ""
-func set(s) { g = s }
-func main() { arena { set("a" + str(1)) }
-println(g) }`, "`g` outlives"},
+		{"global_through_alias", `var g = [][]string{[]string{"a"}}
+func set(i) { row := g[0]
+row[0] = "e" + str(i) }
+func main() { arena { set(1) }
+println(g[0][0]) }`, "`g` outlives"},
 		{"call_in_expression", `func set(w) (r) { w[0] = "e" + str(1)
 r = 1 }
 func main() { w := []string{"a"}
@@ -199,6 +200,13 @@ m := make(map[string]string)
 p := "p" + str(1)
 arena { set(w, m, p) }
 println(w[0]) }`},
+		// the runtime copies what is stored straight into a global
+		{"global_store_in_callee", `var g = []string{"a"}
+var h = ""
+func set(s) { g[0] = "e" + s
+h = s }
+func main() { arena { set("a" + str(1)) }
+println(g[0] + h) }`},
 		{"scalars_only", `type E struct { x int
 name string }
 func step(w, m, s) { w[0].x = w[0].x + len("a" + s)

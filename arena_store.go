@@ -210,6 +210,17 @@ func (w *asFrame) effect(op byte, dst, src string) {
 	}
 }
 
+// storedInGlobal records a store written straight into global name. The runtime
+// copies such a value into the main arena, except for a channel or a closure.
+func (w *asFrame) storedInGlobal(name string, v asSet) {
+	if _, bare := asHolds(w.p.c, w.p.c.globalSlot[name], 0); !bare {
+		return
+	}
+	for s := range v.onlyFP() {
+		w.effect('s', "G"+name, s)
+	}
+}
+
 // asVia says how a store was reached, for the message.
 type asVia struct {
 	call    string // callee name
@@ -575,9 +586,7 @@ func (w *asFrame) assign(name string, v asSet) {
 	}
 	if w.isGlobal(name) {
 		// written in the block itself: arena_check.go's finding
-		for s := range v.onlyFP() {
-			w.effect('s', "G"+name, s)
-		}
+		w.storedInGlobal(name, v)
 		return
 	}
 	if i, ok := w.isCapture(name); ok {
@@ -617,9 +626,7 @@ func (w *asFrame) into(target Expr, v asSet) {
 	// a direct store to an outer variable or global is arena_check.go's finding
 	direct := w.inner != nil && !w.inner[root]
 	if w.isGlobal(root) {
-		for s := range v.onlyFP() {
-			w.effect('s', "G"+root, s)
-		}
+		w.storedInGlobal(root, v)
 		return
 	}
 	if !indexed {
