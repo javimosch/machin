@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.154.3
+
+**The `arena` warning (ARENA001) reports more escaping stores, and `check` no longer runs out of memory on some
+recursive types.** The warning is advisory: it does not change the exit status of `check`, and the runtime is unchanged.
+
+- Now also reported: stores made by a called function or a closure into something that outlives the block, stores
+  through a second name for an outer slice or map, closures holding block memory sent on a channel, and structs
+  holding strings or closures stored outside the block.
+- Fixed: `machin check` ran out of memory on some recursive or deeply nested struct types sent on a channel.
+
+Known limits. No ARENA001 does **not** show that a block is safe: the bug the warning describes is still there in code
+it does not see.
+
+- Missed: stores made by goroutines, closures kept in globals, closures put in a slice by a literal or `append` and
+  called later, long call chains (around 200 deep), and some `select` receives into outer variables.
+- False positives: a fresh value assigned to a global is copied by the runtime but can still be reported. This already
+  happened for slice literals; it now also happens for a `make()` slice or map that reaches the global through a local
+  or a function.
+- Not changed: some recursive call patterns make `check` run out of memory or stack in the type checker, as in
+  v0.154.2. Programs with very many arena blocks take longer to check than before.
+
 ## v0.154.2
 
 **Fixed undefined behaviour in `peek_*` / `poke_*`, and added the Love (machin) brand.**

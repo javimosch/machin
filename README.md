@@ -2,7 +2,7 @@
 <p align="center"><img src="docs/love-wordmark.svg" width="210" alt="Love"></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.154.2-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.154.3-blue" alt="Version">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
   <img src="https://img.shields.io/badge/go-1.22-00ADD8" alt="Go">
   <img src="https://img.shields.io/badge/backend-C%20%E2%86%92%20native-orange" alt="Native">
