@@ -8,11 +8,9 @@ package main
 // surviving reference dangles into freed memory. Until now that "nothing escapes" contract was
 // the machine-author's word (see the ArenaStmt doc comment); this proves it.
 //
-// The analysis is SOUND and conservative in the same spirit as the data-race pass: a clean
-// result means no arena-allocated value reaches a location that outlives the block, so the bulk
-// reclamation is safe — memory safety WITHOUT a borrow checker or lifetime annotations, all
-// inferred. When it cannot prove safety it reports ARENA001 (advisory warning, phase "arena"),
-// naming the escaping assignment.
+// The analysis is conservative where it looks, and advisory: a location it cannot prove safe is
+// reported as ARENA001 (phase "arena"), naming the escaping assignment. A clean result is not a
+// proof (see the limits in arena_store.go).
 //
 // Taint tracks PROVENANCE: taint originates only from values ALLOCATED INSIDE the block (string
 // concatenation, a heap-returning call, a slice literal, …) and propagates variable→variable.
